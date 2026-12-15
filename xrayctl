@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+case "$(/usr/bin/uname -m)" in
+  x86_64) arch=amd64 ;;
+  aarch64) arch=arm64 ;;
+  *) echo '仅支持 x86_64 或 aarch64' >&2; exit 1 ;;
+esac
+base=$(CDPATH='' cd -P -- "$(/usr/bin/dirname -- "$0")" && pwd)
+exec "$base/bin/xrayctl-linux-$arch" "$@"

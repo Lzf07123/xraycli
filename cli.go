@@ -1,0 +1,181 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+const help = "xrayctl v0.5 · RHEL 系 VLESS + REALITY + Vision\n" +
+	"  up --host 节点地址 --sni-file domains.txt     安装或更新、启动服务并生成链接\n" +
+	"  plan --host 节点地址 --sni-file domains.txt   仅预览\n" +
+	"  status                                         检查服务与防火墙\n" +
+	"  export [--format uri|json] [--out 文件]       导出当前客户端凭据\n" +
+	"  rollback                                       恢复上一修订\n" +
+	"  select                                         仅选参并放行端口，部署前使用\n" +
+	"每个命令可加 -h 查看参数。首次部署可用 --target 域名替代 --sni-file。"
+
+func prompt(r *request) error {
+	old, e := load(r.path)
+	if e != nil {
+		return e
+	}
+	if old.Revision != "" {
+		return nil
+	}
+	in := bufio.NewScanner(os.Stdin)
+	ask := func(msg string) string {
+		fmt.Fprint(os.Stderr, msg)
+		if in.Scan() {
+			return strings.TrimSpace(in.Text())
+		}
+		return ""
+	}
+	asked := false
+	if r.host == "" {
+		r.host = ask("请输入客户端连接的服务器 IPv4 或域名 > ")
+		asked = true
+	}
+	if old.SNI == "" && r.pool == "" && r.target == "" {
+		r.pool = ask("请输入授权域名列表文件路径，每行一个域名 > ")
+		asked = true
+		if r.pool == "" {
+			return errors.New("缺少域名列表")
+		}
+	}
+	if asked && !strings.EqualFold(ask("将安装 Xray、启动 systemd 服务并放行对应 TCP 端口。继续吗 [y/N] "), "y") {
+		return errors.New("未确认安装，已退出")
+	}
+	return nil
+}
+
+func cli(args []string) error {
+	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+		fmt.Println(help)
+		return nil
+	}
+	action := args[0]
+	fs := flag.NewFlagSet(action, flag.ContinueOnError)
+	var r request
+	var show, nonInteractive bool
+	var format, out string
+	r.path = defaultState
+	switch action {
+	case "plan", "up", "select":
+		fs.StringVar(&r.pool, "sni-file", "", "授权域名列表，每行一个，与 --target 互斥")
+		fs.StringVar(&r.target, "target", "", "固定 REALITY 目标与 SNI")
+		fs.StringVar(&r.ports, "port-range", "", "随机端口范围，默认 49152-65535")
+		fs.IntVar(&r.port, "port", 0, "固定 TCP 端口，0 表示自动选择或复用")
+		fs.BoolVar(&r.rotatePort, "rotate-port", false, "选择不同的端口")
+		fs.BoolVar(&r.rotateSNI, "rotate-sni", false, "从 --sni-file 选择不同的 SNI")
+		fs.StringVar(&r.zone, "zone", "", "firewalld 入站区域，默认选择唯一活动区域")
+		if action != "plan" {
+			fs.BoolVar(&r.dry, "dry-run", false, "仅预览，保留现有文件、服务与防火墙")
+		}
+		if action == "select" {
+			fs.StringVar(&r.path, "state", defaultState, "由 root 管理的选参文件")
+		} else {
+			fs.StringVar(&r.host, "host", "", "客户端使用的服务器 IPv4 或域名，首次必填")
+		}
+	case "rollback":
+		r.rollback = true
+	case "status":
+		fs.Bool("json", true, "以 JSON 显示服务检查结果")
+	case "export":
+		fs.StringVar(&format, "format", "uri", "uri 或 json")
+		fs.StringVar(&out, "out", "", "保存至新文件，默认输出至终端")
+	default:
+		return errors.New(help)
+	}
+	if action == "up" || action == "rollback" {
+		fs.BoolVar(&show, "show-uri", false, "成功后在交互终端显示敏感的客户端链接")
+		fs.StringVar(&r.archive, "archive", "", "官方 v"+version+" 本地核心 ZIP，首次安装时使用")
+	}
+	if action == "up" {
+		fs.BoolVar(&nonInteractive, "non-interactive", false, "缺少首次参数时直接报错")
+	}
+	if e := fs.Parse(args[1:]); e != nil {
+		if errors.Is(e, flag.ErrHelp) {
+			return nil
+		}
+		return e
+	}
+	if fs.NArg() != 0 || r.path == "" {
+		return errors.New("参数无效，请使用子命令 -h 查看说明")
+	}
+	if action == "plan" {
+		r.dry = true
+	}
+	if show {
+		info, e := os.Stdout.Stat()
+		if e != nil || info.Mode()&os.ModeCharDevice == 0 || r.dry {
+			return errors.New("--show-uri 仅限正式部署的交互终端，自动化请使用 export --out")
+		}
+	}
+	if e := checkPlatform(); e != nil {
+		return e
+	}
+	path, e := filepath.Abs(r.path)
+	if e != nil {
+		return e
+	}
+	if e = preparePath(path, r.dry || action == "status" || action == "export"); e != nil {
+		return e
+	}
+	r.path = path
+	if action == "up" && !nonInteractive && !r.dry {
+		if info, err := os.Stdin.Stat(); err == nil && info.Mode()&os.ModeCharDevice != 0 {
+			if e := prompt(&r); e != nil {
+				return e
+			}
+		}
+	}
+	d := deployment{systemService(), firewallCLI, probe, ensureCore, func(b bundle) error { return verifyConfigs(corePath, b) }}
+	switch action {
+	case "status":
+		return d.status(path)
+	case "export":
+		return export(path, format, out)
+	case "select":
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		data, e := selectParams(ctx, r.options, probe, firewallCLI)
+		if e != nil {
+			return e
+		}
+		if r.dry {
+			fmt.Fprintln(os.Stderr, "仅预览，未写入")
+		} else {
+			fmt.Fprintln(os.Stderr, "已确认 firewalld 运行时和永久 TCP 端口规则。未启动 Xray。")
+		}
+		_, e = os.Stdout.Write(data)
+		return e
+	}
+	n, e := d.up(r)
+	if e != nil {
+		return e
+	}
+	if r.dry {
+		fmt.Printf("预览 · Xray %s · %s:%d/TCP · SNI %s · firewalld %s · 未写入，随机结果可能改变\n", version, n.Host, n.Port, n.SNI, n.Zone)
+		return nil
+	}
+	fmt.Printf("Xray %s · %s 已启动并启用开机启动\n入口 %s:%d/TCP · SNI %s · firewalld %s 运行时及永久规则已确认\n外网未验证，请确认云安全组和 NAT 允许该端口。\n", version, unitName, n.Host, n.Port, n.SNI, n.Zone)
+	fmt.Printf("客户端链接已保存至 %s，使用 export 查看。请勿公开分享。\n", filepath.Join(filepath.Dir(path), "revisions", n.id(), "uri.txt"))
+	if show {
+		return export(path, "uri", "")
+	}
+	return nil
+}
+
+func main() {
+	if e := cli(os.Args[1:]); e != nil {
+		fmt.Fprintln(os.Stderr, e)
+		os.Exit(1)
+	}
+}

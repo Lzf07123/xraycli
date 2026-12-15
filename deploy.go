@@ -1,0 +1,183 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+)
+
+type deployment struct {
+	service  service
+	fw       firewallCmd
+	probe    checkFunc
+	install  func(string) error
+	validate func(bundle) error
+}
+
+type request struct {
+	options
+	host, archive string
+	rollback      bool
+}
+
+func (d deployment) up(r request) (node, error) {
+	var empty node
+	dir := filepath.Dir(r.path)
+	if !r.dry {
+		lock := r.path + ".lock"
+		if e := os.Mkdir(lock, 0700); e != nil {
+			return empty, fmt.Errorf("无法取得部署锁 %w", e)
+		}
+		defer os.Remove(lock)
+	}
+	old, e := load(r.path)
+	if e != nil {
+		return empty, e
+	}
+	prior, e := d.service.checkFiles(dir, old)
+	if e != nil {
+		return empty, e
+	}
+	var n node
+	if r.rollback {
+		if old.Previous == "" {
+			return empty, errors.New("没有可回滚的历史修订")
+		}
+		n, e = readNode(dir, old.Previous)
+		if e != nil {
+			return empty, e
+		}
+		r.target, r.port, r.zone, r.host = n.SNI, n.Port, n.Zone, n.Host
+	} else if old.Revision != "" {
+		n, e = readNode(dir, old.Revision)
+		if e != nil {
+			return empty, e
+		}
+	}
+	if r.host != "" {
+		n.Host = r.host
+	}
+	n.Host, e = address(n.Host)
+	if e != nil {
+		return empty, e
+	}
+	owned := 0
+	if prior.active && d.service.owns(prior.pid, old.Port) {
+		owned = old.Port
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	check := func(ctx context.Context, name string) error {
+		if name == n.Host {
+			return errors.New("目标站点与节点地址相同，请选择独立的回落站点")
+		}
+		return d.probe(ctx, name)
+	}
+	s, e := choose(ctx, r.options, old, owned, check, d.fw)
+	if e != nil {
+		return empty, e
+	}
+	n.Port, n.SNI, n.Zone = s.Port, s.SNI, s.Zone
+	if r.dry {
+		e = d.fw.reconcile(old, s, true, func(selection) error { return nil })
+		return n, e
+	}
+	if n.UUID == "" {
+		id, e := newIdentity()
+		if e != nil {
+			return empty, e
+		}
+		n.UUID, n.Private, n.ShortID = id.UUID, id.Private, id.ShortID
+	}
+	b, e := n.render()
+	if e != nil {
+		return empty, e
+	}
+	if e = d.install(r.archive); e != nil {
+		return empty, e
+	}
+	if e = d.validate(b); e != nil {
+		return empty, e
+	}
+	if e = storeNode(dir, n, b); e != nil {
+		return empty, e
+	}
+	s.Revision, s.Previous = n.id(), old.Previous
+	if s.Revision != old.Revision {
+		s.Previous = old.Revision
+	}
+	if e = d.service.activate(r.path, prior, old, s, b, d.fw); e != nil {
+		return empty, e
+	}
+	return n, nil
+}
+
+func (d deployment) status(path string) error {
+	s, e := load(path)
+	if e != nil {
+		return e
+	}
+	if s.Revision == "" {
+		return errors.New("没有已部署的节点")
+	}
+	state, e := d.service.checkFiles(filepath.Dir(path), s)
+	if e != nil {
+		return e
+	}
+	runtimeRule, e := d.fw.present(rule{s.Zone, s.Port, false})
+	if e != nil {
+		return e
+	}
+	permanentRule, e := d.fw.present(rule{s.Zone, s.Port, true})
+	if e != nil {
+		return e
+	}
+	listening := state.active && d.service.owns(state.pid, s.Port)
+	fmt.Print(string(asJSON(object{"version": version, "revision": s.Revision, "service": unitName,
+		"active": state.active, "enabled": state.enabled, "listening": listening, "port": s.Port, "zone": s.Zone,
+		"runtime": runtimeRule, "permanent": permanentRule, "external": "unverified"})))
+	if !listening || !state.enabled || !runtimeRule || !permanentRule {
+		return errors.New("检查未通过")
+	}
+	return nil
+}
+
+func export(path, format, out string) error {
+	s, e := load(path)
+	if e != nil {
+		return e
+	}
+	n, e := readNode(filepath.Dir(path), s.Revision)
+	if e != nil {
+		return e
+	}
+	b, e := n.render()
+	if e != nil {
+		return e
+	}
+	data := b.uri
+	switch format {
+	case "uri":
+	case "json":
+		data = b.client
+	default:
+		return errors.New("仅支持 uri 或 json")
+	}
+	if out == "" {
+		_, e = os.Stdout.Write(data)
+		return e
+	}
+	f, e := os.OpenFile(out, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if e != nil {
+		return e
+	}
+	_, e = f.Write(data)
+	e = errors.Join(e, f.Close())
+	if e != nil {
+		os.Remove(out)
+	}
+	return e
+}

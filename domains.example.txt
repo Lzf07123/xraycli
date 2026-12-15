@@ -1,0 +1,5 @@
+# 用你有权使用且支持 TLS 1.3 和 HTTP/2 的真实站点替换下方占位符。
+# 每行一个完整域名，不含协议、端口、路径或通配符。
+tls1.example.com
+tls2.example.com
+tls3.example.com

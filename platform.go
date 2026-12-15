@@ -1,0 +1,76 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+)
+
+const defaultState = "/var/lib/xrayctl/selection.json"
+
+func supportedRelease(release string) bool {
+	for _, line := range strings.Split(release, "\n") {
+		id, ok := strings.CutPrefix(strings.TrimSpace(line), "ID=")
+		if !ok {
+			continue
+		}
+		switch strings.Trim(strings.TrimSpace(id), "'\"") {
+		case "rhel", "centos", "rocky", "almalinux", "ol":
+			return true
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+func checkPlatform() error {
+	if runtime.GOOS != "linux" {
+		return errors.New("仅支持 RHEL 系 Linux")
+	}
+	data, err := readSmall("/etc/os-release")
+	if err != nil {
+		return err
+	}
+	if !supportedRelease(data) {
+		return errors.New("仅支持 RHEL、Rocky Linux、AlmaLinux、CentOS / Stream 和 Oracle Linux")
+	}
+	if os.Geteuid() != 0 {
+		return errors.New("请使用 sudo 运行，以查询和管理 firewalld")
+	}
+	return nil
+}
+
+// A saved ownership record can authorize removing old rules. Do not trust
+// files or parent directories writable by unprivileged users.
+func preparePath(path string, dry bool) error {
+	if path == "" {
+		return errors.New("状态文件路径不能为空")
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	if path == defaultState && !dry {
+		if err := os.Mkdir(filepath.Dir(path), 0700); err != nil && !errors.Is(err, os.ErrExist) {
+			return err
+		}
+	}
+	for p := abs; ; p = filepath.Dir(p) {
+		info, err := os.Lstat(p)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) || (p != abs && !dry) {
+				return err
+			}
+		} else if !rootOwned(info) || info.Mode().Perm()&0022 != 0 || (p == abs && !info.Mode().IsRegular()) || (p != abs && !info.IsDir()) {
+			return fmt.Errorf("状态路径 %s 必须由 root 所有，不可为符号链接或允许其他用户写入", p)
+		}
+		if p == filepath.Dir(p) {
+			break
+		}
+	}
+	return nil
+}

@@ -1,0 +1,23 @@
+# Local inputs, runtime state and client credentials
+/domains.txt
+/selection.json
+/xray-selection.json
+/selection.json.lock/
+/xray-selection.json.lock/
+/revisions/
+/server.json
+/client.json
+/node.json
+/node.txt
+/uri.txt
+*.uri
+*.key
+*.pem
+.env
+.env.*
+
+# Local build and test output
+*.test
+*.test.exe
+coverage.out
+.selection-*

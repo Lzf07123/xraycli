@@ -1,0 +1,173 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"math/big"
+	"net"
+	"net/netip"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+func shuffle[T any](xs []T) error {
+	for i := len(xs); i > 1; i-- {
+		n, err := rand.Int(rand.Reader, big.NewInt(int64(i)))
+		if err != nil {
+			return err
+		}
+		j := int(n.Int64())
+		xs[i-1], xs[j] = xs[j], xs[i-1]
+	}
+	return nil
+}
+
+func portRange(s string) (int, int, error) {
+	a, b, _ := strings.Cut(s, "-")
+	lo, e1 := strconv.Atoi(a)
+	hi, e2 := strconv.Atoi(b)
+	if e1 != nil || e2 != nil || lo < 1024 || hi > 65535 || lo > hi {
+		return 0, 0, errors.New("端口范围应为 1024–65535 内的 起始端口-结束端口")
+	}
+	return lo, hi, nil
+}
+
+// Probe locally without opening a connection to another machine.
+func pickPort(lo, hi, exclude int) (int, error) {
+	ports := make([]int, 0, hi-lo+1)
+	for p := lo; p <= hi; p++ {
+		if p != exclude {
+			ports = append(ports, p)
+		}
+	}
+	if err := shuffle(ports); err != nil {
+		return 0, err
+	}
+	var last error
+	for _, p := range ports {
+		ln, err := net.Listen("tcp4", fmt.Sprintf("0.0.0.0:%d", p))
+		if err != nil {
+			last = err
+			continue
+		}
+		if err = ln.Close(); err != nil {
+			return 0, err
+		}
+		return p, nil
+	}
+	if last != nil {
+		return 0, fmt.Errorf("无可绑定的 TCP 端口，最近一次错误为 %w", last)
+	}
+	return 0, errors.New("范围内没有不同的备选端口")
+}
+
+var label = regexp.MustCompile("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+var tld = regexp.MustCompile("^[a-z][a-z0-9-]+$")
+
+func domains(s string) ([]string, error) {
+	var names []string
+	seen := map[string]bool{}
+	for i, line := range strings.Split(s, "\n") {
+		part, _, _ := strings.Cut(line, "#")
+		name := strings.ToLower(strings.TrimSpace(part))
+		if name == "" {
+			continue
+		}
+		labels := strings.Split(name, ".")
+		valid := len(name) <= 253 && len(labels) >= 2 && tld.MatchString(labels[len(labels)-1])
+		for _, v := range labels {
+			valid = valid && label.MatchString(v)
+		}
+		if !valid {
+			return nil, fmt.Errorf("第 %d 行应为纯域名，请去除协议、端口及路径", i+1)
+		}
+		if !seen[name] {
+			names = append(names, name)
+			seen[name] = true
+		}
+	}
+	if len(names) == 0 || len(names) > 32 {
+		return nil, errors.New("请提供 1–32 个不同的授权域名")
+	}
+	return names, nil
+}
+
+func handshake(ctx context.Context, addr, name string, roots *x509.CertPool) error {
+	d := tls.Dialer{Config: &tls.Config{ServerName: name, MinVersion: tls.VersionTLS13,
+		RootCAs: roots, NextProtos: []string{"h2"}}}
+	c, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	if c.(*tls.Conn).ConnectionState().NegotiatedProtocol != "h2" {
+		return errors.New("未协商 HTTP/2")
+	}
+	return nil
+}
+
+var shared = netip.MustParsePrefix("100.64.0.0/10")
+
+func publicIPv4(ip netip.Addr) bool {
+	return ip.Is4() && ip.IsGlobalUnicast() && !ip.IsPrivate() && !shared.Contains(ip) && ip.As4()[0] != 0 && ip.As4()[0] < 224
+}
+
+func probe(ctx context.Context, name string) error {
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", name)
+	if err != nil {
+		return err
+	}
+	if len(ips) == 0 {
+		return errors.New("没有 IPv4 地址")
+	}
+	local, err := net.InterfaceAddrs()
+	if err != nil {
+		return err
+	}
+	for _, ip := range ips {
+		if !publicIPv4(ip) {
+			return errors.New("目标解析含非公网 IPv4 地址")
+		}
+		for _, a := range local {
+			if n, ok := a.(*net.IPNet); ok && n.IP.Equal(net.IP(ip.AsSlice())) {
+				return errors.New("目标指向本机")
+			}
+		}
+	}
+	// Dial a checked address. Keep the DNS name for SNI and certificate verification.
+	return handshake(ctx, net.JoinHostPort(ips[0].String(), "443"), name, nil)
+}
+
+type checkFunc func(context.Context, string) error
+
+func pickSNI(ctx context.Context, names []string, exclude string, check checkFunc) (string, error) {
+	if err := shuffle(names); err != nil {
+		return "", err
+	}
+	var failures []error
+	for _, name := range names {
+		if name == exclude {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return "", fmt.Errorf("候选域名检查中止 %w", err)
+		}
+		attempt, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err := check(attempt, name)
+		cancel()
+		if err == nil {
+			return name, nil
+		}
+		failures = append(failures, fmt.Errorf("%s 检查失败 %w", name, err))
+	}
+	if len(failures) == 0 {
+		return "", errors.New("缺少不同于当前 SNI 的候选域名")
+	}
+	return "", fmt.Errorf("没有通过检查的 SNI\n%w", errors.Join(failures...))
+}
