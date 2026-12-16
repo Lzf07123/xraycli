@@ -1,5 +1,11 @@
 # xrayctl
 
+[![主分支构建与发布](https://img.shields.io/github/actions/workflow/status/Lzf07123/xraycli/ci.yml?branch=main&label=CI%2FCD&logo=githubactions&logoColor=white)](https://github.com/Lzf07123/xraycli/actions/workflows/ci.yml)
+[![最新发布版本](https://img.shields.io/github/v/release/Lzf07123/xraycli?sort=date&logo=github&color=2563eb)](https://github.com/Lzf07123/xraycli/releases/latest)
+[![Go 版本](https://img.shields.io/github/go-mod/go-version/Lzf07123/xraycli?logo=go&logoColor=white&color=007d9c)](go.mod)
+[![内置 Xray-core v26.11.9](https://img.shields.io/badge/Xray--core-v26.11.9-6254bc)](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9)
+[![Linux amd64 和 arm64](https://img.shields.io/badge/Linux-amd64%20%7C%20arm64-374151?logo=linux&logoColor=white)](docs/installation.md#检查服务器)
+
 在一台 RHEL 系服务器上部署和管理一个 **VLESS + REALITY + Vision** 节点。xrayctl 负责选择端口和 SNI、配置 systemd 与 firewalld，并生成客户端链接和 JSON。重复执行 `up` 默认复用已有凭据。
 
 [下载 v0.6](https://github.com/Lzf07123/xraycli/releases) · [安装与升级](docs/installation.md) · [命令与故障处理](docs/operations.md) · [开发与发布](docs/development.md) · [架构设计](docs/Xray-CLI-设计方案.md)
