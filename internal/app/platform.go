@@ -1,12 +1,15 @@
-package main
+package app
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 )
 
 const defaultState = "/var/lib/xrayctl/selection.json"
@@ -73,4 +76,27 @@ func preparePath(path string, dry bool) error {
 		}
 	}
 	return nil
+}
+
+func command(timeout time.Duration, path string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.Env = []string{"LC_ALL=C", "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "SYSTEMD_PAGER=cat"}
+	output, e := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if e != nil {
+		return "", fmt.Errorf("%s %v 失败 %w %s", filepath.Base(path), args, e, output)
+	}
+	return string(output), nil
+}
+
+func restoreLabel(path string) error {
+	if _, e := os.Stat("/sys/fs/selinux/enforce"); os.IsNotExist(e) {
+		return nil
+	}
+	_, e := command(15*time.Second, "/usr/sbin/restorecon", path)
+	return e
 }

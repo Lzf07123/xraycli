@@ -1,4 +1,4 @@
-package main
+package app
 
 import (
 	"context"
@@ -8,12 +8,15 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"xrayctl/internal/core"
+	"xrayctl/internal/probe"
 )
 
 type deployment struct {
 	service  service
 	fw       firewallCmd
-	probe    checkFunc
+	probe    probe.CheckFunc
 	install  func(string) error
 	validate func(bundle) error
 }
@@ -138,7 +141,7 @@ func (d deployment) status(path string, jsonOutput bool, out io.Writer) error {
 	}
 	listening := state.active && d.service.owns(state.pid, s.Port)
 	if jsonOutput {
-		_, e = out.Write(asJSON(object{"version": version, "revision": s.Revision, "service": unitName,
+		_, e = out.Write(asJSON(object{"version": core.Version, "revision": s.Revision, "service": unitName,
 			"active": state.active, "enabled": state.enabled, "listening": listening, "port": s.Port, "zone": s.Zone,
 			"runtime": runtimeRule, "permanent": permanentRule, "external": "unverified"}))
 	} else {
@@ -149,7 +152,7 @@ func (d deployment) status(path string, jsonOutput bool, out io.Writer) error {
 			return "否"
 		}
 		_, e = fmt.Fprintf(out, "%s · Xray %s · 修订 %s\n运行 %s · 开机启动 %s · %d/TCP 监听 %s\nfirewalld %s · 运行时 %s · 永久 %s · 外网未验证\n",
-			unitName, version, s.Revision, yes(state.active), yes(state.enabled), s.Port, yes(listening), s.Zone, yes(runtimeRule), yes(permanentRule))
+			unitName, core.Version, s.Revision, yes(state.active), yes(state.enabled), s.Port, yes(listening), s.Zone, yes(runtimeRule), yes(permanentRule))
 	}
 	if e != nil {
 		return e

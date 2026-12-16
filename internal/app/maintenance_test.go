@@ -1,4 +1,4 @@
-package main
+package app
 
 import (
 	"bytes"
@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"xrayctl/internal/core"
 )
 
 func deployForTest(t *testing.T, d deployment, r request) node {
@@ -133,7 +135,7 @@ func TestUninstallRejectsModifiedFiles(t *testing.T) {
 	if ok, err := verifiedCore(m.unit, "wrong"); err == nil || ok {
 		t.Fatal("accepted altered core")
 	}
-	if ok, err := verifiedCore(m.unit, digest([]byte("foreign"))); err != nil || !ok {
+	if ok, err := verifiedCore(m.unit, core.Digest([]byte("foreign"))); err != nil || !ok {
 		t.Fatal(err)
 	}
 }

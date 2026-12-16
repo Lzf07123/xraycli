@@ -1,4 +1,5 @@
-package main
+// Package probe checks candidate domain names and local TCP port availability.
+package probe
 
 import (
 	"context"
@@ -28,7 +29,7 @@ func shuffle[T any](xs []T) error {
 	return nil
 }
 
-func portRange(s string) (int, int, error) {
+func PortRange(s string) (int, int, error) {
 	a, b, _ := strings.Cut(s, "-")
 	lo, e1 := strconv.Atoi(a)
 	hi, e2 := strconv.Atoi(b)
@@ -38,8 +39,8 @@ func portRange(s string) (int, int, error) {
 	return lo, hi, nil
 }
 
-// Probe locally without opening a connection to another machine.
-func pickPort(lo, hi, exclude int) (int, error) {
+// PickPort briefly binds local TCP ports without connecting to a remote host.
+func PickPort(lo, hi, exclude int) (int, error) {
 	ports := make([]int, 0, hi-lo+1)
 	for p := lo; p <= hi; p++ {
 		if p != exclude {
@@ -70,7 +71,8 @@ func pickPort(lo, hi, exclude int) (int, error) {
 var label = regexp.MustCompile("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 var tld = regexp.MustCompile("^[a-z][a-z0-9-]+$")
 
-func domains(s string) ([]string, error) {
+// Domains parses, normalizes and deduplicates a user-supplied candidate list.
+func Domains(s string) ([]string, error) {
 	var names []string
 	seen := map[string]bool{}
 	for i, line := range strings.Split(s, "\n") {
@@ -118,7 +120,8 @@ func publicIPv4(ip netip.Addr) bool {
 	return ip.Is4() && ip.IsGlobalUnicast() && !ip.IsPrivate() && !shared.Contains(ip) && ip.As4()[0] != 0 && ip.As4()[0] < 224
 }
 
-func probe(ctx context.Context, name string) error {
+// Check validates DNS results and tests TLS and HTTP/2 on the first IPv4 address.
+func Check(ctx context.Context, name string) error {
 	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", name)
 	if err != nil {
 		return err
@@ -144,9 +147,10 @@ func probe(ctx context.Context, name string) error {
 	return handshake(ctx, net.JoinHostPort(ips[0].String(), "443"), name, nil)
 }
 
-type checkFunc func(context.Context, string) error
+type CheckFunc func(context.Context, string) error
 
-func pickSNI(ctx context.Context, names []string, exclude string, check checkFunc) (string, error) {
+// PickSNI tries candidates in random order until one passes or the budget expires.
+func PickSNI(ctx context.Context, names []string, exclude string, check CheckFunc) (string, error) {
 	if err := shuffle(names); err != nil {
 		return "", err
 	}

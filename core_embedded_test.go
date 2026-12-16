@@ -9,25 +9,27 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+
+	"xrayctl/internal/core"
 )
 
 func TestEmbeddedCore(t *testing.T) {
-	a := assets[runtime.GOARCH]
-	if digest(embeddedArchive) != a.archiveHash {
+	a, _ := core.ForArch(runtime.GOARCH)
+	if core.Digest(embeddedArchive) != a.ArchiveHash {
 		t.Fatal("unexpected embedded ZIP")
 	}
-	core, err := a.fetch("")
+	exe, err := a.Load("", defaultCore)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if digest(core) != a.exeHash {
+	if core.Digest(exe) != a.ExeHash {
 		t.Fatal("unexpected extracted Xray")
 	}
-	bad := filepath.Join(t.TempDir(), a.name)
+	bad := filepath.Join(t.TempDir(), a.Name)
 	if err = os.WriteFile(bad, []byte("damaged"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = a.fetch(bad); err == nil {
+	if _, err = a.Load(bad, defaultCore); err == nil {
 		t.Fatal("invalid explicit --archive silently replaced")
 	}
 }
@@ -57,13 +59,14 @@ func TestStandaloneBinaries(t *testing.T) {
 					t.Fatal("executable requires a dynamic loader")
 				}
 			}
-			for target, a := range assets {
-				zip, err := os.ReadFile(filepath.Join("bin", a.name))
+			for _, target := range []string{"amd64", "arm64"} {
+				a, _ := core.ForArch(target)
+				zip, err := os.ReadFile(filepath.Join("bin", a.Name))
 				if err != nil {
 					t.Fatal(err)
 				}
-				if digest(zip) != a.archiveHash || bytes.Contains(data, zip) != (target == arch) {
-					t.Fatalf("unexpected embedded archive %s", a.name)
+				if core.Digest(zip) != a.ArchiveHash || bytes.Contains(data, zip) != (target == arch) {
+					t.Fatalf("unexpected embedded archive %s", a.Name)
 				}
 			}
 		})

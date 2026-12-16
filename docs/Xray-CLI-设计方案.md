@@ -1,66 +1,65 @@
-# Xray-core 一键配置 CLI 设计方案
+# xrayctl 架构与恢复机制
 
-2026-12-16 · v0.6 · [部署与运维说明](../README.md) · [发布脚本](../scripts/release.sh)
+[首页](../README.md) · [运维手册](operations.md) · [源码与测试](development.md)
 
-## 1. 已实现的一键部署
+xrayctl v0.6 面向单机、单节点、单用户部署。管理程序按需运行，systemd 负责长期运行 Xray-core。节点使用 VLESS、REALITY 和 Vision，传输为 RAW/TCP。管理程序不接管系统中的其他 Xray 实例。
 
-```bash
-sudo ./xrayctl up --host 203.0.113.10 --sni-file domains.txt --show-uri
+## 包的职责
+
+```mermaid
+flowchart TD
+    Main["main.go 与架构相关文件"] -->|选择核心来源| App["internal/app"]
+    App -->|域名和端口检查| Probe["internal/probe"]
+    App -->|校验与解压| Core["internal/core"]
+    Main -->|内嵌或外置 ZIP| Core
+    App --> State["状态文件与修订目录"]
+    App --> Systemd["systemd"]
+    App --> Firewall["firewalld"]
+    Systemd --> Xray["独立的 Xray-core 进程"]
 ```
 
-节点地址为占位符，使用时请提供真实服务器 IPv4 或域名。首版为单机、单用户设计，使用 **VLESS + REALITY + Vision**，传输为 RAW/TCP。仅接受 RHEL、Rocky Linux、AlmaLinux、CentOS（含 Stream）和 Oracle Linux，发布包包含 amd64 和 arm64 核心及管理程序。
+- 根包选择构建方式，将核心来源传入 [app.Run](../internal/app/cli.go)。这让 `go build .` 继续使用根目录下的 `bin/`，同时保留完整包的外置 ZIP 方式。
+- [internal/probe](../internal/probe/) 只负责检查候选项。是否复用旧值、是否排除当前端口或站点由 [selection.go](../internal/app/selection.go) 决定。
+- [internal/core](../internal/core/) 保存固定版本和两种架构的预期摘要，校验压缩包及其中的可执行文件。落盘权限、SELinux 标签和核心进程验证由 [install.go](../internal/app/install.go) 处理。
 
-| 输入 | 行为 |
+## 一次部署的顺序
+
+1. **预检。** 校验平台、权限、路径和未完成记录。写操作获取状态锁，读取已有修订，检查服务单元、服务端配置及状态是否一致。发现同名服务或未知改动时停止。
+2. **选择参数。** 确认 firewalld 活动区域，检查授权站点、本机端口和已有规则。已运行节点通过 systemd 的主进程与监听套接字归属判断端口能否复用。`plan` 和 `up --dry-run` 到此结束。
+3. **准备修订。** 首次生成 UUIDv4、X25519 密钥对和 8 字节 short ID。客户端使用公钥，服务端保留私钥。渲染服务端 JSON、客户端 JSON 和导入链接，安装或校验核心，用 [Xray 配置检查](https://xtls.github.io/document/command.html) 验证双端配置。按节点参数的 SHA-256 存放修订。
+4. **激活服务。** 再次核对原服务，持久化变更记录。服务以动态用户运行，由 systemd 通过 [StandardInput=file](https://man7.org/linux/man-pages/man5/systemd.exec.5.html) 提供 root 专用配置。启动后要求同一主进程稳定监听 5 秒，再确认开机自启。
+5. **提交状态。** 分别处理 [firewalld](https://firewalld.org/documentation/man-pages/firewall-cmd.html) 运行时和永久规则，写入前记录，写入后回读。只清理此前由工具管理的旧规则。最后原子替换选参文件，并清理变更记录。
+
+只更改客户端地址时，服务端配置内容不变，健康服务无需重启。预检与激活之间的外部更改可能使部署失败，建议避免并发手工修改。
+
+## 文件与权限
+
+| 路径 | 用途 |
 | --- | --- |
-| `--host` | 用于客户端连接。首次指定或通过终端输入，不调用外部 IP 查询服务 |
-| `--sni-file` 或 `--target` | 授权列表随机筛选，或明确指定站点。回落目标使用该域名的 443 端口 |
-| `--port-range` 或 `--port` | 默认从 49152–65535 选空闲 TCP 端口，也可限定范围或指定固定值 |
-| `--zone` | 仅一个活动区域时自动使用，多个时首次需指定。运行时及永久规则独立管理 |
-| `--show-uri` | 在交互终端显示已生成的客户端链接，自动化可用 `export --out` |
+| `/usr/local/bin/xrayctl-core-26.11.9` | 固定版本的独立核心。已有文件摘要或权限不符时拒绝覆盖 |
+| `/etc/systemd/system/xrayctl.service` | 托管单元，动态用户、失败重启、开机自启 |
+| `/var/lib/xrayctl/selection.json` | 端口、SNI、区域、两层规则的归属和当前及上一修订编号 |
+| `/var/lib/xrayctl/selection.json.lock` | Linux 文件锁使用的普通文件。关掉文件描述符即释放锁，文件本身保留 |
+| `/var/lib/xrayctl/selection.json.pending` | 变更前后状态、原服务状态和已尝试写入的规则，不存储私钥 |
+| `/var/lib/xrayctl/server.json` | 当前服务端配置，供 systemd 读取 |
+| `/var/lib/xrayctl/revisions/<编号>/` | 含 `node.json`、`server.json`、`client.json` 和 `uri.txt`。修订目录权限为 `0700`，新建敏感文件权限为 `0600` |
 
-## 2. 现有方案与取舍
+历史修订中保留访问凭据和服务端私钥。请限制对修订目录及备份的访问，避免将真实配置纳入版本控制。使用 [prune](operations.md#清理与卸载) 管理历史修订。
 
-截至调研日，GitHub 标记的 [Xray-core 最新正式版为 v26.11.9](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9)。下表按项目文档和脚本接口比较，未在生产机上逐一安装。
+## 提交与恢复
 
-| 方案 | 已提供的能力 | 本方案的取舍 |
-| --- | --- | --- |
-| [XTLS/Xray-install](https://github.com/XTLS/Xray-install/blob/main/README_zh-Hans.md) | 官方 Linux 核心安装、更新、离线安装和 systemd 服务管理。[安装脚本](https://github.com/XTLS/Xray-install/blob/main/install-release.sh)会为新安装创建空配置 | 沿用官方发布物和非特权服务的做法，单独管理自己的服务与配置，避免覆盖原有实例 |
-| [233boy/Xray](https://github.com/233boy/Xray) | 可通过 add、change、info、url、qr 等子命令操作节点 | 保留短命令和链接导出，用独立命令名避免与核心的 xray 命令冲突 |
-| [mack-a/v2ray-agent](https://github.com/mack-a/v2ray-agent) | 多核心、多协议、证书和分流管理。Docker Reality 版支持菜单和命令行参数 | 参考双入口设计。首版只做一种部署方式和一个协议组合，缩小升级与恢复的测试范围 |
+[transaction.go](../internal/app/transaction.go) 负责协调文件、服务和防火墙。普通错误会立即尝试回退。异常退出后，再次写入前必须先处理待恢复记录。操作方法见[中断恢复](operations.md#恢复中断的变更)。
 
-**选型建议**　已有 Docker 且只想快速部署，可优先评估 v2ray-agent 的 Docker Reality 模式。已有官方安装且只想更新核心，可直接使用官方脚本。值得自建 CLI 的需求是反复执行同一条命令仍保持相同凭据、可预览变更、失败能恢复，以及能把结果交给自动化工具判断。
-
-## 3. 安装与运行
-
-1. **检查环境**　校验系统、权限和状态路径，检查同名服务以及 firewalld 区域。写操作使用 Linux 文件锁串行化，预览不创建锁。已有 v0.4 默认选参记录可直接复用。
-2. **选参**　检查候选域名的 IPv4、证书、主机名、TLS 1.3 与 HTTP/2。端口检查使用本机 IPv4 TCP 绑定，已有实例使用 systemd 主进程和监听套接字归属判断。
-3. **安装核心**　固定 [Xray-core v26.11.9](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9)。显式指定的 ZIP 优先。默认单文件构建仅内嵌目标架构的官方 ZIP。完整包内的管理程序使用外置 ZIP，缺失时可通过 HTTPS 获取。校验压缩包和可执行文件的 SHA-256。核心放在 `/usr/local/bin/xrayctl-core-26.11.9`，不替换系统 xray。
-4. **生成双端配置**　首次生成 UUIDv4、X25519 密钥对和 8 字节 short ID。服务端写入 privateKey，客户端使用对应的 password，[链接](https://github.com/XTLS/Xray-core/discussions/716)使用 pbk。两端 flow 均为 `xtls-rprx-vision`。应用前使用 [run -test](https://xtls.github.io/document/command.html) 校验两份 JSON。
-5. **启动服务**　生成 `/etc/systemd/system/xrayctl.service`。systemd 通过 [StandardInput=file](https://man7.org/linux/man-pages/man5/systemd.exec.5.html) 将当前服务端配置提供给动态用户，核心用 `-format json -c stdin:` 读取。服务限制能力为 CAP_NET_BIND_SERVICE。按主进程监听套接字验证，要求稳定 5 秒，随后开启开机自启。
-6. **更新防火墙和提交状态**　在对应区域补齐并回读 [firewalld](https://firewalld.org/documentation/man-pages/firewall-cmd.html) 运行时与永久 TCP 端口规则，切换时只移除工具管理的旧规则。最后原子更新 `/var/lib/xrayctl/selection.json`。
-7. **保留凭据**　当前服务端配置在 `/var/lib/xrayctl/server.json`。修订按节点参数摘要编号，保存在 `/var/lib/xrayctl/revisions/<编号>/`。其中 `uri.txt` 是完整链接，`client.json` 可供 Xray 客户端使用。敏感文件权限为 0600。
-
-## 4. 管理命令
-
-| 命令 | 作用 |
+| 读取到的状态 | 恢复动作 |
 | --- | --- |
-| `plan` 或 `up --dry-run` | 预览地址、端口、SNI 和区域。只读检查，随机结果不锁定 |
-| `up` | 部署或复用已有配置，补齐服务和防火墙状态 |
-| `up --rotate-port` | 选择不同端口并更新客户端配置 |
-| `up --rotate-sni --sni-file domains.txt` | 从列表选择不同 SNI |
-| `status` | 默认输出 JSON，`--json=false` 输出中文摘要，不显示访问凭据 |
-| `export` | 显示当前修订的客户端链接 |
-| `export --format json --out ./client.json` | 写入新的客户端配置文件，拒绝覆盖 |
-| `rollback` | 在当前核心版本下恢复上一成功修订 |
-| `recover` | 预览中断恢复方案，添加 `--apply` 执行 |
-| `uninstall` | 预览卸载托管服务与规则，添加 `--apply` 执行，可选 `--remove-core`，保留修订 |
-| `prune` | 清理前预览，保留当前和上一修订。无部署时必须显式传入 `--all`。添加 `--apply` 才删除 |
-| `select` | 兼容部署前的独立选参和防火墙操作。已部署实例须使用 up |
+| 与原状态相同 | 从原修订恢复服务，逆序检查并撤销尝试过的规则变更 |
+| 已切换到新状态，或卸载已删除原状态文件 | 保留已提交的结果，只清理待恢复记录 |
+| 与新旧状态都不符 | 停止恢复，保留记录供排查 |
 
-## 5. 故障边界与验证
+若新旧状态相同，例如只修复缺失的规则，则以清除记录为完成标志。服务恢复失败时仍会尝试撤回新放行的端口，待服务恢复后再重新开放旧端口。首次安装失败可能保留已校验的核心和部分修订。损坏的存储、缺失的修订或人工并发变更可能需要手动核对。
 
-- systemd 和防火墙写操作开始前先持久化 `selection.json.pending`。每次变更规则前记录该规则，以便命令超时或进程中断后回读。服务单元和配置必须与预期内容匹配，恢复时从修订重建服务端配置。
-- `selection.json` 的原子替换或卸载时删除该文件标志着状态提交。状态未改变的修复以清除恢复记录为完成标志。普通错误会立即尝试回退，非正常退出后由 `recover --apply` 核对状态并恢复或清理记录。断电、存储故障和并发管理员变更仍需核对。
-- 锁文件保留在磁盘上，进程退出后内核自动释放锁。升级时不接管旧版目录锁。历史修订清理不递归删除目录，只有已知的四份文件与生成内容完全一致才会删除。
-- 状态检查覆盖本机。云安全组、端口映射与外网连接需在实际网络环境验证。部署过程中不更改云安全组或关闭 SELinux。
-- 本地测试使用官方 Windows 核心验证双端 JSON，并从导入链接重新生成客户端出站，经本机两个真实核心访问临时 TLS 站点。只在测试中允许到该站点的环回流量。两种 Linux ZIP 均完成双重摘要校验。systemd 和 firewalld 的变更、卸载、中断恢复和失败重试通过模拟测试。v0.6 新增操作尚未在真实 RHEL 主机上验证。
+## 设计参考
+
+- [Xray-core v26.11.9 官方发布物](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9) 与[对应源码](https://github.com/XTLS/Xray-core/tree/v26.11.9)。嵌入和分发均保留原 ZIP、README 和许可证。
+- [XTLS/Xray-install](https://github.com/XTLS/Xray-install/blob/main/README_zh-Hans.md) 提供核心安装与更新。xrayctl 使用独立路径与单元名，避免覆盖已有实例。
+- [233boy/Xray](https://github.com/233boy/Xray) 和 [v2ray-agent](https://github.com/mack-a/v2ray-agent) 提供多种节点管理入口。xrayctl 保留单一协议组合，以便验证重复执行、失败恢复及自动化输出。

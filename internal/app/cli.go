@@ -1,4 +1,5 @@
-package main
+// Package app coordinates xrayctl commands, persistent state and host services.
+package app
 
 import (
 	"bufio"
@@ -10,6 +11,9 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"xrayctl/internal/core"
+	"xrayctl/internal/probe"
 )
 
 const help = "xrayctl v0.6 · RHEL 系 VLESS + REALITY + Vision\n" +
@@ -58,7 +62,8 @@ func prompt(r *request) error {
 	return nil
 }
 
-func cli(args []string) error {
+// Run handles a single command using the core source selected at build time.
+func Run(args []string, source core.Source) error {
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
 		fmt.Println(help)
 		return nil
@@ -109,7 +114,7 @@ func cli(args []string) error {
 	}
 	if action == "up" || action == "rollback" {
 		fs.BoolVar(&show, "show-uri", false, "成功后在交互终端显示敏感的客户端链接")
-		fs.StringVar(&r.archive, "archive", "", "官方 v"+version+" 本地核心 ZIP，首次安装时使用")
+		fs.StringVar(&r.archive, "archive", "", "官方 v"+core.Version+" 本地核心 ZIP，首次安装时使用")
 	}
 	if action == "up" {
 		fs.BoolVar(&nonInteractive, "non-interactive", false, "缺少首次参数时直接报错")
@@ -159,7 +164,13 @@ func cli(args []string) error {
 			}
 		}
 	}
-	d := deployment{systemService(), firewallCLI, probe, ensureCore, func(b bundle) error { return verifyConfigs(corePath, b) }}
+	d := deployment{
+		service:  systemService(),
+		fw:       firewallCLI,
+		probe:    probe.Check,
+		install:  func(path string) error { return ensureCore(path, source) },
+		validate: func(b bundle) error { return verifyConfigs(corePath, b) },
+	}
 	if path != defaultState {
 		d.service = service{}
 	}
@@ -177,7 +188,7 @@ func cli(args []string) error {
 	case "select":
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		data, e := selectParams(ctx, r.options, probe, firewallCLI)
+		data, e := selectParams(ctx, r.options, d.probe, d.fw)
 		if e != nil {
 			return e
 		}
@@ -194,20 +205,13 @@ func cli(args []string) error {
 		return e
 	}
 	if r.dry {
-		fmt.Printf("预览 · Xray %s · %s:%d/TCP · SNI %s · firewalld %s · 未写入，随机结果可能改变\n", version, n.Host, n.Port, n.SNI, n.Zone)
+		fmt.Printf("预览 · Xray %s · %s:%d/TCP · SNI %s · firewalld %s · 未写入，随机结果可能改变\n", core.Version, n.Host, n.Port, n.SNI, n.Zone)
 		return nil
 	}
-	fmt.Printf("Xray %s · %s 已启动并启用开机启动\n入口 %s:%d/TCP · SNI %s · firewalld %s 运行时及永久规则已确认\n外网未验证，请确认云安全组和 NAT 允许该端口。\n", version, unitName, n.Host, n.Port, n.SNI, n.Zone)
+	fmt.Printf("Xray %s · %s 已启动并启用开机启动\n入口 %s:%d/TCP · SNI %s · firewalld %s 运行时及永久规则已确认\n外网未验证，请确认云安全组和 NAT 允许该端口。\n", core.Version, unitName, n.Host, n.Port, n.SNI, n.Zone)
 	fmt.Printf("客户端链接已保存至 %s，使用 export 查看。请勿公开分享。\n", filepath.Join(filepath.Dir(path), "revisions", n.id(), "uri.txt"))
 	if show {
 		return export(path, "uri", "")
 	}
 	return nil
-}
-
-func main() {
-	if e := cli(os.Args[1:]); e != nil {
-		fmt.Fprintln(os.Stderr, e)
-		os.Exit(1)
-	}
 }

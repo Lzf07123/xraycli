@@ -1,4 +1,4 @@
-package main
+package app
 
 import (
 	"bytes"
@@ -69,21 +69,6 @@ func TestLinkAndRevision(t *testing.T) {
 		t.Fatal("untrusted path")
 	}
 }
-func TestPinnedAssets(t *testing.T) {
-	folder := os.Getenv("XRAY_ARCHIVES")
-	if folder == "" {
-		t.Skip("set XRAY_ARCHIVES for official ZIP tests")
-	}
-	for _, a := range assets {
-		if _, e := a.fetch(filepath.Join(folder, a.name)); e != nil {
-			t.Fatal(e)
-		}
-		if _, e := a.unpack([]byte("damaged")); e == nil {
-			t.Fatal("digest mismatch ignored")
-		}
-	}
-}
-
 func tcpPort(t *testing.T) int {
 	l, e := net.Listen("tcp4", "127.0.0.1:0")
 	if e != nil {

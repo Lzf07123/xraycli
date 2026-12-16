@@ -1,4 +1,4 @@
-package main
+package app
 
 import (
 	"errors"
@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+
+	"xrayctl/internal/core"
 )
 
 func (d deployment) uninstall(path string, apply, removeCore bool) error {
@@ -34,11 +36,17 @@ func (d deployment) uninstall(path string, apply, removeCore bool) error {
 		fmt.Printf("停止并移除 %s 和当前服务端配置，保留历史修订\n", unitName)
 		update = func() error { return d.service.remove(dir, prior) }
 	}
+	var coreHash string
 	if removeCore {
+		asset, ok := core.ForArch(runtime.GOARCH)
+		if !ok {
+			return errors.New("仅提供 amd64 和 arm64 安装包")
+		}
+		coreHash = asset.ExeHash
 		if err = preparePath(corePath, true); err != nil {
 			return err
 		}
-		removeCore, err = verifiedCore(corePath, assets[runtime.GOARCH].exeHash)
+		removeCore, err = verifiedCore(corePath, coreHash)
 		if err != nil {
 			return err
 		}
@@ -68,7 +76,7 @@ func (d deployment) uninstall(path string, apply, removeCore bool) error {
 	}
 	// Keep the executable available until any rollback is no longer needed.
 	if removeCore {
-		ok, err := verifiedCore(corePath, assets[runtime.GOARCH].exeHash)
+		ok, err := verifiedCore(corePath, coreHash)
 		if err != nil {
 			return err
 		}
@@ -97,7 +105,7 @@ func verifiedCore(path, hash string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if digest(data) != hash {
+	if core.Digest(data) != hash {
 		return false, errors.New("独立核心摘要不匹配，拒绝删除")
 	}
 	return true, nil

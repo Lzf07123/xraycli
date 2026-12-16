@@ -1,4 +1,4 @@
-package main
+package app
 
 import (
 	"errors"
@@ -168,17 +168,6 @@ func (m service) checkFiles(dir string, old selection) (serviceState, error) {
 		return s, errors.New("服务端配置已被改动，未覆盖")
 	}
 	return s, nil
-}
-
-func managedFile(path string) (string, error) {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return "", err
-	}
-	if !info.Mode().IsRegular() {
-		return "", fmt.Errorf("拒绝操作非普通文件 %s", path)
-	}
-	return readSmall(path)
 }
 
 func (m service) activate(dir string, prior serviceState, next selection, b bundle) (err error) {

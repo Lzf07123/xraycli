@@ -2,8 +2,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export LC_ALL=C
+shopt -s globstar
 assets=(bin/Xray-linux-64.zip bin/Xray-linux-arm64-v8a.zip)
-sources=(README.md go.mod domains.example.txt *.go scripts/release.sh)
+# One manifest drives verification, staging and packaging, including nested Go packages.
+sources=(README.md docs/*.md go.mod domains.example.txt *.go internal/**/*.go scripts/release.sh)
 manifest=(xrayctl "${assets[@]}" "${sources[@]}")
 if [[ ${1:-} == --update-checksums ]]; then
   sha256sum -b "${manifest[@]}" > SHA256SUMS
@@ -12,7 +14,7 @@ fi
 # The packaged copy also lists the two compiled executables.
 source_list() { grep -vE ' \*bin/xrayctl-linux-(amd64|arm64)$' "$1"; }
 sha256sum -b "${manifest[@]}" | diff -u <(source_list SHA256SUMS) -
-XRAY_ARCHIVES="$PWD/bin" go test -count=1 -run '^TestPinnedAssets$' .
+XRAY_ARCHIVES="$PWD/bin" go test -count=1 -run '^TestPinnedAssets$' ./internal/core
 version=$(go run . help | awk 'NR==1 {print $2}')
 [[ "$version" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || exit 1
 if [[ ${GITHUB_REF_TYPE:-} == tag && $version != "$GITHUB_REF_NAME" ]]; then
@@ -30,10 +32,8 @@ cleanup() {
 }
 trap cleanup EXIT
 root=$stage/xrayctl
-mkdir -p "$root/bin" "$root/scripts"
-cp xrayctl README.md go.mod domains.example.txt ./*.go "$root/"
-cp scripts/release.sh "$root/scripts/"
-cp "${assets[@]}" "$root/bin/"
+mkdir -p "$root"
+cp --parents "${manifest[@]}" "$root/"
 programs=(xrayctl)
 standalone=()
 for arch in amd64 arm64; do

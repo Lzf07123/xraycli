@@ -1,4 +1,4 @@
-package main
+package app
 
 import (
 	"crypto/ecdh"
@@ -17,6 +17,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"xrayctl/internal/probe"
 )
 
 const flow = "xtls-rprx-vision"
@@ -31,7 +33,7 @@ func address(s string) (string, error) {
 	if ip, e := netip.ParseAddr(s); e == nil && ip.Is4() && ip.IsGlobalUnicast() && !ip.IsLoopback() {
 		return ip.String(), nil
 	}
-	names, e := domains(s)
+	names, e := probe.Domains(s)
 	if e == nil && len(names) == 1 && names[0] == strings.ToLower(s) {
 		return names[0], nil
 	}

@@ -2,9 +2,13 @@
 
 package main
 
-import _ "embed"
+import (
+	_ "embed"
+
+	"xrayctl/internal/core"
+)
 
 //go:embed bin/Xray-linux-arm64-v8a.zip
 var embeddedArchive []byte
 
-func (a asset) defaultCore() ([]byte, error) { return a.unpack(embeddedArchive) }
+func defaultCore(a core.Asset) ([]byte, error) { return a.Unpack(embeddedArchive) }

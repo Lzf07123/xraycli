@@ -1,0 +1,74 @@
+# 安装与升级
+
+[首页](../README.md) · [命令与故障处理](operations.md) · [开发与发布](development.md)
+
+## 检查服务器
+
+```bash
+uname -m
+cat /etc/os-release
+systemctl --version
+sudo firewall-cmd --state
+sudo firewall-cmd --get-active-zones
+```
+
+- 支持 `x86_64` 和 `aarch64`。系统按 `/etc/os-release` 的 `ID` 判断，接受 `rhel`、`rocky`、`almalinux`、`centos`、`ol`。
+- 需要 systemd 239 或更高版本，firewalld 的状态应为 `running`。工具不会启用停止的防火墙，也不会关闭 SELinux。启用 SELinux 时需要 `restorecon`。
+- 除帮助外，管理命令需要 root 权限。目标站点检查依赖 DNS、IPv4 网络和系统 CA 证书。单文件程序只省去核心下载，仍会在线检查站点。
+- 仅有一个活动防火墙区域时会自动使用。首次部署有多个活动区域时，核对入站网卡绑定，再给 `plan` 和 `up` 加上相同的参数，例如 `--zone public`。
+
+## 单文件程序
+
+按[首页的架构表和安装步骤](../README.md#1-选择安装文件)校验程序并安装到 `/usr/local/bin/xrayctl`。程序可以直接运行，无需 Bash 启动脚本。
+
+首次执行 `up` 时，程序会校验内置 ZIP 和其中的核心文件，将核心写入 `/usr/local/bin/xrayctl-core-26.11.9`。systemd 单独运行该核心。安装 CLI 本身不会启动服务或修改防火墙。
+
+## 完整包
+
+从[发布页](https://github.com/Lzf07123/xraycli/releases)下载同一版本的 `xrayctl-rhel-v0.6.tar.gz` 和 `.sha256` 文件。在空目录中校验并解压。
+
+```bash
+sha256sum -c xrayctl-rhel-v0.6.tar.gz.sha256 &&
+  tar -xzf xrayctl-rhel-v0.6.tar.gz &&
+  cd xrayctl &&
+  sha256sum -c SHA256SUMS &&
+  ./xrayctl help
+```
+
+完整包里的 `./xrayctl` 是按架构选择程序的启动脚本。请保留它和 `bin/` 的相对位置。使用完整包时，将本文及[运维文档](operations.md)里的 `/usr/local/bin/xrayctl` 替换为解压目录下的 `./xrayctl`。源码检出目录只包含启动脚本和核心 ZIP，管理程序需要[自行构建](development.md#构建发布包)。
+
+已有相同版本的独立核心时，程序校验后复用。首次安装时若指定 `--archive`，优先使用该文件，校验失败会停止。否则单文件程序读取内嵌 ZIP，完整包使用管理程序同目录的原始 ZIP，后者缺失才会通过 HTTPS 下载。
+
+## 选择回落站点
+
+`--host` 是客户端连接的服务器 IPv4 或域名，不带协议和端口。`--target` 是独立的 TLS 站点，供 REALITY 使用。两者不能填写同一个名称。工具不会调用外部服务猜测服务器公网地址。
+
+**请只填写有权使用的站点。** 根据 [REALITY 配置说明](https://xtls.github.io/config/transports/reality.html)，未通过认证的连接可能被转发到目标站点。请确认授权及流量影响。
+
+- 只有一个固定站点时，使用 `--target tls.example.com`，将示例域名替换为真实域名。
+- 有多个候选时，使用 `--sni-file domains.txt`。按[示例文件](../domains.example.txt)准备 1–32 个不同的纯域名，每行一个，可用 `#` 写注释。不要填写协议、通配符、路径或端口。
+- 两个参数互斥。首次选择会打乱列表，检查 DNS 返回的 IPv4 地址，在首个地址的 443 端口验证 TLS 1.3、证书信任链、主机名和 HTTP/2。每个候选最多 5 秒，候选检查共用 30 秒预算。
+
+## 首次部署
+
+在终端执行 `sudo /usr/local/bin/xrayctl up` 可交互输入地址和域名列表路径。自动化部署使用 `--non-interactive`，缺少首次参数时会直接报错。
+
+以下示例使用候选文件和受限的端口范围。请替换示例地址，提前确认云安全组和端口映射。
+
+```bash
+sudo /usr/local/bin/xrayctl plan --host 203.0.113.10 --sni-file domains.txt --port-range 52000-52999
+sudo /usr/local/bin/xrayctl up --host 203.0.113.10 --sni-file domains.txt --port-range 52000-52999 --non-interactive
+sudo /usr/local/bin/xrayctl status
+```
+
+默认从 49152–65535 选择可绑定的 TCP 端口。自定义范围须在 1024–65535 内。固定端口使用 `--port 54433`，与 `--port-range` 互斥，占用时直接失败。firewalld 只会放行选中的端口。工具不会修改云安全组或 NAT。
+
+成功后可[导出客户端凭据](operations.md#导出客户端凭据)。如果客户端无法连接，先[检查本机状态和网络](operations.md#检查连接)。
+
+## 升级已有节点
+
+**从 v0.5 更新到 v0.6** 时，将新版 CLI 安装到原管理程序路径，或在新目录解压完整包。先执行 `sudo /usr/local/bin/xrayctl status --json=false`。两版使用相同的核心版本、服务单元和状态格式。只更新 CLI 无需重新部署、重启服务或重新导入链接。
+
+v0.6 的写操作会留下普通文件 `selection.json.lock`。进程退出时内核自动释放锁，文件保留是正常现象。请统一使用新版管理节点，旧版会把该文件视为锁冲突。若同名路径是 v0.5 遗留的**目录**，请先检查是否仍有进程运行，并核对服务配置、选参状态及防火墙规则。新版不会接管旧目录，也无法恢复旧版没有记录的变更。
+
+**从 v0.4 迁移** 时，如果已通过默认路径执行过 `select`，首次 `up` 可以复用选参状态，只需补充 `--host`。部署后统一使用 `up` 变更配置。

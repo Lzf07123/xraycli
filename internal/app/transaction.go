@@ -1,4 +1,4 @@
-package main
+package app
 
 import (
 	"encoding/json"
@@ -48,16 +48,6 @@ func checkPending(path string) error {
 		return err
 	}
 	return fmt.Errorf("发现未完成的变更 %s.pending，请先运行 recover 检查", path)
-}
-
-func removeFile(path string) error {
-	if err := os.Remove(path); err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
-	}
-	return syncDir(filepath.Dir(path))
 }
 
 func (d deployment) apply(path string, old, next selection, prior serviceState, changes []change, update func() error) error {

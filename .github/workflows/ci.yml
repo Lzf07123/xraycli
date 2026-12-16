@@ -18,10 +18,10 @@ jobs:
           cache: false
       - name: Check source and pinned core archives
         run: |
-          test -z "$(gofmt -l ./*.go)"
+          test -z "$(gofmt -l ./*.go internal)"
           go vet ./...
           go vet -tags externalcore ./...
-          XRAY_ARCHIVES="$PWD/bin" go test -count=1 -run '^TestPinnedAssets$' .
+          XRAY_ARCHIVES="$PWD/bin" go test -count=1 -run '^TestPinnedAssets$' ./internal/core
       - name: Test with local Xray and race detection
         run: |
           unzip -p bin/Xray-linux-64.zip xray > "$RUNNER_TEMP/xray"
@@ -39,6 +39,8 @@ jobs:
           sha256sum -c SHA256SUMS
           ./xrayctl help
           test -x bin/xrayctl-linux-arm64
+          go build -o "$RUNNER_TEMP/xrayctl-from-source" .
+          "$RUNNER_TEMP/xrayctl-from-source" help
       - uses: actions/upload-artifact@v4
         with:
           name: xrayctl-rhel

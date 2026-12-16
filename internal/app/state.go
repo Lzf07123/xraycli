@@ -1,0 +1,119 @@
+package app
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"xrayctl/internal/probe"
+)
+
+type selection struct {
+	Schema       string `json:"schema"`
+	Port         int    `json:"port"`
+	SNI          string `json:"sni"`
+	Target       string `json:"target"`
+	Zone         string `json:"zone"`
+	OwnRuntime   bool   `json:"managed_runtime"`
+	OwnPermanent bool   `json:"managed_permanent"`
+	Revision     string `json:"revision,omitempty"`
+	Previous     string `json:"previous,omitempty"`
+}
+
+const schema = "xrayctl/selection/v1"
+
+func readSmall(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, 65537))
+	if len(b) > 65536 {
+		return "", errors.New("文件超过 64 KiB")
+	}
+	return string(b), err
+}
+
+func load(path string) (selection, error) {
+	var s selection
+	data, err := readSmall(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return s, nil
+	}
+	if err != nil {
+		return s, err
+	}
+	dec := json.NewDecoder(strings.NewReader(data))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&s) != nil || dec.Decode(new(any)) != io.EOF || !s.valid() {
+		return selection{}, errors.New("状态文件格式错误或来自其他程序，拒绝覆盖")
+	}
+	return s, nil
+}
+
+func (s selection) valid() bool {
+	if s.Schema != schema || s.Port < 1 || s.Port > 65535 || s.Target != s.SNI+":443" {
+		return false
+	}
+	if s.Revision != "" && !revisionID.MatchString(s.Revision) || s.Previous != "" && (s.Revision == "" || !revisionID.MatchString(s.Previous)) {
+		return false
+	}
+	names, err := probe.Domains(s.SNI)
+	return err == nil && len(names) == 1 && names[0] == s.SNI &&
+		(zoneName.MatchString(s.Zone) || (s.Zone == "" && !s.OwnRuntime && !s.OwnPermanent && s.Revision == ""))
+}
+
+func save(path string, data []byte) error {
+	return saveMode(path, data, 0600)
+}
+
+func saveMode(path string, data []byte, mode os.FileMode) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".selection-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if err := f.Chmod(mode); err != nil {
+		f.Close()
+		return err
+	}
+	if _, err = f.Write(data); err == nil {
+		err = f.Sync()
+	}
+	if e := f.Close(); err == nil {
+		err = e
+	}
+	if err != nil {
+		return err
+	}
+	if err = os.Rename(f.Name(), path); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(path))
+}
+
+func managedFile(path string) (string, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("拒绝操作非普通文件 %s", path)
+	}
+	return readSmall(path)
+}
+
+func removeFile(path string) error {
+	if err := os.Remove(path); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	return syncDir(filepath.Dir(path))
+}
