@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -51,31 +50,18 @@ func (a asset) unpack(data []byte) ([]byte, error) {
 }
 
 func (a asset) fetch(archive string) ([]byte, error) {
-	var in io.ReadCloser
-	if archive != "" {
-		f, e := os.Open(archive)
-		if e != nil {
-			return nil, e
-		}
-		in = f
-	} else {
-		client := http.Client{Timeout: 2 * time.Minute, CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) > 5 || req.URL.Scheme != "https" {
-				return errors.New("拒绝该下载重定向")
-			}
-			return nil
-		}}
-		resp, e := client.Get("https://github.com/XTLS/Xray-core/releases/download/v" + version + "/" + a.name)
-		if e != nil {
-			return nil, fmt.Errorf("下载核心失败，可用 --archive 指定官方 ZIP，%w", e)
-		}
-		in = resp.Body
-		if resp.StatusCode != 200 {
-			in.Close()
-			return nil, fmt.Errorf("下载失败 %s", resp.Status)
-		}
+	if archive == "" {
+		return a.defaultCore()
+	}
+	in, err := os.Open(archive)
+	if err != nil {
+		return nil, err
 	}
 	defer in.Close()
+	return a.readArchive(in)
+}
+
+func (a asset) readArchive(in io.Reader) ([]byte, error) {
 	data, e := io.ReadAll(io.LimitReader(in, 32<<20))
 	if e != nil {
 		return nil, e
@@ -130,18 +116,6 @@ func ensureCore(archive string) error {
 	}
 	if !os.IsNotExist(e) {
 		return e
-	}
-	// The full distribution ships the unmodified upstream archives next
-	// to the CLI binaries. The same pinned hashes apply to all sources.
-	if archive == "" {
-		if self, err := os.Executable(); err == nil {
-			local := filepath.Join(filepath.Dir(self), a.name)
-			if _, err = os.Stat(local); err == nil {
-				archive = local
-			} else if !os.IsNotExist(err) {
-				return err
-			}
-		}
 	}
 	exe, e := a.fetch(archive)
 	if e != nil {

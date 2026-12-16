@@ -4,13 +4,36 @@
 
 ## 从 v0.5 升级
 
-在服务器的新目录解压完整的 v0.6 包，校验后先运行 `sudo ./xrayctl status --json=false`。既有部署继续使用相同的 Xray-core、systemd 单元、状态格式和凭据。只更新管理工具无需重新部署或重启服务。源码检出目录不再附带预编译的管理程序，构建方法见文末。
+下载对应架构的单文件程序，或在服务器的新目录解压完整的 v0.6 包，校验后先运行 `sudo ./xrayctl status --json=false`。既有部署继续使用相同的 Xray-core、systemd 单元、状态格式和凭据。只更新管理工具无需重新部署或重启服务。源码检出目录不再附带预编译的管理程序，构建方法见文末。
 
 v0.6 在首次写操作后会留下普通文件 `selection.json.lock`。Linux 内核在进程退出时释放锁，文件保留是正常现象。请统一使用 v0.6 管理该节点，旧版会将这个文件视为锁冲突。如果发现的是 v0.5 留下的同名**目录**，新版会停止写入。请核对旧进程、配置和规则后再处理旧目录。v0.6 无法还原旧版本中断前未记录的操作。
 
 ## 快速开始
 
-在目标服务器使用完整发布包。需要 root、systemd 239 或更高版本、运行中的 firewalld、系统 CA 证书和正常的 DNS。启用 SELinux 时须具备 `restorecon`。仅接受 `/etc/os-release` 的 ID 为 `rhel`、`rocky`、`almalinux`、`centos`、`ol` 的 Linux 系统。包含 x86_64 和 aarch64 两种架构。
+需要 root、systemd 239 或更高版本、运行中的 firewalld、系统 CA 证书和正常的 DNS。启用 SELinux 时须具备 `restorecon`。仅接受 `/etc/os-release` 的 ID 为 `rhel`、`rocky`、`almalinux`、`centos`、`ol` 的 Linux 系统。支持 x86_64 和 aarch64 两种架构。
+
+### 单文件安装
+
+运行 `uname -m` 确认架构。从 [GitHub Releases](https://github.com/Lzf07123/xraycli/releases) 下载对应的可执行文件和同名 `.sha256` 校验文件。
+
+| 服务器架构 | 可执行文件 |
+| --- | --- |
+| x86_64 | `xrayctl-linux-amd64` |
+| aarch64 | `xrayctl-linux-arm64` |
+
+在下载目录校验后安装，以下示例用于 x86_64。aarch64 请把两处 `amd64` 换为 `arm64`。
+
+```bash
+sha256sum -c xrayctl-linux-amd64.sha256
+sudo install -m 0755 xrayctl-linux-amd64 /usr/local/bin/xrayctl
+/usr/local/bin/xrayctl help
+```
+
+单文件内置对应架构的官方核心 ZIP，不依赖启动脚本、外部 ZIP 或核心下载。首次部署会将校验过的核心写入 `/usr/local/bin/xrayctl-core-26.11.9` 供 systemd 使用，配置和状态仍写入原目录。域名检查仍需 DNS 和网络。下文的 `./xrayctl` 在此安装方式下换为 `/usr/local/bin/xrayctl`。
+
+### 完整包安装
+
+如需两种架构、源码和示例域名列表，可选用完整包。
 
 ```bash
 sha256sum -c xrayctl-rhel-v0.6.tar.gz.sha256
@@ -19,7 +42,9 @@ cd xrayctl
 sha256sum -c SHA256SUMS
 ```
 
-以下示例为占位符。将 `203.0.113.10` 换成客户端能访问的公网 IPv4 或域名。将 `domains.example.txt` 复制为 `domains.txt` 并替换成你有权使用的真实 TLS 站点，每行一个纯域名。程序只在这个列表内筛选。已有候选文件时直接指定其路径。
+### 部署节点
+
+以下示例为占位符。将 `203.0.113.10` 换成客户端能访问的公网 IPv4 或域名。创建 `domains.txt`，每行写一个你有权使用的真实 TLS 站点的纯域名。完整包提供 `domains.example.txt` 作为示例。程序只在这个列表内筛选。已有候选文件时直接指定其路径。
 
 ```bash
 sudo ./xrayctl up --host 203.0.113.10 --sni-file domains.txt --show-uri
@@ -92,7 +117,7 @@ sudo ./xrayctl rollback --show-uri
 | `/var/lib/xrayctl/server.json` | 当前服务端配置，root 专用，通过标准输入传给服务 |
 | `/var/lib/xrayctl/revisions/<编号>/` | `node.json`、`server.json`、`client.json`、`uri.txt`，包含敏感信息 |
 
-完整发布包在 `bin/` 内附 [Xray-core v26.11.9 官方 ZIP](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9)，保留原始 README 和许可证。[对应源码](https://github.com/XTLS/Xray-core/tree/v26.11.9) 可从项目仓库取得。首次安装优先使用 `--archive` 指定的官方 ZIP，其次使用同目录的 ZIP，缺失时通过 HTTPS 下载。安装前同时验证 ZIP 和核心文件 SHA-256，只解出此配置需要的 xray 可执行文件。已安装同版本时校验复用，后续运行服务无需留着解压目录。管理节点时仍需使用本包中的 CLI。
+单文件程序内嵌、完整发布包在 `bin/` 中提供 [Xray-core v26.11.9 官方 ZIP](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9)，保留原始 README 和许可证。[对应源码](https://github.com/XTLS/Xray-core/tree/v26.11.9) 可从项目仓库取得。首次安装优先使用 `--archive` 指定的官方 ZIP。省略该参数时，单文件程序使用内嵌 ZIP，完整包的管理程序使用同目录的 ZIP，后者缺失时通过 HTTPS 下载。安装前同时验证 ZIP 和核心文件 SHA-256，只解出此配置需要的 xray 可执行文件。已安装同版本时校验复用，后续运行服务无需留着解压目录。管理节点时仍需保留 CLI。
 
 ## 可用性和权限边界
 
@@ -106,20 +131,26 @@ sudo ./xrayctl rollback --show-uri
 
 源码使用 Go 1.22+ 标准库。在源码目录运行 `go test ./...`、`go vet ./...`。设置 `XRAY_TEST_EXE` 为可信核心的绝对路径可运行双端配置校验及本机 HTTPS 传输测试。设置 `XRAY_ARCHIVES` 为两个官方 ZIP 所在目录可验证安装包。测试使用模拟 systemd 和 firewalld，不会在测试机安装系统服务。
 
-使用 Bash、GNU tar、gzip、GNU coreutils 和 diff 构建完整发布包。Windows 可在 Git Bash 中执行。修改需要打包的文件后，先用 `bash scripts/release.sh --update-checksums` 更新源码清单并检查差异。
+默认构建内嵌核心的单文件程序。以下命令只构建 Linux amd64 版本，构建 arm64 时相应修改 `GOARCH` 和文件名。
+
+```bash
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -buildvcs=false -trimpath -ldflags="-s -w" -o dist/xrayctl-linux-amd64 .
+```
+
+使用 Bash、GNU tar、gzip、GNU coreutils 和 diff 同时构建两个单文件程序和完整发布包。Windows 可在 Git Bash 中执行。修改需要打包的文件后，先用 `bash scripts/release.sh --update-checksums` 更新源码清单并检查差异。
 
 ```bash
 go test ./...
 go vet ./...
 bash scripts/release.sh
-(cd dist && sha256sum -c xrayctl-rhel-v0.6.tar.gz.sha256)
+(cd dist && sha256sum -c xrayctl-linux-amd64.sha256 xrayctl-linux-arm64.sha256 xrayctl-rhel-v0.6.tar.gz.sha256)
 ```
 
-构建脚本会检查源码清单和两个核心 ZIP，交叉编译 Linux amd64、arm64 管理程序，设置归档权限并解压复核。将 `dist/` 中的压缩包和同名 `.sha256` 文件一起交付。包内的 `SHA256SUMS` 额外覆盖两个管理程序。
+构建脚本检查源码清单和两个核心 ZIP，验证单文件程序的 ELF 架构、静态链接及内嵌 ZIP 内容。完整包内使用 `-tags externalcore` 构建的管理程序与外置 ZIP，避免重复打包。`dist/` 中每个交付文件都有对应的 `.sha256` 文件。包内的 `SHA256SUMS` 额外覆盖两个管理程序。
 
 ## GitHub 自动发布
 
-推送到 `main`，或在 GitHub Actions 中选择 `main` 手动运行工作流，格式检查、静态检查、Linux 竞态检测、本机双核心传输测试和打包校验全部通过后，工作流会自动创建 [GitHub Release](https://github.com/Lzf07123/xraycli/releases)，上传双架构压缩包和 SHA-256 校验文件。无需手动打标签。
+推送到 `main`，或在 GitHub Actions 中选择 `main` 手动运行工作流，格式检查、静态检查、Linux 竞态检测、本机双核心传输测试和打包校验全部通过后，工作流会自动创建 [GitHub Release](https://github.com/Lzf07123/xraycli/releases)，上传两个架构的单文件程序、双架构完整包及各自的 SHA-256 校验文件。无需手动打标签。
 
 - 每次新构建使用 CLI 版本和工作流运行编号作为标签，例如 `v0.6-build.42`，指向本次构建的提交。重新运行同一次工作流会复用标签，并核对已发布文件，内容不一致时停止。
 - 推送与 CLI 版本一致的标签（例如 `v0.6`）仍会按该标签发布。拉取请求和其他分支的构建只做验证并保留 Actions 构建产物。

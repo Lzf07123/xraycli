@@ -20,6 +20,7 @@ jobs:
         run: |
           test -z "$(gofmt -l ./*.go)"
           go vet ./...
+          go vet -tags externalcore ./...
           XRAY_ARCHIVES="$PWD/bin" go test -count=1 -run '^TestPinnedAssets$' .
       - name: Test with local Xray and race detection
         run: |
@@ -31,6 +32,8 @@ jobs:
           bash scripts/release.sh
           cd dist
           sha256sum -c *.sha256
+          ./xrayctl-linux-amd64 help
+          test -x xrayctl-linux-arm64
           tar -xzf xrayctl-rhel-*.tar.gz
           cd xrayctl
           sha256sum -c SHA256SUMS
@@ -43,6 +46,10 @@ jobs:
           path: |
             dist/*.tar.gz
             dist/*.tar.gz.sha256
+            dist/xrayctl-linux-amd64
+            dist/xrayctl-linux-amd64.sha256
+            dist/xrayctl-linux-arm64
+            dist/xrayctl-linux-arm64.sha256
           if-no-files-found: error
 
   release:
@@ -57,7 +64,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: xrayctl-rhel
-      - name: Publish the verified archive and checksum
+      - name: Publish the verified binaries, archive and checksums
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -68,7 +75,11 @@ jobs:
           package=${archives[0]}
           [[ ${#archives[@]} == 1 && $package =~ ^xrayctl-rhel-(v[0-9]+\.[0-9]+(\.[0-9]+)?)\.tar\.gz$ ]]
           version=${BASH_REMATCH[1]}
-          sha256sum -b "$package" | cmp - "$package.sha256"
+          files=()
+          for file in "$package" xrayctl-linux-amd64 xrayctl-linux-arm64; do
+            sha256sum -b "$file" | cmp - "$file.sha256"
+            files+=("$file" "$file.sha256")
+          done
 
           if [[ $GITHUB_REF_TYPE == tag ]]; then
             [[ $GITHUB_REF_NAME == "$version" ]]
@@ -83,15 +94,16 @@ jobs:
           if state=$(gh release view "$tag" --json isDraft,targetCommitish,author --jq '[.isDraft,.targetCommitish,.author.login] | @tsv'); then
             read -r draft commit author <<< "$state"
             if [[ $draft == false ]]; then
-              gh release download "$tag" --pattern "$package.sha256" --output - | cmp - "$package.sha256"
-              gh release download "$tag" --pattern "$package" --output - | cmp - "$package"
+              for file in "${files[@]}"; do
+                gh release download "$tag" --pattern "$file" --output - | cmp - "$file"
+              done
               echo "$tag already published and verified"
               exit 0
             fi
             [[ $draft == true && $commit == "$GITHUB_SHA" && $author == 'github-actions[bot]' ]]
-            gh release upload "$tag" "$package" "$package.sha256" --clobber
+            gh release upload "$tag" "${files[@]}" --clobber
             gh release edit "$tag" --draft=false
           else
             gh release create "$tag" "${target[@]}" --title "xrayctl $tag" --generate-notes \
-              "$package" "$package.sha256"
+              "${files[@]}"
           fi

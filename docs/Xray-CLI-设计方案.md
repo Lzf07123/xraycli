@@ -34,7 +34,7 @@ sudo ./xrayctl up --host 203.0.113.10 --sni-file domains.txt --show-uri
 
 1. **检查环境**　校验系统、权限和状态路径，检查同名服务以及 firewalld 区域。写操作使用 Linux 文件锁串行化，预览不创建锁。已有 v0.4 默认选参记录可直接复用。
 2. **选参**　检查候选域名的 IPv4、证书、主机名、TLS 1.3 与 HTTP/2。端口检查使用本机 IPv4 TCP 绑定，已有实例使用 systemd 主进程和监听套接字归属判断。
-3. **安装核心**　固定 [Xray-core v26.11.9](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9)。优先使用用户指定的 ZIP 或随包的原始 ZIP，也支持通过 HTTPS 获取。校验压缩包和可执行文件的 SHA-256。核心放在 `/usr/local/bin/xrayctl-core-26.11.9`，不替换系统 xray。
+3. **安装核心**　固定 [Xray-core v26.11.9](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9)。显式指定的 ZIP 优先。默认单文件构建仅内嵌目标架构的官方 ZIP。完整包内的管理程序使用外置 ZIP，缺失时可通过 HTTPS 获取。校验压缩包和可执行文件的 SHA-256。核心放在 `/usr/local/bin/xrayctl-core-26.11.9`，不替换系统 xray。
 4. **生成双端配置**　首次生成 UUIDv4、X25519 密钥对和 8 字节 short ID。服务端写入 privateKey，客户端使用对应的 password，[链接](https://github.com/XTLS/Xray-core/discussions/716)使用 pbk。两端 flow 均为 `xtls-rprx-vision`。应用前使用 [run -test](https://xtls.github.io/document/command.html) 校验两份 JSON。
 5. **启动服务**　生成 `/etc/systemd/system/xrayctl.service`。systemd 通过 [StandardInput=file](https://man7.org/linux/man-pages/man5/systemd.exec.5.html) 将当前服务端配置提供给动态用户，核心用 `-format json -c stdin:` 读取。服务限制能力为 CAP_NET_BIND_SERVICE。按主进程监听套接字验证，要求稳定 5 秒，随后开启开机自启。
 6. **更新防火墙和提交状态**　在对应区域补齐并回读 [firewalld](https://firewalld.org/documentation/man-pages/firewall-cmd.html) 运行时与永久 TCP 端口规则，切换时只移除工具管理的旧规则。最后原子更新 `/var/lib/xrayctl/selection.json`。

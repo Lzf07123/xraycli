@@ -35,11 +35,20 @@ cp xrayctl README.md go.mod domains.example.txt ./*.go "$root/"
 cp scripts/release.sh "$root/scripts/"
 cp "${assets[@]}" "$root/bin/"
 programs=(xrayctl)
+standalone=()
 for arch in amd64 arm64; do
-  exe=bin/xrayctl-linux-$arch
-  CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -buildvcs=false -trimpath -ldflags="-s -w" -o "$root/$exe" .
-  programs+=("$exe")
+  exe=xrayctl-linux-$arch
+  (
+    export CGO_ENABLED=0 GOOS=linux GOARCH="$arch"
+    flags=(-buildvcs=false -trimpath -ldflags="-s -w")
+    go build "${flags[@]}" -o "$stage/$exe" .
+    go build "${flags[@]}" -tags externalcore -o "$root/bin/$exe" .
+  )
+  programs+=("bin/$exe")
+  standalone+=("$exe" "$exe.sha256")
+  (cd "$stage" && sha256sum -b "$exe" > "$exe.sha256")
 done
+XRAY_BINARIES="$stage" go test -count=1 -run '^TestStandaloneBinaries$' .
 (
   cd "$root"
   source_list "$OLDPWD/SHA256SUMS" > SHA256SUMS
@@ -57,6 +66,6 @@ done
   mkdir check
   tar -xzf "$package" -C check
   (cd check/xrayctl && sha256sum --quiet -c SHA256SUMS)
-  mv "$package" "$package.sha256" "$out/"
+  mv "$package" "$package.sha256" "${standalone[@]}" "$out/"
 )
-echo "dist/$package"
+printf 'dist/%s\n' "$package" "${standalone[@]}"
