@@ -155,88 +155,51 @@ func (m service) checkFiles(dir string, old selection) (serviceState, error) {
 		}
 		return s, nil
 	}
-	text, e := readSmall(m.unit)
+	text, e := managedFile(m.unit)
 	if e != nil || text != unitText || !s.loaded {
 		return s, errors.New("托管服务文件缺失或已被修改，未覆盖")
 	}
-	n, e := readNode(dir, old.Revision)
+	expected, e := revisionConfig(dir, old)
 	if e != nil {
 		return s, e
 	}
-	if old.Port != n.Port || old.SNI != n.SNI || old.Zone != n.Zone {
-		return s, errors.New("修订与选参状态不一致")
-	}
-	b, e := n.render()
-	if e != nil {
-		return s, e
-	}
-	actual, e := readSmall(server)
-	if e != nil || actual != string(b.server) {
+	actual, e := managedFile(server)
+	if e != nil || actual != expected {
 		return s, errors.New("服务端配置已被改动，未覆盖")
 	}
 	return s, nil
 }
 
-// The caller holds the same state lock as select. Firewall changes are
-// verified and committed last. A failed commit also undoes the service.
-func (m service) activate(path string, prior serviceState, old, next selection, b bundle, fw firewallCmd) (err error) {
-	server := filepath.Join(filepath.Dir(path), "server.json")
+func managedFile(path string) (string, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("拒绝操作非普通文件 %s", path)
+	}
+	return readSmall(path)
+}
+
+func (m service) activate(dir string, prior serviceState, next selection, b bundle) (err error) {
+	server := filepath.Join(dir, "server.json")
 	var original string
 	if prior.loaded {
-		original, err = readSmall(server)
+		original, err = managedFile(server)
 		if err != nil {
 			return err
 		}
 	}
 	changed := string(b.server) != original
-	installed, wrote, started, enabled := false, false, false, false
-	defer func() {
-		if err == nil {
-			return
-		}
-		var undo error
-		if started && !prior.active {
-			undo = errors.Join(undo, m.run("stop"))
-		}
-		if enabled {
-			undo = errors.Join(undo, m.run("disable"))
-		}
-		if wrote {
-			if prior.loaded {
-				undo = errors.Join(undo, save(server, []byte(original)))
-			} else {
-				undo = errors.Join(undo, os.Remove(server))
-			}
-		}
-		if installed {
-			undo = errors.Join(undo, os.Remove(m.unit), m.run("daemon-reload"))
-		}
-		if started && prior.active {
-			if restored, e := readSmall(server); e == nil && restored == original {
-				e = m.run("restart")
-				if e == nil {
-					e = m.healthy(old.Port)
-				}
-				undo = errors.Join(undo, e)
-			} else {
-				undo = errors.Join(undo, errors.New("旧配置还原失败，已停止本次启动的服务"), m.run("stop"))
-			}
-		}
-		if undo != nil {
-			err = errors.Join(err, fmt.Errorf("服务回滚未完成 %w", undo))
-		}
-	}()
 	if changed {
 		if err = save(server, b.server); err != nil {
 			return err
 		}
-		wrote = true
 	}
 	if !prior.loaded {
 		if err = saveMode(m.unit, []byte(unitText), 0644); err != nil {
 			return err
 		}
-		installed = true
 		if err = m.label(m.unit); err != nil {
 			return err
 		}
@@ -252,7 +215,6 @@ func (m service) activate(path string, prior serviceState, old, next selection, 
 		}
 	}
 	if changed || !prior.active {
-		started = true
 		if err = m.run("restart"); err != nil {
 			return err
 		}
@@ -261,7 +223,6 @@ func (m service) activate(path string, prior serviceState, old, next selection, 
 		return err
 	}
 	if !prior.enabled {
-		enabled = true
 		if err = m.run("enable"); err != nil {
 			return err
 		}
@@ -273,10 +234,130 @@ func (m service) activate(path string, prior serviceState, old, next selection, 
 	if !after.enabled || !after.active || !m.owns(after.pid, next.Port) {
 		return errors.New("开机启动或监听检查失败")
 	}
-	return fw.reconcile(old, next, false, func(final selection) error {
-		if old == final {
-			return nil
+	return nil
+}
+
+// Only files checked by checkFiles or restore may be removed here.
+func (m service) remove(dir string, state serviceState) error {
+	if state.loaded {
+		if err := m.run("stop"); err != nil {
+			return err
 		}
-		return save(path, asJSON(final))
-	})
+		if state.enabled {
+			if err := m.run("disable"); err != nil {
+				return err
+			}
+		}
+	}
+	if err := removeFile(m.unit); err != nil {
+		return err
+	}
+	if err := m.run("daemon-reload"); err != nil {
+		return err
+	}
+	s, err := m.inspect()
+	if err != nil {
+		return err
+	}
+	if s.loaded || s.active {
+		return errors.New("服务未完全卸载")
+	}
+	return removeFile(filepath.Join(dir, "server.json"))
+}
+
+func revisionConfig(dir string, s selection) (string, error) {
+	if s.Revision == "" {
+		return "", nil
+	}
+	n, err := readNode(dir, s.Revision)
+	if err != nil {
+		return "", err
+	}
+	if s.Port != n.Port || s.SNI != n.SNI || s.Zone != n.Zone {
+		return "", errors.New("修订与选参状态不一致")
+	}
+	b, err := n.render()
+	return string(b.server), err
+}
+
+// Recovery can run more than once. Never overwrite a third configuration.
+func (m service) restore(dir string, t transaction) error {
+	prior, err := revisionConfig(dir, t.Old)
+	if err != nil {
+		return err
+	}
+	next, err := revisionConfig(dir, t.Next)
+	if err != nil {
+		return err
+	}
+	state, err := m.inspect()
+	if err != nil {
+		return err
+	}
+	unit, err := managedFile(m.unit)
+	missing := os.IsNotExist(err)
+	if !missing && (err != nil || unit != unitText) {
+		return errors.New("服务文件与恢复记录不符")
+	}
+	server := filepath.Join(dir, "server.json")
+	current, err := managedFile(server)
+	if !os.IsNotExist(err) && (err != nil || current == "" || (current != prior && current != next)) {
+		return errors.New("服务端配置与恢复记录不符")
+	}
+	if t.Old.Revision == "" {
+		return m.remove(dir, state)
+	}
+	if current != prior {
+		if err = save(server, []byte(prior)); err != nil {
+			return err
+		}
+	}
+	if missing {
+		if err = saveMode(m.unit, []byte(unitText), 0644); err != nil {
+			return err
+		}
+	}
+	if missing || !state.loaded {
+		if err = m.label(m.unit); err != nil {
+			return err
+		}
+		if err = m.run("daemon-reload"); err != nil {
+			return err
+		}
+		state, err = m.inspect()
+		if err != nil {
+			return err
+		}
+	}
+	if state.enabled != t.Enabled {
+		action := "disable"
+		if t.Enabled {
+			action = "enable"
+		}
+		if err = m.run(action); err != nil {
+			return err
+		}
+	}
+	if !t.Active {
+		if err = m.run("stop"); err != nil {
+			return err
+		}
+	} else {
+		if prior != next || !state.active || !m.owns(state.pid, t.Old.Port) {
+			if err = m.run("restart"); err != nil {
+				return err
+			}
+		}
+		if err = m.healthy(t.Old.Port); err != nil {
+			return err
+		}
+	}
+	restored, err := m.checkFiles(dir, t.Old)
+	if err != nil {
+		return err
+	}
+	if restored.active != t.Active || restored.enabled != t.Enabled {
+		return errors.New("未能恢复原服务状态")
+	}
+	return nil
 }

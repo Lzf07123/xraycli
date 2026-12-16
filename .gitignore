@@ -2,8 +2,8 @@
 /domains.txt
 /selection.json
 /xray-selection.json
-/selection.json.lock/
-/xray-selection.json.lock/
+/selection.json.lock
+/xray-selection.json.lock
 /revisions/
 /server.json
 /client.json
@@ -21,3 +21,11 @@
 *.test.exe
 coverage.out
 .selection-*
+/selection.json.pending
+/xray-selection.json.pending
+/dist/
+/bin/xrayctl-linux-*
+/bin/*.zip
+/releases/*.tar.gz
+/releases/*.tar.gz.sha256
+/releases/*.zip

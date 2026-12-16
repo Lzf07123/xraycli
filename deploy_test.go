@@ -132,7 +132,7 @@ func TestDeploymentLifecycle(t *testing.T) {
 	if e != nil || n.Host != r.host || m.starts != 3 {
 		t.Fatal("host-only change restarted service", e)
 	}
-	if e = d.status(r.path); e != nil {
+	if e = d.status(r.path, true, &bytes.Buffer{}); e != nil {
 		t.Fatal(e)
 	}
 }

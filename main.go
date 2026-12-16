@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -59,13 +57,22 @@ func load(path string) (selection, error) {
 	}
 	dec := json.NewDecoder(strings.NewReader(data))
 	dec.DisallowUnknownFields()
-	if dec.Decode(&s) == nil && dec.Decode(new(any)) == io.EOF && s.Schema == schema && s.Port > 0 && s.Port <= 65535 && s.Target == s.SNI+":443" {
-		names, err := domains(s.SNI)
-		if err == nil && len(names) == 1 && names[0] == s.SNI && (zoneName.MatchString(s.Zone) || (s.Zone == "" && !s.OwnRuntime && !s.OwnPermanent)) {
-			return s, nil
-		}
+	if dec.Decode(&s) != nil || dec.Decode(new(any)) != io.EOF || !s.valid() {
+		return selection{}, errors.New("状态文件格式错误或来自其他程序，拒绝覆盖")
 	}
-	return selection{}, errors.New("状态文件格式错误或来自其他程序，拒绝覆盖")
+	return s, nil
+}
+
+func (s selection) valid() bool {
+	if s.Schema != schema || s.Port < 1 || s.Port > 65535 || s.Target != s.SNI+":443" {
+		return false
+	}
+	if s.Revision != "" && !revisionID.MatchString(s.Revision) || s.Previous != "" && (s.Revision == "" || !revisionID.MatchString(s.Previous)) {
+		return false
+	}
+	names, err := domains(s.SNI)
+	return err == nil && len(names) == 1 && names[0] == s.SNI &&
+		(zoneName.MatchString(s.Zone) || (s.Zone == "" && !s.OwnRuntime && !s.OwnPermanent && s.Revision == ""))
 }
 
 func save(path string, data []byte) error {
@@ -91,17 +98,18 @@ func saveMode(path string, data []byte, mode os.FileMode) error {
 	if err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), path)
+	if err = os.Rename(f.Name(), path); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(path))
 }
 
 func selectParams(ctx context.Context, o options, check checkFunc, fw firewallCmd) ([]byte, error) {
-	if !o.dry {
-		lock := o.path + ".lock"
-		if err := os.Mkdir(lock, 0700); err != nil {
-			return nil, fmt.Errorf("无法创建状态锁 %w", err)
-		}
-		defer os.Remove(lock)
+	unlock, err := begin(o.path, o.dry)
+	if err != nil {
+		return nil, err
 	}
+	defer unlock()
 	old, err := load(o.path)
 	if err != nil {
 		return nil, err
@@ -113,22 +121,17 @@ func selectParams(ctx context.Context, o options, check checkFunc, fw firewallCm
 	if err != nil {
 		return nil, err
 	}
-	var data []byte
-	err = fw.reconcile(old, next, o.dry, func(s selection) error {
-		encoded, e := json.MarshalIndent(s, "", "  ")
-		if e != nil {
-			return e
-		}
-		data = append(encoded, '\n')
-		if !o.dry && s != old {
-			return save(o.path, data)
-		}
-		return nil
-	})
+	next, changes, err := fw.plan(old, next)
 	if err != nil {
 		return nil, err
 	}
-	return data, nil
+	if !o.dry {
+		d := deployment{fw: fw}
+		if err := d.apply(o.path, old, next, serviceState{}, changes, nil); err != nil {
+			return nil, err
+		}
+	}
+	return asJSON(next), nil
 }
 
 func choose(ctx context.Context, o options, old selection, activePort int, check checkFunc, fw firewallCmd) (selection, error) {
@@ -200,7 +203,7 @@ func choose(ctx context.Context, o options, old selection, activePort int, check
 		return selection{}, err
 	}
 	port := activePort
-	if lo != hi || lo != activePort {
+	if o.rotatePort || lo != hi || lo != activePort {
 		port, err = pickPort(lo, hi, skip)
 	}
 	if err != nil {

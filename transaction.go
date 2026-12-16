@@ -1,0 +1,259 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// The selection rename (or unlink on uninstall) commits a transaction.
+// Until then the journal describes how to return to the last committed state.
+// Secrets stay in revisions, never in the journal.
+type transaction struct {
+	Old, Next       selection
+	Active, Enabled bool
+	Attempted       []change
+}
+
+func (t transaction) serviceChange() bool {
+	return t.Old.Revision != "" || t.Next.Revision != ""
+}
+
+func begin(path string, dry bool) (func(), error) {
+	unlock := func() {}
+	if !dry {
+		var err error
+		unlock, err = acquire(path)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := checkPending(path); err != nil {
+		unlock()
+		return nil, err
+	}
+	return unlock, nil
+}
+
+func checkPending(path string) error {
+	_, err := os.Lstat(path + ".pending")
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return fmt.Errorf("发现未完成的变更 %s.pending，请先运行 recover 检查", path)
+}
+
+func removeFile(path string) error {
+	if err := os.Remove(path); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	return syncDir(filepath.Dir(path))
+}
+
+func (d deployment) apply(path string, old, next selection, prior serviceState, changes []change, update func() error) error {
+	t := transaction{Old: old, Next: next, Active: prior.active, Enabled: prior.enabled}
+	// Installation and target checks can take minutes. Recheck ownership
+	// before taking responsibility for any system changes.
+	if update != nil {
+		current, err := d.service.checkFiles(filepath.Dir(path), old)
+		if err != nil {
+			return err
+		}
+		if current != prior {
+			return errors.New("预检期间服务状态发生变化，请重试")
+		}
+	}
+	journal := path + ".pending"
+	if err := save(journal, asJSON(t)); err != nil {
+		return err
+	}
+	run := func() error {
+		if update != nil {
+			if err := update(); err != nil {
+				return err
+			}
+		}
+		for _, c := range changes {
+			present, err := d.fw.present(c.Rule)
+			if err != nil {
+				return err
+			}
+			if present == c.On {
+				return errors.New("防火墙规则已被其他进程更改")
+			}
+			// A process can die after firewall-cmd writes but before it replies.
+			t.Attempted = append(t.Attempted, c)
+			if err = save(journal, asJSON(t)); err != nil {
+				return err
+			}
+			if err = d.fw.set(c.Rule, c.On); err != nil {
+				return err
+			}
+		}
+		if next.Port != 0 {
+			for _, permanent := range []bool{false, true} {
+				ok, err := d.fw.present(rule{next.Zone, next.Port, permanent})
+				if err != nil {
+					return err
+				}
+				if !ok {
+					return errors.New("防火墙规则在提交前丢失")
+				}
+			}
+		}
+		current, err := load(path)
+		if err != nil {
+			return err
+		}
+		if current != old {
+			return errors.New("状态文件在提交前发生变化")
+		}
+		if next == old {
+			return nil
+		}
+		if next.Schema == "" {
+			return removeFile(path)
+		}
+		return save(path, asJSON(next))
+	}
+	if err := run(); err != nil {
+		if rollback := d.resolve(path, t); rollback != nil {
+			return errors.Join(err, fmt.Errorf("恢复未完成，请运行 recover 检查 %w", rollback))
+		}
+		return err
+	}
+	return removeFile(journal)
+}
+
+func readTransaction(path string) (transaction, error) {
+	var t transaction
+	journal := path + ".pending"
+	info, err := os.Lstat(journal)
+	if err != nil {
+		return t, err
+	}
+	if !info.Mode().IsRegular() {
+		return t, errors.New("恢复记录必须为普通文件")
+	}
+	data, err := readSmall(journal)
+	if err != nil {
+		return t, err
+	}
+	dec := json.NewDecoder(strings.NewReader(data))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&t) != nil || dec.Decode(new(any)) != io.EOF ||
+		(t.Old == (selection{}) && t.Next == (selection{})) ||
+		(t.Old != (selection{}) && !t.Old.valid()) || (t.Next != (selection{}) && !t.Next.valid()) ||
+		len(t.Attempted) > 4 {
+		return t, errors.New("恢复记录格式错误")
+	}
+	for _, c := range t.Attempted {
+		s := t.Old
+		if c.On {
+			s = t.Next
+		}
+		if s.Zone == "" || c.Rule.Zone != s.Zone || c.Rule.Port != s.Port ||
+			(c.Rule.Permanent && !s.OwnPermanent) || (!c.Rule.Permanent && !s.OwnRuntime) {
+			return t, errors.New("恢复记录含非托管规则")
+		}
+	}
+	return t, nil
+}
+
+func (t transaction) committed(path string) (bool, error) {
+	s, err := load(path)
+	if err != nil {
+		return false, err
+	}
+	if s == t.Old {
+		return false, nil
+	}
+	if s == t.Next {
+		return true, nil
+	}
+	return false, errors.New("当前状态与恢复记录不匹配，停止恢复")
+}
+
+func (d deployment) resolve(path string, t transaction) error {
+	done, err := t.committed(path)
+	if err != nil {
+		return err
+	}
+	if !done {
+		if t.serviceChange() {
+			err = d.service.restore(filepath.Dir(path), t)
+		}
+		restoreFailed := err != nil
+		for i := len(t.Attempted) - 1; i >= 0; i-- {
+			c := t.Attempted[i]
+			// Withdraw new rules even on recovery failure. Reopen old ports
+			// only after restoring their service.
+			if restoreFailed && !c.On {
+				continue
+			}
+			present, e := d.fw.present(c.Rule)
+			if e == nil && present == c.On {
+				e = d.fw.set(c.Rule, !c.On)
+			}
+			if e != nil {
+				err = errors.Join(err, fmt.Errorf("无法还原规则 %v %w", c.Rule, e))
+			}
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return removeFile(path + ".pending")
+}
+
+func (d deployment) recover(path string, apply bool) error {
+	if apply {
+		unlock, err := acquire(path)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
+	t, err := readTransaction(path)
+	if os.IsNotExist(err) {
+		fmt.Println("没有待恢复的变更")
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if t.serviceChange() && d.service.unit == "" {
+		return errors.New("自定义状态路径仅支持独立选参恢复")
+	}
+	done, err := t.committed(path)
+	if err != nil {
+		return err
+	}
+	if done {
+		fmt.Println("状态已提交，仅需清理恢复记录")
+	} else {
+		fmt.Printf("回到变更前的状态 · 涉及服务 %t · 待核对规则 %d\n", t.serviceChange(), len(t.Attempted))
+		if t.Old.Port != 0 {
+			fmt.Printf("原端口 %d/TCP · 原区域 %s\n", t.Old.Port, t.Old.Zone)
+		}
+	}
+	if !apply {
+		fmt.Println("仅预览，添加 --apply 执行恢复")
+		return nil
+	}
+	if err = d.resolve(path, t); err != nil {
+		return err
+	}
+	fmt.Println("恢复记录已处理")
+	return nil
+}

@@ -115,19 +115,31 @@ func TestOwnershipAndRotation(t *testing.T) {
 		original := maps.Clone(f.rules)
 		fw := firewallCmd(f.cmd)
 		var old selection
-		commit := func(s selection) error { old = s; return nil }
+		path := filepath.Join(t.TempDir(), "state")
+		reconcile := func(dst selection) error {
+			dst.Schema, dst.SNI, dst.Target = schema, "site.example.com", "site.example.com:443"
+			next, changes, err := fw.plan(old, dst)
+			if err != nil {
+				return err
+			}
+			if err = (deployment{fw: fw}).apply(path, old, next, serviceState{}, changes, nil); err != nil {
+				return err
+			}
+			old, err = load(path)
+			return err
+		}
 		dst := selection{Zone: "public", Port: 52123}
-		if e := fw.reconcile(old, dst, false, commit); e != nil {
+		if e := reconcile(dst); e != nil {
 			t.Fatal(e)
 		}
 		n := f.writes
 		if !f.rules[first] || !f.rules[first+" permanent"] || old.OwnRuntime != (mask&1 == 0) || old.OwnPermanent != (mask&2 == 0) {
 			t.Fatal(mask, old, f.rules)
 		}
-		if e := fw.reconcile(old, dst, false, commit); e != nil || n != f.writes {
+		if e := reconcile(dst); e != nil || n != f.writes {
 			t.Fatal("repeat", e)
 		}
-		if e := fw.reconcile(old, selection{Port: 52222, Zone: "external"}, false, commit); e != nil {
+		if e := reconcile(selection{Port: 52222, Zone: "external"}); e != nil {
 			t.Fatal(e)
 		}
 		original["--zone=external 52222/tcp"] = true
@@ -139,19 +151,36 @@ func TestOwnershipAndRotation(t *testing.T) {
 }
 
 func TestFailureRollback(t *testing.T) {
-	for _, fail := range []string{"--zone=public --query-port=53333/tcp", "--zone=public --add-port=53333/tcp --permanent", "--zone=public --remove-port=52123/tcp --permanent", "save"} {
+	for _, fail := range []string{"--zone=public --query-port=53333/tcp", "--zone=public --add-port=53333/tcp --permanent", "--zone=public --remove-port=52123/tcp --permanent", "verify"} {
 		f := newFake()
 		f.fail = fail
 		f.rules["--zone=public 52123/tcp"] = true
 		f.rules["--zone=public 52123/tcp permanent"] = true
 		before := maps.Clone(f.rules)
 		old := selection{Port: 52123, Zone: "public", OwnPermanent: true, OwnRuntime: true}
-		err := firewallCmd(f.cmd).reconcile(old, selection{Port: 53333, Zone: "public"}, false, func(selection) error {
-			if fail != "save" {
-				t.Fatalf("unexpected commit %s", fail)
+		old.Schema, old.SNI, old.Target = schema, "site.example.com", "site.example.com:443"
+		path := filepath.Join(t.TempDir(), "state")
+		if err := save(path, asJSON(old)); err != nil {
+			t.Fatal(err)
+		}
+		dst := old
+		dst.Port = 53333
+		fw := firewallCmd(f.cmd)
+		next, changes, err := fw.plan(old, dst)
+		if err == nil {
+			d := deployment{fw: fw}
+			if fail == "verify" {
+				// Simulate a failure just before the state rename.
+				d.fw = func(args ...string) (string, int, error) {
+					if f.writes == 4 && f.fail == "verify" && strings.Contains(strings.Join(args, " "), "--query-port=53333/tcp") {
+						f.fail = ""
+						return "", -1, errors.New("commit verification failed")
+					}
+					return f.cmd(args...)
+				}
 			}
-			return errors.New("disk full")
-		})
+			err = d.apply(path, old, next, serviceState{}, changes, nil)
+		}
 		if err == nil || !maps.Equal(before, f.rules) {
 			t.Fatal(fail, err, f.rules)
 		}

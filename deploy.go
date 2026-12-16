@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
@@ -26,13 +27,11 @@ type request struct {
 func (d deployment) up(r request) (node, error) {
 	var empty node
 	dir := filepath.Dir(r.path)
-	if !r.dry {
-		lock := r.path + ".lock"
-		if e := os.Mkdir(lock, 0700); e != nil {
-			return empty, fmt.Errorf("无法取得部署锁 %w", e)
-		}
-		defer os.Remove(lock)
+	unlock, e := begin(r.path, r.dry)
+	if e != nil {
+		return empty, e
 	}
+	defer unlock()
 	old, e := load(r.path)
 	if e != nil {
 		return empty, e
@@ -81,8 +80,8 @@ func (d deployment) up(r request) (node, error) {
 		return empty, e
 	}
 	n.Port, n.SNI, n.Zone = s.Port, s.SNI, s.Zone
-	if r.dry {
-		e = d.fw.reconcile(old, s, true, func(selection) error { return nil })
+	s, changes, e := d.fw.plan(old, s)
+	if e != nil || r.dry {
 		return n, e
 	}
 	if n.UUID == "" {
@@ -109,13 +108,15 @@ func (d deployment) up(r request) (node, error) {
 	if s.Revision != old.Revision {
 		s.Previous = old.Revision
 	}
-	if e = d.service.activate(r.path, prior, old, s, b, d.fw); e != nil {
+	if e = d.apply(r.path, old, s, prior, changes, func() error {
+		return d.service.activate(dir, prior, s, b)
+	}); e != nil {
 		return empty, e
 	}
 	return n, nil
 }
 
-func (d deployment) status(path string) error {
+func (d deployment) status(path string, jsonOutput bool, out io.Writer) error {
 	s, e := load(path)
 	if e != nil {
 		return e
@@ -136,9 +137,23 @@ func (d deployment) status(path string) error {
 		return e
 	}
 	listening := state.active && d.service.owns(state.pid, s.Port)
-	fmt.Print(string(asJSON(object{"version": version, "revision": s.Revision, "service": unitName,
-		"active": state.active, "enabled": state.enabled, "listening": listening, "port": s.Port, "zone": s.Zone,
-		"runtime": runtimeRule, "permanent": permanentRule, "external": "unverified"})))
+	if jsonOutput {
+		_, e = out.Write(asJSON(object{"version": version, "revision": s.Revision, "service": unitName,
+			"active": state.active, "enabled": state.enabled, "listening": listening, "port": s.Port, "zone": s.Zone,
+			"runtime": runtimeRule, "permanent": permanentRule, "external": "unverified"}))
+	} else {
+		yes := func(v bool) string {
+			if v {
+				return "是"
+			}
+			return "否"
+		}
+		_, e = fmt.Fprintf(out, "%s · Xray %s · 修订 %s\n运行 %s · 开机启动 %s · %d/TCP 监听 %s\nfirewalld %s · 运行时 %s · 永久 %s · 外网未验证\n",
+			unitName, version, s.Revision, yes(state.active), yes(state.enabled), s.Port, yes(listening), s.Zone, yes(runtimeRule), yes(permanentRule))
+	}
+	if e != nil {
+		return e
+	}
 	if !listening || !state.enabled || !runtimeRule || !permanentRule {
 		return errors.New("检查未通过")
 	}

@@ -103,7 +103,11 @@ func readNode(dir, id string) (node, error) {
 	if !revisionID.MatchString(id) {
 		return n, errors.New("无有效部署记录")
 	}
-	data, e := readSmall(filepath.Join(dir, "revisions", id, "node.json"))
+	path, e := revisionDir(dir, id, false)
+	if e != nil {
+		return n, e
+	}
+	data, e := managedFile(filepath.Join(path, "node.json"))
 	if e != nil {
 		return n, e
 	}
@@ -113,14 +117,42 @@ func readNode(dir, id string) (node, error) {
 	return n, nil
 }
 
+func revisionDir(dir, id string, create bool) (string, error) {
+	path := dir
+	for _, name := range []string{"revisions", id} {
+		path = filepath.Join(path, name)
+		if create {
+			if err := os.Mkdir(path, 0700); err == nil {
+				if err = syncDir(filepath.Dir(path)); err != nil {
+					return "", err
+				}
+			} else if !os.IsExist(err) {
+				return "", err
+			}
+		}
+		info, err := os.Lstat(path)
+		if err != nil {
+			return "", err
+		}
+		if !info.IsDir() {
+			return "", fmt.Errorf("修订路径不是普通目录 %s", path)
+		}
+	}
+	return path, nil
+}
+
+func (n node) files(b bundle) map[string][]byte {
+	return map[string][]byte{"node.json": asJSON(n), "server.json": b.server, "client.json": b.client, "uri.txt": b.uri}
+}
+
 func storeNode(dir string, n node, b bundle) error {
-	path := filepath.Join(dir, "revisions", n.id())
-	if e := os.MkdirAll(path, 0700); e != nil {
+	path, e := revisionDir(dir, n.id(), true)
+	if e != nil {
 		return e
 	}
-	for name, content := range map[string][]byte{"node.json": asJSON(n), "server.json": b.server, "client.json": b.client, "uri.txt": b.uri} {
+	for name, content := range n.files(b) {
 		file := filepath.Join(path, name)
-		existing, e := readSmall(file)
+		existing, e := managedFile(file)
 		if e == nil {
 			if existing != string(content) {
 				return fmt.Errorf("修订文件已被改动 %s", name)

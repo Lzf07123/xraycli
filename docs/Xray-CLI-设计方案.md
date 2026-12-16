@@ -1,6 +1,6 @@
 # Xray-core 一键配置 CLI 设计方案
 
-2026-12-16 · v0.5 · [部署与运维说明](../README.md) · [完整发布包](../releases/xrayctl-rhel-v0.5.tar.gz)
+2026-12-16 · v0.6 · [部署与运维说明](../README.md) · [发布脚本](../scripts/release.sh)
 
 ## 1. 已实现的一键部署
 
@@ -32,7 +32,7 @@ sudo ./xrayctl up --host 203.0.113.10 --sni-file domains.txt --show-uri
 
 ## 3. 安装与运行
 
-1. **检查环境**　校验系统、权限和状态路径，检查同名服务以及 firewalld 区域。激活前对默认状态加锁。已有 v0.4 默认选参记录可直接复用。
+1. **检查环境**　校验系统、权限和状态路径，检查同名服务以及 firewalld 区域。写操作使用 Linux 文件锁串行化，预览不创建锁。已有 v0.4 默认选参记录可直接复用。
 2. **选参**　检查候选域名的 IPv4、证书、主机名、TLS 1.3 与 HTTP/2。端口检查使用本机 IPv4 TCP 绑定，已有实例使用 systemd 主进程和监听套接字归属判断。
 3. **安装核心**　固定 [Xray-core v26.11.9](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9)。优先使用用户指定的 ZIP 或随包的原始 ZIP，也支持通过 HTTPS 获取。校验压缩包和可执行文件的 SHA-256。核心放在 `/usr/local/bin/xrayctl-core-26.11.9`，不替换系统 xray。
 4. **生成双端配置**　首次生成 UUIDv4、X25519 密钥对和 8 字节 short ID。服务端写入 privateKey，客户端使用对应的 password，[链接](https://github.com/XTLS/Xray-core/discussions/716)使用 pbk。两端 flow 均为 `xtls-rprx-vision`。应用前使用 [run -test](https://xtls.github.io/document/command.html) 校验两份 JSON。
@@ -48,14 +48,19 @@ sudo ./xrayctl up --host 203.0.113.10 --sni-file domains.txt --show-uri
 | `up` | 部署或复用已有配置，补齐服务和防火墙状态 |
 | `up --rotate-port` | 选择不同端口并更新客户端配置 |
 | `up --rotate-sni --sni-file domains.txt` | 从列表选择不同 SNI |
-| `status` | 以 JSON 输出本机检查结果，不显示访问凭据 |
+| `status` | 默认输出 JSON，`--json=false` 输出中文摘要，不显示访问凭据 |
 | `export` | 显示当前修订的客户端链接 |
 | `export --format json --out ./client.json` | 写入新的客户端配置文件，拒绝覆盖 |
 | `rollback` | 在当前核心版本下恢复上一成功修订 |
+| `recover` | 预览中断恢复方案，添加 `--apply` 执行 |
+| `uninstall` | 预览卸载托管服务与规则，添加 `--apply` 执行，可选 `--remove-core`，保留修订 |
+| `prune` | 清理前预览，保留当前和上一修订。无部署时必须显式传入 `--all`。添加 `--apply` 才删除 |
 | `select` | 兼容部署前的独立选参和防火墙操作。已部署实例须使用 up |
 
 ## 5. 故障边界与验证
 
-- 更新失败时尝试恢复旧配置、启动状态与防火墙。首次启动失败撤回新建服务。已验证的核心与部分私有修订文件可能保留。突然断电、进程被强杀或并发管理员变更需要人工核对，当前版本不保证跨崩溃自动恢复。
+- systemd 和防火墙写操作开始前先持久化 `selection.json.pending`。每次变更规则前记录该规则，以便命令超时或进程中断后回读。服务单元和配置必须与预期内容匹配，恢复时从修订重建服务端配置。
+- `selection.json` 的原子替换或卸载时删除该文件标志着状态提交。状态未改变的修复以清除恢复记录为完成标志。普通错误会立即尝试回退，非正常退出后由 `recover --apply` 核对状态并恢复或清理记录。断电、存储故障和并发管理员变更仍需核对。
+- 锁文件保留在磁盘上，进程退出后内核自动释放锁。升级时不接管旧版目录锁。历史修订清理不递归删除目录，只有已知的四份文件与生成内容完全一致才会删除。
 - 状态检查覆盖本机。云安全组、端口映射与外网连接需在实际网络环境验证。部署过程中不更改云安全组或关闭 SELinux。
-- 本地测试使用官方 Windows 核心验证双端 JSON，并从导入链接重新生成客户端出站，经本机两个真实核心访问临时 TLS 站点。只在测试中允许到该站点的环回流量。两种 Linux ZIP 均完成双重摘要校验。systemd 和 firewalld 的变更及回滚通过模拟测试，尚未在真实 RHEL 主机实测。
+- 本地测试使用官方 Windows 核心验证双端 JSON，并从导入链接重新生成客户端出站，经本机两个真实核心访问临时 TLS 站点。只在测试中允许到该站点的环回流量。两种 Linux ZIP 均完成双重摘要校验。systemd 和 firewalld 的变更、卸载、中断恢复和失败重试通过模拟测试。v0.6 新增操作尚未在真实 RHEL 主机上验证。

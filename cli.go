@@ -12,12 +12,15 @@ import (
 	"time"
 )
 
-const help = "xrayctl v0.5 · RHEL 系 VLESS + REALITY + Vision\n" +
+const help = "xrayctl v0.6 · RHEL 系 VLESS + REALITY + Vision\n" +
 	"  up --host 节点地址 --sni-file domains.txt     安装或更新、启动服务并生成链接\n" +
 	"  plan --host 节点地址 --sni-file domains.txt   仅预览\n" +
-	"  status                                         检查服务与防火墙\n" +
+	"  status [--json=false]                          检查服务与防火墙\n" +
 	"  export [--format uri|json] [--out 文件]       导出当前客户端凭据\n" +
 	"  rollback                                       恢复上一修订\n" +
+	"  recover [--apply]                              预览或恢复中断的变更\n" +
+	"  uninstall [--apply]                            预览或移除托管服务与规则，保留修订\n" +
+	"  prune [--apply]                                预览或清理非当前、非上一修订\n" +
 	"  select                                         仅选参并放行端口，部署前使用\n" +
 	"每个命令可加 -h 查看参数。首次部署可用 --target 域名替代 --sni-file。"
 
@@ -63,7 +66,7 @@ func cli(args []string) error {
 	action := args[0]
 	fs := flag.NewFlagSet(action, flag.ContinueOnError)
 	var r request
-	var show, nonInteractive bool
+	var show, nonInteractive, jsonOutput, apply, all, removeCore bool
 	var format, out string
 	r.path = defaultState
 	switch action {
@@ -86,7 +89,18 @@ func cli(args []string) error {
 	case "rollback":
 		r.rollback = true
 	case "status":
-		fs.Bool("json", true, "以 JSON 显示服务检查结果")
+		fs.BoolVar(&jsonOutput, "json", true, "以 JSON 显示服务检查结果，--json=false 显示文本")
+	case "prune", "uninstall", "recover":
+		fs.BoolVar(&apply, "apply", false, "执行变更，默认仅预览")
+		if action == "prune" {
+			fs.BoolVar(&all, "all", false, "仅限无已部署节点时，清理全部可验证的修订")
+		}
+		if action == "uninstall" {
+			fs.BoolVar(&removeCore, "remove-core", false, "额外删除摘要匹配的独立核心")
+		}
+		if action == "recover" || action == "uninstall" {
+			fs.StringVar(&r.path, "state", defaultState, "独立 select 使用的状态文件")
+		}
 	case "export":
 		fs.StringVar(&format, "format", "uri", "uri 或 json")
 		fs.StringVar(&out, "out", "", "保存至新文件，默认输出至终端")
@@ -109,7 +123,7 @@ func cli(args []string) error {
 	if fs.NArg() != 0 || r.path == "" {
 		return errors.New("参数无效，请使用子命令 -h 查看说明")
 	}
-	if action == "plan" {
+	if action == "plan" || (!apply && (action == "prune" || action == "recover" || action == "uninstall")) {
 		r.dry = true
 	}
 	if show {
@@ -129,6 +143,15 @@ func cli(args []string) error {
 		return e
 	}
 	r.path = path
+	if action == "recover" {
+		if e = preparePath(path+".pending", true); e != nil {
+			return e
+		}
+	} else if action == "status" || action == "export" || action == "up" {
+		if err := checkPending(path); err != nil {
+			return err
+		}
+	}
 	if action == "up" && !nonInteractive && !r.dry {
 		if info, err := os.Stdin.Stat(); err == nil && info.Mode()&os.ModeCharDevice != 0 {
 			if e := prompt(&r); e != nil {
@@ -137,9 +160,18 @@ func cli(args []string) error {
 		}
 	}
 	d := deployment{systemService(), firewallCLI, probe, ensureCore, func(b bundle) error { return verifyConfigs(corePath, b) }}
+	if path != defaultState {
+		d.service = service{}
+	}
 	switch action {
 	case "status":
-		return d.status(path)
+		return d.status(path, jsonOutput, os.Stdout)
+	case "recover":
+		return d.recover(path, apply)
+	case "prune":
+		return d.prune(path, apply, all)
+	case "uninstall":
+		return d.uninstall(path, apply, removeCore)
 	case "export":
 		return export(path, format, out)
 	case "select":

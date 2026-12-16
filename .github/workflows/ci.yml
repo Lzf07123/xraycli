@@ -1,0 +1,97 @@
+name: Test, package and release
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Check source and pinned core archives
+        run: |
+          test -z "$(gofmt -l ./*.go)"
+          go vet ./...
+          XRAY_ARCHIVES="$PWD/bin" go test -count=1 -run '^TestPinnedAssets$' .
+      - name: Test with local Xray and race detection
+        run: |
+          unzip -p bin/Xray-linux-64.zip xray > "$RUNNER_TEMP/xray"
+          chmod 755 "$RUNNER_TEMP/xray"
+          XRAY_TEST_EXE="$RUNNER_TEMP/xray" XRAY_ARCHIVES="$PWD/bin" go test -race -count=1 -cover ./...
+      - name: Build and verify both architectures
+        run: |
+          bash scripts/release.sh
+          cd dist
+          sha256sum -c *.sha256
+          tar -xzf xrayctl-rhel-*.tar.gz
+          cd xrayctl
+          sha256sum -c SHA256SUMS
+          ./xrayctl help
+          test -x bin/xrayctl-linux-arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xrayctl-rhel
+          overwrite: true
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+
+  release:
+    needs: verify
+    if: >-
+      (github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) ||
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: xrayctl-rhel
+      - name: Publish the verified archive and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          archives=(xrayctl-rhel-*.tar.gz)
+          package=${archives[0]}
+          [[ ${#archives[@]} == 1 && $package =~ ^xrayctl-rhel-(v[0-9]+\.[0-9]+(\.[0-9]+)?)\.tar\.gz$ ]]
+          version=${BASH_REMATCH[1]}
+          sha256sum -b "$package" | cmp - "$package.sha256"
+
+          if [[ $GITHUB_REF_TYPE == tag ]]; then
+            [[ $GITHUB_REF_NAME == "$version" ]]
+            tag=$version
+            target=(--verify-tag)
+          else
+            tag="$version-build.$GITHUB_RUN_NUMBER"
+            target=(--target "$GITHUB_SHA")
+          fi
+
+          # A retry must never replace a published asset or publish someone else's draft.
+          if state=$(gh release view "$tag" --json isDraft,targetCommitish,author --jq '[.isDraft,.targetCommitish,.author.login] | @tsv'); then
+            read -r draft commit author <<< "$state"
+            if [[ $draft == false ]]; then
+              gh release download "$tag" --pattern "$package.sha256" --output - | cmp - "$package.sha256"
+              gh release download "$tag" --pattern "$package" --output - | cmp - "$package"
+              echo "$tag already published and verified"
+              exit 0
+            fi
+            [[ $draft == true && $commit == "$GITHUB_SHA" && $author == 'github-actions[bot]' ]]
+            gh release upload "$tag" "$package" "$package.sha256" --clobber
+            gh release edit "$tag" --draft=false
+          else
+            gh release create "$tag" "${target[@]}" --title "xrayctl $tag" --generate-notes \
+              "$package" "$package.sha256"
+          fi

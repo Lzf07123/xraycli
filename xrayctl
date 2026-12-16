@@ -6,4 +6,8 @@ case "$(/usr/bin/uname -m)" in
   *) echo '仅支持 x86_64 或 aarch64' >&2; exit 1 ;;
 esac
 base=$(CDPATH='' cd -P -- "$(/usr/bin/dirname -- "$0")" && pwd)
+if [ ! -x "$base/bin/xrayctl-linux-$arch" ]; then
+  echo '缺少可执行程序。请使用完整发布包，或在源码目录执行 bash scripts/release.sh 后解压 dist 下的发布包。' >&2
+  exit 1
+fi
 exec "$base/bin/xrayctl-linux-$arch" "$@"

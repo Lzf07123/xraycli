@@ -78,14 +78,14 @@ func (fw firewallCmd) zone(want string) (string, error) {
 }
 
 type rule struct {
-	zone      string
-	port      int
-	permanent bool
+	Zone      string
+	Port      int
+	Permanent bool
 }
 
 func (r rule) args(op string) []string {
-	args := []string{"--zone=" + r.zone, fmt.Sprintf("--%s-port=%d/tcp", op, r.port)}
-	if r.permanent {
+	args := []string{"--zone=" + r.Zone, fmt.Sprintf("--%s-port=%d/tcp", op, r.Port)}
+	if r.Permanent {
 		args = append(args, "--permanent")
 	}
 	return args
@@ -125,28 +125,30 @@ func (fw firewallCmd) set(r rule, on bool) error {
 	return nil
 }
 
-// Reconcile both layers separately. Leave rules that existed before the
-// first run in place. Commit the state only after both layers verify.
-func (fw firewallCmd) reconcile(old, next selection, dry bool, commit func(selection) error) (err error) {
-	type change struct {
-		r  rule
-		on bool
-	}
+type change struct {
+	Rule rule
+	On   bool
+}
+
+// Plan each layer independently. An empty destination removes only owned rules.
+func (fw firewallCmd) plan(old, next selection) (selection, []change, error) {
 	var changes []change
 	moved := old.Port != next.Port || old.Zone != next.Zone
-	for _, permanent := range []bool{false, true} {
-		r := rule{next.Zone, next.Port, permanent}
-		present, e := fw.present(r)
-		if e != nil {
-			return e
-		}
-		if !present {
-			changes = append(changes, change{r, true})
-		}
-		if permanent {
-			next.OwnPermanent = !present || (!moved && old.OwnPermanent)
-		} else {
-			next.OwnRuntime = !present || (!moved && old.OwnRuntime)
+	if next.Port != 0 {
+		for _, permanent := range []bool{false, true} {
+			r := rule{next.Zone, next.Port, permanent}
+			present, e := fw.present(r)
+			if e != nil {
+				return selection{}, nil, e
+			}
+			if !present {
+				changes = append(changes, change{r, true})
+			}
+			if permanent {
+				next.OwnPermanent = !present || (!moved && old.OwnPermanent)
+			} else {
+				next.OwnRuntime = !present || (!moved && old.OwnRuntime)
+			}
 		}
 	}
 	if moved && old.Zone != "" {
@@ -157,38 +159,12 @@ func (fw firewallCmd) reconcile(old, next selection, dry bool, commit func(selec
 			r := rule{old.Zone, old.Port, permanent}
 			present, e := fw.present(r)
 			if e != nil {
-				return e
+				return selection{}, nil, e
 			}
 			if present {
 				changes = append(changes, change{r, false})
 			}
 		}
 	}
-	if dry {
-		return commit(next)
-	}
-	var attempted []change
-	defer func() {
-		if err == nil {
-			return
-		}
-		for i := len(attempted) - 1; i >= 0; i-- {
-			c := attempted[i]
-			// A timeout or failed verification may follow a successful write.
-			current, e := fw.present(c.r)
-			if e == nil && current == c.on {
-				e = fw.set(c.r, !c.on)
-			}
-			if e != nil {
-				err = errors.Join(err, fmt.Errorf("回滚未确认，请检查 %v，%w", c.r, e))
-			}
-		}
-	}()
-	for _, c := range changes {
-		attempted = append(attempted, c)
-		if e := fw.set(c.r, c.on); e != nil {
-			return e
-		}
-	}
-	return commit(next)
+	return next, changes, nil
 }
