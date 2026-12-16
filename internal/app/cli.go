@@ -16,12 +16,13 @@ import (
 	"xrayctl/internal/probe"
 )
 
-const help = "xrayctl v0.6.1 · RHEL 系 VLESS + REALITY + Vision\n" +
+const help = "xrayctl v0.7 · RHEL 系 VLESS + REALITY + Vision\n" +
 	"  up --host 节点地址 --sni-file domains.txt     安装或更新、启动服务并生成链接\n" +
-	"  plan --host 节点地址 --sni-file domains.txt   仅预览\n" +
+	"  plan [--json]                                 预览配置、服务与规则变更\n" +
+	"  up --upgrade-core                             迁移到内置核心版本\n" +
 	"  status [--json=false]                          检查服务、活动区域与防火墙规则\n" +
 	"  export [--format uri|json] [--out 文件]       导出当前客户端凭据\n" +
-	"  rollback                                       恢复上一修订\n" +
+	"  rollback [--dry-run]                           恢复上一修订或预览变更\n" +
 	"  recover [--apply]                              预览或恢复中断的变更\n" +
 	"  uninstall [--apply]                            预览或移除托管服务与规则，保留修订\n" +
 	"  prune [--apply]                                预览或清理非当前、非上一修订\n" +
@@ -93,6 +94,7 @@ func Run(args []string, source core.Source) error {
 		}
 	case "rollback":
 		r.rollback = true
+		fs.BoolVar(&r.dry, "dry-run", false, "预览回滚，不写入文件、服务或防火墙")
 	case "status":
 		fs.BoolVar(&jsonOutput, "json", true, "以 JSON 显示服务检查结果，--json=false 显示文本")
 	case "prune", "uninstall", "recover":
@@ -112,12 +114,16 @@ func Run(args []string, source core.Source) error {
 	default:
 		return errors.New(help)
 	}
+	if action == "plan" || action == "up" || action == "rollback" {
+		fs.BoolVar(&r.jsonPlan, "json", false, "以 JSON 输出预览，up 和 rollback 需同时指定 --dry-run")
+	}
 	if action == "up" || action == "rollback" {
 		fs.BoolVar(&show, "show-uri", false, "成功后在交互终端显示敏感的客户端链接")
-		fs.StringVar(&r.archive, "archive", "", "官方 v"+core.Version+" 本地核心 ZIP，首次安装时使用")
+		fs.StringVar(&r.archive, "archive", "", "安装目标核心时使用的官方 v"+core.Version+" 本地 ZIP")
 	}
 	if action == "up" {
 		fs.BoolVar(&nonInteractive, "non-interactive", false, "缺少首次参数时直接报错")
+		fs.BoolVar(&r.upgradeCore, "upgrade-core", false, "允许将已验证的旧核心迁移到内置版本 "+core.Version)
 	}
 	if e := fs.Parse(args[1:]); e != nil {
 		if errors.Is(e, flag.ErrHelp) {
@@ -130,6 +136,9 @@ func Run(args []string, source core.Source) error {
 	}
 	if action == "plan" || (!apply && (action == "prune" || action == "recover" || action == "uninstall")) {
 		r.dry = true
+	}
+	if r.jsonPlan && !r.dry {
+		return errors.New("仅预览支持 --json，请使用 plan 或添加 --dry-run")
 	}
 	if show {
 		info, e := os.Stdout.Stat()
@@ -200,12 +209,12 @@ func Run(args []string, source core.Source) error {
 		_, e = os.Stdout.Write(data)
 		return e
 	}
+	r.preview = os.Stdout
 	n, e := d.up(r)
 	if e != nil {
 		return e
 	}
 	if r.dry {
-		fmt.Printf("预览 · Xray %s · %s:%d/TCP · SNI %s · firewalld %s · 未写入，随机结果可能改变\n", core.Version, n.Host, n.Port, n.SNI, n.Zone)
 		return nil
 	}
 	fmt.Printf("Xray %s · %s 已启动并启用开机启动\n入口 %s:%d/TCP · SNI %s · firewalld %s 运行时及永久规则已确认\n外网未验证，请确认云安全组和 NAT 允许该端口。\n", core.Version, unitName, n.Host, n.Port, n.SNI, n.Zone)

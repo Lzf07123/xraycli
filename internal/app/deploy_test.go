@@ -14,6 +14,7 @@ import (
 
 type testManager struct {
 	unit                    string
+	previousUnit            string
 	active, enabled, loaded bool
 	fail                    string
 	starts, port            int
@@ -40,7 +41,7 @@ func (m *testManager) ctl(args ...string) (string, error) {
 		return fmt.Sprintf("LoadState=loaded\nActiveState=%s\nUnitFileState=%s\nMainPID=38\nFragmentPath=%s\n", active, enabled, m.unit), nil
 	case "daemon-reload":
 		data, e := os.ReadFile(m.unit)
-		m.loaded = e == nil && string(data) == unitText
+		m.loaded = e == nil && (string(data) == unitText || m.previousUnit != "" && string(data) == m.previousUnit)
 	case "restart":
 		data, e := os.ReadFile(filepath.Join(filepath.Dir(m.unit), "server.json"))
 		if e != nil {

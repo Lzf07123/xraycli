@@ -25,11 +25,11 @@ sudo firewall-cmd --get-active-zones
 
 ## 完整包
 
-从[发布页](https://github.com/Lzf07123/xraycli/releases)下载同一版本的完整包和 `.sha256` 文件。在空目录中校验并解压。以下示例使用 v0.6.1，其他版本请替换文件名。
+从[发布页](https://github.com/Lzf07123/xraycli/releases)下载同一版本的完整包和 `.sha256` 文件。在空目录中校验并解压。以下示例使用 v0.7，其他版本请替换文件名。
 
 ```bash
-sha256sum -c xrayctl-rhel-v0.6.1.tar.gz.sha256 &&
-  tar -xzf xrayctl-rhel-v0.6.1.tar.gz &&
+sha256sum -c xrayctl-rhel-v0.7.tar.gz.sha256 &&
+  tar -xzf xrayctl-rhel-v0.7.tar.gz &&
   cd xrayctl &&
   sha256sum -c SHA256SUMS &&
   ./xrayctl help
@@ -67,8 +67,20 @@ sudo /usr/local/bin/xrayctl status
 
 ## 升级已有节点
 
-**从 v0.5 或 v0.6 更新到 v0.6.1** 时，将新版 CLI 安装到原管理程序路径，或在新目录解压完整包。先执行 `sudo /usr/local/bin/xrayctl status --json=false`。这三个版本使用相同的核心版本、服务单元和状态格式。只更新 CLI 无需重新部署、重启服务或重新导入链接。自动化脚本请留意 [status 新增的 zone_active 字段](operations.md#检查连接)。
+**从 v0.5、v0.6 或 v0.6.1 更新到 v0.7** 时，将新版 CLI 安装到原管理程序路径，或在新目录解压完整包。先执行 `sudo /usr/local/bin/xrayctl status --json=false`。这些版本都使用 Xray-core 26.11.9，已有节点无需迁移核心、重启服务或重新导入链接。自动化脚本请留意 [status 的 zone_active 和 bundled_version 字段](operations.md#检查连接)。
 
 从 v0.6 起，写操作会留下普通文件 `selection.json.lock`。进程退出时内核自动释放锁，文件保留是正常现象。请统一使用新版管理节点，旧版会把该文件视为锁冲突。若同名路径是 v0.5 遗留的**目录**，请先检查是否仍有进程运行，并核对服务配置、选参状态及防火墙规则。新版不会接管旧目录，也无法恢复旧版没有记录的变更。
 
 **从 v0.4 迁移** 时，如果已通过默认路径执行过 `select`，首次 `up` 可以复用选参状态，只需补充 `--host`。部署后统一使用 `up` 变更配置。
+
+## 迁移核心
+
+后续 CLI 若随附新核心，请先运行 `status` 比较 `version` 和 `bundled_version`。当两者不同时，普通 `up` 和 `rollback` 会停止并提示迁移。只有旧版本、可执行文件摘要和服务单元都能验证时，才允许迁移。
+
+```bash
+sudo /usr/local/bin/xrayctl plan
+sudo /usr/local/bin/xrayctl up --upgrade-core
+sudo /usr/local/bin/xrayctl status --json=false
+```
+
+迁移只使用当前 CLI 固定的目标版本，仍会完成常规部署检查。新核心将安装到独立路径，验证配置后切换服务并重启。单独迁移保留凭据、当前及上一配置修订和原核心文件。失败时会尝试恢复原服务，若提示有未完成的变更，请按[中断恢复](operations.md#恢复中断的变更)操作。`rollback` 只回滚节点配置，不能降级已成功迁移的核心。

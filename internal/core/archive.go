@@ -12,7 +12,10 @@ import (
 	"os"
 )
 
-const Version = "26.11.9"
+// LegacyVersion is the core used before selection files recorded a version.
+// Keep it fixed and retain the old digests when advancing Version.
+const LegacyVersion = "26.11.9"
+const Version = LegacyVersion
 
 const (
 	maxArchiveSize    = 32 << 20
@@ -21,14 +24,21 @@ const (
 
 type Asset struct{ Name, ArchiveHash, ExeHash string }
 
-var assets = map[string]Asset{
-	"amd64": {"Xray-linux-64.zip", "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82", "e87bce586acdb9136aa5b1f1d9c8db9f1ea1d145b6d86368c7f6f662f9f6a66d"},
-	"arm64": {"Xray-linux-arm64-v8a.zip", "64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be", "c2d1e66a130556d32089adcf38202fcb6f9027e41fb456cc2cda9a5fabdc093a"},
+var releases = map[string]map[string]Asset{
+	LegacyVersion: {
+		"amd64": {"Xray-linux-64.zip", "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82", "e87bce586acdb9136aa5b1f1d9c8db9f1ea1d145b6d86368c7f6f662f9f6a66d"},
+		"arm64": {"Xray-linux-arm64-v8a.zip", "64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be", "c2d1e66a130556d32089adcf38202fcb6f9027e41fb456cc2cda9a5fabdc093a"},
+	},
 }
 
 // ForArch returns the pinned archive and executable hashes for a Go architecture.
 func ForArch(arch string) (Asset, bool) {
-	a, ok := assets[arch]
+	return ForVersion(Version, arch)
+}
+
+// ForVersion accepts only releases whose hashes were pinned at build time.
+func ForVersion(version, arch string) (Asset, bool) {
+	a, ok := releases[version][arch]
 	return a, ok
 }
 

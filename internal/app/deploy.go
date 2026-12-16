@@ -25,6 +25,9 @@ type request struct {
 	options
 	host, archive string
 	rollback      bool
+	upgradeCore   bool
+	preview       io.Writer
+	jsonPlan      bool
 }
 
 func (d deployment) up(r request) (node, error) {
@@ -43,7 +46,18 @@ func (d deployment) up(r request) (node, error) {
 	if e != nil {
 		return empty, e
 	}
-	var n node
+	upgrade := old.Revision != "" && old.version() != core.Version
+	if upgrade && (r.rollback || (!r.dry && !r.upgradeCore)) {
+		return empty, fmt.Errorf("当前核心 %s，内置核心 %s，请先用 plan 预览，再用 up --upgrade-core 迁移", old.version(), core.Version)
+	}
+	var current node
+	if old.Revision != "" {
+		current, e = readNode(dir, old.Revision)
+		if e != nil {
+			return empty, e
+		}
+	}
+	n := current
 	if r.rollback {
 		if old.Previous == "" {
 			return empty, errors.New("没有可回滚的历史修订")
@@ -53,11 +67,6 @@ func (d deployment) up(r request) (node, error) {
 			return empty, e
 		}
 		r.target, r.port, r.zone, r.host = n.SNI, n.Port, n.Zone, n.Host
-	} else if old.Revision != "" {
-		n, e = readNode(dir, old.Revision)
-		if e != nil {
-			return empty, e
-		}
 	}
 	if r.host != "" {
 		n.Host = r.host
@@ -84,7 +93,13 @@ func (d deployment) up(r request) (node, error) {
 	}
 	n.Port, n.SNI, n.Zone = s.Port, s.SNI, s.Zone
 	s, changes, e := d.fw.plan(old, s)
-	if e != nil || r.dry {
+	if e != nil {
+		return empty, e
+	}
+	if r.dry {
+		if r.preview != nil {
+			e = writePlan(r.preview, r.jsonPlan, prior, old, current, n, changes)
+		}
 		return n, e
 	}
 	if n.UUID == "" {
@@ -108,11 +123,15 @@ func (d deployment) up(r request) (node, error) {
 		return empty, e
 	}
 	s.Revision, s.Previous = n.id(), old.Previous
+	// Preserve the original selection format for the legacy core.
+	if core.Version != core.LegacyVersion {
+		s.CoreVersion = core.Version
+	}
 	if s.Revision != old.Revision {
 		s.Previous = old.Revision
 	}
 	if e = d.apply(r.path, old, s, prior, changes, func() error {
-		return d.service.activate(dir, prior, s, b)
+		return d.service.activate(dir, prior, s, b, upgrade)
 	}); e != nil {
 		return empty, e
 	}
@@ -137,7 +156,7 @@ func (d deployment) status(path string, jsonOutput bool, out io.Writer) error {
 	}
 	listening := state.active && d.service.owns(state.pid, s.Port)
 	if jsonOutput {
-		_, e = out.Write(asJSON(object{"version": core.Version, "revision": s.Revision, "service": unitName,
+		_, e = out.Write(asJSON(object{"version": s.version(), "bundled_version": core.Version, "revision": s.Revision, "service": unitName,
 			"active": state.active, "enabled": state.enabled, "listening": listening, "port": s.Port, "zone": s.Zone,
 			"zone_active": fw.zoneActive, "runtime": fw.runtime, "permanent": fw.permanent, "external": "unverified"}))
 	} else {
@@ -148,16 +167,16 @@ func (d deployment) status(path string, jsonOutput bool, out io.Writer) error {
 			return "否"
 		}
 		_, e = fmt.Fprintf(out, "%s · Xray %s · 修订 %s\n运行 %s · 开机启动 %s · %d/TCP 监听 %s\nfirewalld %s · 区域活动 %s · 运行时 %s · 永久 %s · 外网未验证\n",
-			unitName, core.Version, s.Revision, yes(state.active), yes(state.enabled), s.Port, yes(listening),
+			unitName, s.version(), s.Revision, yes(state.active), yes(state.enabled), s.Port, yes(listening),
 			s.Zone, yes(fw.zoneActive), yes(fw.runtime), yes(fw.permanent))
+		if e == nil && s.version() != core.Version {
+			_, e = fmt.Fprintf(out, "内置核心 %s 可用，先用 plan 预览，再用 up --upgrade-core 迁移\n", core.Version)
+		}
 	}
 	if e != nil {
 		return e
 	}
-	if !listening || !state.enabled {
-		return errors.New("服务运行、开机启动或监听检查未通过")
-	}
-	return fw.check(s.Zone)
+	return errors.Join(state.healthError(s.Port, listening), fw.check(s.Zone))
 }
 
 func export(path, format, out string) error {

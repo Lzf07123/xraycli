@@ -109,6 +109,11 @@ func readNode(dir, id string) (node, error) {
 	if e != nil {
 		return n, e
 	}
+	return readNodeFile(path, id)
+}
+
+func readNodeFile(path, id string) (node, error) {
+	var n node
 	data, e := managedFile(filepath.Join(path, "node.json"))
 	if e != nil {
 		return n, e

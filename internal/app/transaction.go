@@ -251,6 +251,9 @@ func (d deployment) recover(path string, apply bool) error {
 		if t.Old.Port != 0 {
 			fmt.Printf("原端口 %d/TCP · 原区域 %s\n", t.Old.Port, t.Old.Zone)
 		}
+		if t.Old.Revision != "" && t.Next.Revision != "" && t.Old.version() != t.Next.version() {
+			fmt.Printf("撤销核心迁移 · 从 %s 恢复到 %s\n", t.Next.version(), t.Old.version())
+		}
 	}
 	if !apply {
 		fmt.Println("仅预览，添加 --apply 执行恢复")

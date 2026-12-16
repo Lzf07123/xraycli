@@ -139,13 +139,17 @@ func (fw firewallCmd) inspect(zone string, port int) (firewallState, error) {
 }
 
 func (s firewallState) check(zone string) error {
+	var err error
 	if !s.zoneActive {
-		return fmt.Errorf("firewalld 区域 %s 未活动，请核对入站网卡绑定", zone)
+		err = fmt.Errorf("firewalld 区域 %s 未活动，请核对入站网卡绑定", zone)
 	}
-	if !s.runtime || !s.permanent {
-		return fmt.Errorf("firewalld 区域 %s 缺少运行时或永久规则", zone)
+	if !s.runtime {
+		err = errors.Join(err, fmt.Errorf("firewalld 区域 %s 缺少运行时规则", zone))
 	}
-	return nil
+	if !s.permanent {
+		err = errors.Join(err, fmt.Errorf("firewalld 区域 %s 缺少永久规则", zone))
+	}
+	return err
 }
 
 func (fw firewallCmd) set(r rule, on bool) error {

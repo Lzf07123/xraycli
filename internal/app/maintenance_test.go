@@ -91,6 +91,24 @@ func TestStatusReportsZoneActivity(t *testing.T) {
 	}
 }
 
+func TestStatusReportsConcurrentFailures(t *testing.T) {
+	d, r, m, f := setup(t)
+	deployForTest(t, d, r)
+	m.active, m.enabled = false, false
+	f.zones = ""
+	clear(f.rules)
+	var out bytes.Buffer
+	err := d.status(r.path, true, &out)
+	if err == nil || !json.Valid(out.Bytes()) {
+		t.Fatal("expected unhealthy status and JSON output", err)
+	}
+	for _, msg := range []string{"未运行", "开机启动", "未活动", "运行时规则", "永久规则"} {
+		if !strings.Contains(err.Error(), msg) {
+			t.Fatal("missing diagnostic", msg, err)
+		}
+	}
+}
+
 func TestUninstallOwnershipAndRollback(t *testing.T) {
 	d, r, m, f := setup(t)
 	r.port = tcpPort(t)
@@ -132,7 +150,7 @@ func TestUninstallOwnershipAndRollback(t *testing.T) {
 			t.Fatal("left managed file", path)
 		}
 	}
-	if err := verifyRevision(dir, n.id()); err != nil {
+	if err := verifyRevision(dir, n.id(), false); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.uninstall(r.path, true, false); err != nil {
@@ -194,7 +212,7 @@ func TestPruneProtectsRevisions(t *testing.T) {
 	if err := d.prune(r.path, false, false); err != nil {
 		t.Fatal(err)
 	}
-	if err := verifyRevision(dir, ids[2]); err != nil {
+	if err := verifyRevision(dir, ids[2], false); err != nil {
 		t.Fatal("preview deleted revision", err)
 	}
 	if err := d.prune(r.path, true, false); err != nil {
@@ -232,5 +250,95 @@ func TestIndependentUninstall(t *testing.T) {
 	d.service = service{}
 	if err := d.uninstall(r.path, true, false); err != nil || len(f.rules) != 0 {
 		t.Fatal(err)
+	}
+}
+
+func TestPruneResumesEveryDeletionBoundary(t *testing.T) {
+	d, r, _, _ := setup(t)
+	dir := filepath.Dir(r.path)
+	root := filepath.Join(dir, "revisions")
+	var staged []string
+	for i := 0; i <= len(pruneOrder); i++ {
+		n := testNode(t)
+		b, err := n.render()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := storeNode(dir, n, b); err != nil {
+			t.Fatal(err)
+		}
+		dest := filepath.Join(root, prunePrefix+n.id())
+		if err := os.Rename(filepath.Join(root, n.id()), dest); err != nil {
+			t.Fatal(err)
+		}
+		for _, file := range pruneOrder[:i] {
+			if err := removeFile(filepath.Join(dest, file)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		staged = append(staged, dest)
+	}
+	if err := d.prune(r.path, false, true); err != nil {
+		t.Fatal(err)
+	}
+	for i, dest := range staged {
+		if files, err := os.ReadDir(dest); err != nil || len(files) != len(pruneOrder)-i {
+			t.Fatal("preview changed interrupted revision", i, err)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		if err := d.prune(r.path, true, true); err != nil {
+			t.Fatal(err)
+		}
+		if files, err := os.ReadDir(root); err != nil || len(files) != 0 {
+			t.Fatal("incomplete cleanup", files, err)
+		}
+	}
+}
+
+func TestPruneRequiresValidStagingAndOrder(t *testing.T) {
+	d, r, _, _ := setup(t)
+	dir := filepath.Dir(r.path)
+	for _, tc := range []string{"unstaged", "unexpected-file", "wrong-order", "edited"} {
+		t.Run(tc, func(t *testing.T) {
+			n := testNode(t)
+			b, err := n.render()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = storeNode(dir, n, b); err != nil {
+				t.Fatal(err)
+			}
+			rev := filepath.Join(dir, "revisions", n.id())
+			if tc != "unstaged" {
+				dest := filepath.Join(dir, "revisions", prunePrefix+n.id())
+				if err = os.Rename(rev, dest); err != nil {
+					t.Fatal(err)
+				}
+				rev = dest
+			}
+			first := "uri.txt"
+			if tc == "wrong-order" {
+				first = "client.json"
+			}
+			if err = removeFile(filepath.Join(rev, first)); err != nil {
+				t.Fatal(err)
+			}
+			if tc == "edited" || tc == "unexpected-file" {
+				name := "client.json"
+				if tc == "unexpected-file" {
+					name = "notes.txt"
+				}
+				if err := save(filepath.Join(rev, name), []byte("keep")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err = d.prune(r.path, true, true); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = os.Stat(filepath.Join(rev, "node.json")); err != nil {
+				t.Fatal("removed unverified revision", err)
+			}
+		})
 	}
 }

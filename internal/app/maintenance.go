@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 
 	"xrayctl/internal/core"
 )
@@ -37,21 +38,27 @@ func (d deployment) uninstall(path string, apply, removeCore bool) error {
 		update = func() error { return d.service.remove(dir, prior) }
 	}
 	var coreHash string
+	removePath := corePath
 	if removeCore {
-		asset, ok := core.ForArch(runtime.GOARCH)
-		if !ok {
-			return errors.New("仅提供 amd64 和 arm64 安装包")
+		version := core.Version
+		if old.Revision != "" {
+			version = old.version()
 		}
+		asset, ok := core.ForVersion(version, runtime.GOARCH)
+		if !ok {
+			return errors.New("未找到对应版本和架构的核心摘要，拒绝删除")
+		}
+		removePath = corePrefix + version
 		coreHash = asset.ExeHash
-		if err = preparePath(corePath, true); err != nil {
+		if err = preparePath(removePath, true); err != nil {
 			return err
 		}
-		removeCore, err = verifiedCore(corePath, coreHash)
+		removeCore, err = verifiedCore(removePath, coreHash)
 		if err != nil {
 			return err
 		}
 		if removeCore {
-			fmt.Println("删除独立核心", corePath)
+			fmt.Println("删除独立核心", removePath)
 		}
 	}
 	if old.Schema == "" && !removeCore {
@@ -76,12 +83,12 @@ func (d deployment) uninstall(path string, apply, removeCore bool) error {
 	}
 	// Keep the executable available until any rollback is no longer needed.
 	if removeCore {
-		ok, err := verifiedCore(corePath, coreHash)
+		ok, err := verifiedCore(removePath, coreHash)
 		if err != nil {
 			return err
 		}
 		if ok {
-			if err = removeFile(corePath); err != nil {
+			if err = removeFile(removePath); err != nil {
 				return fmt.Errorf("卸载已提交，独立核心未清理 %w", err)
 			}
 		}
@@ -139,7 +146,7 @@ func (d deployment) prune(path string, apply, all bool) error {
 	}
 	count, skipped := 0, 0
 	for _, entry := range entries {
-		id := entry.Name()
+		id, staged := strings.CutPrefix(entry.Name(), prunePrefix)
 		if id == s.Revision || id == s.Previous {
 			continue
 		}
@@ -147,22 +154,19 @@ func (d deployment) prune(path string, apply, all bool) error {
 			skipped++
 			continue
 		}
-		if err := verifyRevision(dir, id); err != nil {
+		if err := verifyRevision(dir, id, staged); err != nil {
 			fmt.Fprintf(os.Stderr, "跳过修订 %s · %v\n", id, err)
 			skipped++
 			continue
 		}
-		fmt.Println("清理修订", id)
+		if staged {
+			fmt.Println("继续清理中断的修订", id)
+		} else {
+			fmt.Println("清理修订", id)
+		}
 		count++
 		if apply {
-			// No recursive deletion: never remove unfamiliar files or directories.
-			rev := filepath.Join(root, id)
-			for _, name := range []string{"uri.txt", "client.json", "server.json", "node.json"} {
-				if err := removeFile(filepath.Join(rev, name)); err != nil {
-					return err
-				}
-			}
-			if err := removeFile(rev); err != nil {
+			if err := pruneRevision(dir, id, staged); err != nil {
 				return err
 			}
 		}
@@ -174,8 +178,61 @@ func (d deployment) prune(path string, apply, all bool) error {
 	return nil
 }
 
-func verifyRevision(dir, id string) error {
-	n, err := readNode(dir, id)
+const prunePrefix = ".pruning-"
+
+// The rename records intent before deleting anything. Keep node.json until
+// last so a retry can regenerate and verify every file still present.
+var pruneOrder = []string{"uri.txt", "client.json", "server.json", "node.json"}
+
+func pruneRevision(dir, id string, staged bool) error {
+	root := filepath.Join(dir, "revisions")
+	dest := filepath.Join(root, prunePrefix+id)
+	if !staged {
+		if _, err := os.Lstat(dest); !os.IsNotExist(err) {
+			return fmt.Errorf("清理暂存路径冲突，未覆盖 %s", dest)
+		}
+		if err := os.Rename(filepath.Join(root, id), dest); err != nil {
+			return err
+		}
+		if err := syncDir(root); err != nil {
+			return err
+		}
+	}
+	if err := verifyRevision(dir, id, true); err != nil {
+		return err
+	}
+	for _, name := range pruneOrder {
+		if err := removeFile(filepath.Join(dest, name)); err != nil {
+			return err
+		}
+	}
+	return removeFile(dest)
+}
+
+func verifyRevision(dir, id string, staged bool) error {
+	if !revisionID.MatchString(id) {
+		return errors.New("修订编号无效")
+	}
+	name := id
+	if staged {
+		name = prunePrefix + id
+	}
+	rev, err := revisionDir(dir, name, false)
+	if err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(rev)
+	if err != nil {
+		return err
+	}
+	remaining := len(entries)
+	if remaining > len(pruneOrder) || (!staged && remaining != len(pruneOrder)) {
+		return errors.New("文件数量与预期不符")
+	}
+	if remaining == 0 {
+		return nil // Interrupted after removing node.json.
+	}
+	n, err := readNodeFile(rev, id)
 	if err != nil {
 		return err
 	}
@@ -183,21 +240,14 @@ func verifyRevision(dir, id string) error {
 	if err != nil {
 		return err
 	}
-	rev := filepath.Join(dir, "revisions", id)
-	entries, err := os.ReadDir(rev)
-	if err != nil {
-		return err
-	}
 	files := n.files(b)
-	if len(entries) != len(files) {
-		return errors.New("文件数量与预期不符")
-	}
-	for name, content := range files {
+	// Only a prefix of pruneOrder may already have been removed.
+	for _, name := range pruneOrder[len(pruneOrder)-remaining:] {
 		got, err := managedFile(filepath.Join(rev, name))
 		if err != nil {
 			return err
 		}
-		if got != string(content) {
+		if got != string(files[name]) {
 			return fmt.Errorf("%s 已被修改", name)
 		}
 	}

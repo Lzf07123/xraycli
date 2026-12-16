@@ -42,7 +42,7 @@ sha256sum -c "xrayctl-linux-$arch.sha256" &&
 sudo /usr/local/bin/xrayctl plan --host 203.0.113.10 --target tls.example.com
 ```
 
-确认地址、端口范围和防火墙区域后再执行部署。`plan` 不保留随机结果，需固定端口时请在两条命令中都加上 `--port`。
+`plan` 会列出新旧配置、服务是否重启、客户端是否需要重新导入，以及将要增删的防火墙规则。自动化可用 [`plan --json`](docs/operations.md#预览变更)。预览不保留随机结果，需固定端口时请在两条命令中都加上 `--port`。
 
 ```bash
 sudo /usr/local/bin/xrayctl up --host 203.0.113.10 --target tls.example.com --show-uri
@@ -57,6 +57,7 @@ sudo /usr/local/bin/xrayctl status --json=false
 | --- | --- |
 | 查看本机状态 | `sudo /usr/local/bin/xrayctl status`，默认输出 JSON |
 | 导出客户端配置 | [导出链接或 JSON](docs/operations.md#导出客户端凭据) |
+| 预览回滚 | `sudo /usr/local/bin/xrayctl rollback --dry-run` |
 | 更换端口或站点 | [修改配置与回滚](docs/operations.md#修改配置与回滚) |
 | 部署意外中断 | [查看恢复记录](docs/operations.md#恢复中断的变更) |
 | 清理旧凭据或卸载 | [先预览将删除的内容](docs/operations.md#清理与卸载) |

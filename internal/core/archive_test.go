@@ -117,12 +117,27 @@ func TestPinnedAssets(t *testing.T) {
 	if folder == "" {
 		t.Skip("set XRAY_ARCHIVES for official ZIP tests")
 	}
-	for _, a := range assets {
+	for _, arch := range []string{"amd64", "arm64"} {
+		a, ok := ForArch(arch)
+		if !ok {
+			t.Fatal("missing archive pin", arch)
+		}
 		if _, e := a.ReadFile(filepath.Join(folder, a.Name)); e != nil {
 			t.Fatal(e)
 		}
 		if _, e := a.Unpack([]byte("damaged")); e == nil {
 			t.Fatal("digest mismatch ignored")
+		}
+	}
+}
+
+func TestVersionPins(t *testing.T) {
+	for _, arch := range []string{"amd64", "arm64"} {
+		if a, ok := ForVersion("26.11.9", arch); !ok || len(a.ExeHash) != 64 {
+			t.Fatal("missing legacy core pin", arch)
+		}
+		if _, ok := ForVersion("unknown", arch); ok {
+			t.Fatal("unrecognized version resolved to a bundled asset")
 		}
 	}
 }

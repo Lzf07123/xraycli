@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"xrayctl/internal/core"
 )
 
 const unitName = "xrayctl.service"
@@ -24,17 +26,35 @@ type serviceState struct {
 }
 
 type service struct {
-	unit   string
-	ctl    func(...string) (string, error)
-	owns   func(int, int) bool
-	label  func(string) error
-	stable time.Duration
+	unit           string
+	ctl            func(...string) (string, error)
+	owns           func(int, int) bool
+	label          func(string) error
+	stable         time.Duration
+	verifyPrevious func(string) error
 }
 
 func systemService() service {
-	return service{unitPath, func(args ...string) (string, error) {
+	return service{unit: unitPath, ctl: func(args ...string) (string, error) {
 		return command(45*time.Second, "/usr/bin/systemctl", args...)
-	}, ownsSocket, restoreLabel, 5 * time.Second}
+	}, owns: ownsSocket, label: restoreLabel, stable: 5 * time.Second, verifyPrevious: verifyPreviousCore}
+}
+
+func (m service) expectedUnit(s selection) (string, error) {
+	if s.Revision == "" {
+		return "", nil
+	}
+	version := s.version()
+	if version == core.Version {
+		return unitText, nil
+	}
+	if m.verifyPrevious == nil {
+		return "", errors.New("无法验证原核心")
+	}
+	if err := m.verifyPrevious(version); err != nil {
+		return "", err
+	}
+	return strings.Replace(unitText, corePath, corePrefix+version, 1), nil
 }
 
 func (m service) inspect() (serviceState, error) {
@@ -155,8 +175,12 @@ func (m service) checkFiles(dir string, old selection) (serviceState, error) {
 		}
 		return s, nil
 	}
+	want, e := m.expectedUnit(old)
+	if e != nil {
+		return s, e
+	}
 	text, e := managedFile(m.unit)
-	if e != nil || text != unitText || !s.loaded {
+	if e != nil || text != want || !s.loaded {
 		return s, errors.New("托管服务文件缺失或已被修改，未覆盖")
 	}
 	expected, e := revisionConfig(dir, old)
@@ -170,7 +194,7 @@ func (m service) checkFiles(dir string, old selection) (serviceState, error) {
 	return s, nil
 }
 
-func (m service) activate(dir string, prior serviceState, next selection, b bundle) (err error) {
+func (m service) activate(dir string, prior serviceState, next selection, b bundle, upgrade bool) (err error) {
 	server := filepath.Join(dir, "server.json")
 	var original string
 	if prior.loaded {
@@ -185,7 +209,7 @@ func (m service) activate(dir string, prior serviceState, next selection, b bund
 			return err
 		}
 	}
-	if !prior.loaded {
+	if !prior.loaded || upgrade {
 		if err = saveMode(m.unit, []byte(unitText), 0644); err != nil {
 			return err
 		}
@@ -203,7 +227,7 @@ func (m service) activate(dir string, prior serviceState, next selection, b bund
 			return errors.New("systemd 加载失败")
 		}
 	}
-	if changed || !prior.active {
+	if changed || !prior.active || upgrade {
 		if err = m.run("restart"); err != nil {
 			return err
 		}
@@ -224,16 +248,20 @@ func (m service) activate(dir string, prior serviceState, next selection, b bund
 }
 
 func (m service) checkRunning(s serviceState, port int) error {
+	return s.healthError(port, s.active && m.owns(s.pid, port))
+}
+
+func (s serviceState) healthError(port int, listening bool) error {
+	var err error
 	if !s.active {
-		return fmt.Errorf("%s 未运行", unitName)
+		err = fmt.Errorf("%s 未运行，请查看 journalctl -u %s", unitName, unitName)
+	} else if !listening {
+		err = fmt.Errorf("%s 主进程未监听 %d/TCP", unitName, port)
 	}
 	if !s.enabled {
-		return fmt.Errorf("%s 未启用开机启动", unitName)
+		err = errors.Join(err, fmt.Errorf("%s 未启用开机启动", unitName))
 	}
-	if !m.owns(s.pid, port) {
-		return fmt.Errorf("%s 主进程未监听 %d/TCP", unitName, port)
-	}
-	return nil
+	return err
 }
 
 // Only files checked by checkFiles or restore may be removed here.
@@ -281,6 +309,14 @@ func revisionConfig(dir string, s selection) (string, error) {
 
 // Recovery can run more than once. Never overwrite a third configuration.
 func (m service) restore(dir string, t transaction) error {
+	oldUnit, err := m.expectedUnit(t.Old)
+	if err != nil {
+		return err
+	}
+	nextUnit, err := m.expectedUnit(t.Next)
+	if err != nil {
+		return err
+	}
 	prior, err := revisionConfig(dir, t.Old)
 	if err != nil {
 		return err
@@ -295,7 +331,7 @@ func (m service) restore(dir string, t transaction) error {
 	}
 	unit, err := managedFile(m.unit)
 	missing := os.IsNotExist(err)
-	if !missing && (err != nil || unit != unitText) {
+	if !missing && (err != nil || unit == "" || (unit != oldUnit && unit != nextUnit)) {
 		return errors.New("服务文件与恢复记录不符")
 	}
 	server := filepath.Join(dir, "server.json")
@@ -311,12 +347,14 @@ func (m service) restore(dir string, t transaction) error {
 			return err
 		}
 	}
-	if missing {
-		if err = saveMode(m.unit, []byte(unitText), 0644); err != nil {
+	if missing || unit != oldUnit {
+		if err = saveMode(m.unit, []byte(oldUnit), 0644); err != nil {
 			return err
 		}
 	}
-	if missing || !state.loaded {
+	// A retry may see a restored file before systemd has reloaded that file.
+	upgrade := nextUnit != "" && oldUnit != nextUnit
+	if missing || !state.loaded || upgrade {
 		if err = m.label(m.unit); err != nil {
 			return err
 		}
@@ -342,7 +380,7 @@ func (m service) restore(dir string, t transaction) error {
 			return err
 		}
 	} else {
-		if prior != next || !state.active || !m.owns(state.pid, t.Old.Port) {
+		if prior != next || upgrade || !state.active || !m.owns(state.pid, t.Old.Port) {
 			if err = m.run("restart"); err != nil {
 				return err
 			}

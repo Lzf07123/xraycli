@@ -8,17 +8,37 @@
 
 | 命令 | 执行效果 |
 | --- | --- |
-| `plan` 或 `up --dry-run` | 预览参数，检查站点、端口和防火墙。不会写入或保留随机结果 |
+| `plan` 或 `up --dry-run` | 预览参数差异、服务动作和防火墙变更，支持 `--json` |
 | `up` | 安装或更新节点，复用身份，补齐服务和防火墙状态 |
 | `status` | 查询本机服务、监听、活动区域和规则，默认输出 JSON |
 | `export` | 导出当前修订的客户端凭据，默认在终端显示链接 |
-| `rollback` | 立即切换到上一成功修订 |
+| `rollback` | 立即切换到上一成功修订。加 `--dry-run` 仅预览 |
 | `recover` | 预览如何处理未完成的变更 |
 | `prune` | 预览可以删除的历史修订 |
 | `uninstall` | 预览卸载范围 |
 | `select` | 部署前独立选参并写入运行时和永久防火墙规则，不启动服务 |
 
-**仅 `recover`、`prune` 和 `uninstall` 默认预览，添加 `--apply` 才执行。** `up` 和 `select` 支持 `--dry-run`。预览与执行分别读取当时的状态。
+**`recover`、`prune` 和 `uninstall` 默认预览，添加 `--apply` 才执行。** `up`、`rollback` 和 `select` 需要加 `--dry-run` 才仅预览。
+
+## 预览变更
+
+已有节点可以直接比较计划和当前配置。以下命令均不修改文件、服务和防火墙。
+
+```bash
+sudo /usr/local/bin/xrayctl plan --port 54433
+sudo /usr/local/bin/xrayctl plan --port 54433 --json
+sudo /usr/local/bin/xrayctl rollback --dry-run --json
+```
+
+预览和正式执行各自检查当时的状态。预览不预留端口，不安装核心，也不生成新凭据。要复用候选结果，请在正式执行时明确指定端口和目标。预览可能包含主机地址和域名。
+
+| JSON 字段 | 含义 |
+| --- | --- |
+| `before`、`after` | 地址、端口、SNI、区域和核心版本。首次选参前 `before` 为 `null`。只有独立选参记录时，原值不含地址和版本 |
+| `service`、`enable` | `start` 表示启动，`restart` 表示重启，`keep` 表示保持运行。`enable` 表示是否需要启用开机启动 |
+| `upgrade_core` | 是否需要显式[迁移核心](installation.md#迁移核心) |
+| `client_changed` | 是否需要导入客户端配置。仅改连接地址时服务可以保持运行，客户端仍需更新 |
+| `firewall` | 按执行顺序列出规则的 `action`（`add` 或 `remove`）、`layer`（`runtime` 或 `permanent`）、`zone` 和 `port`。空数组表示无需修改 |
 
 ## 检查连接
 
@@ -37,7 +57,7 @@ sudo firewall-cmd --get-active-zones
 | `listening`、`port` | systemd 主进程是否持有该端口的监听套接字 |
 | `zone`、`zone_active` | 保存的区域及其是否仍在 firewalld 活动区域列表中。若为 `false`，即使两层规则仍在，命令也会返回非零退出码 |
 | `runtime`、`permanent` | 保存的区域内是否分别存在运行时规则和永久规则 |
-| `version`、`revision` | Xray-core 版本和当前配置修订编号 |
+| `version`、`bundled_version`、`revision` | 托管单元使用的核心版本、CLI 随附的目标版本及当前配置修订编号 |
 | `external: unverified` | 未验证外部可达性。检查 DNS、云安全组、NAT 和客户端地址，再从其他设备连接 |
 | 目标站点检查失败 | 核对授权域名、IPv4、系统 CA、TLS 1.3 和 HTTP/2。目标不能指向本机 |
 | 状态与配置不一致 | 先核对服务单元和当前修订，避免覆盖手工修改。若存在 `.pending`，按下文恢复 |
@@ -74,7 +94,7 @@ sudo /usr/local/bin/xrayctl up --host node.example.com
 - 轮换端口时需再次指定范围。范围内没有其他可用端口就会失败。若旧 SNI 已从候选文件移除，需用 `--rotate-sni` 明确更换。
 - 端口、SNI 或主机地址改变后，请重新导入链接。更换端口或区域会清理本工具管理的旧规则，保留预先存在的非托管规则。
 
-**撤销成功提交的变更** 可执行 `sudo /usr/local/bin/xrayctl rollback`。该命令在当前和上一份成功修订之间切换，旧端口须可用，旧站点须再次通过检查。核心版本不变。
+**撤销成功提交的变更** 时，先用 `sudo /usr/local/bin/xrayctl rollback --dry-run` 核对，再执行 `sudo /usr/local/bin/xrayctl rollback`。该命令在当前和上一份成功修订之间切换，旧端口须可用，旧站点须再次通过检查。核心版本不变。
 
 ## 恢复中断的变更
 
@@ -99,7 +119,9 @@ sudo /usr/local/bin/xrayctl recover
 | `sudo /usr/local/bin/xrayctl uninstall --remove-core` | 额外删除摘要匹配的专用核心。卸载提交后才执行，清理失败可单独重试 |
 | `sudo /usr/local/bin/xrayctl prune --all` | 仅限没有已部署节点时，清理所有可验证的修订及其中的凭据 |
 
-清理会跳过手工改动、存在链接、文件残缺或含额外文件的目录。请单独处置跳过的文件及外部副本。清理历史文件不会撤销仍然有效的凭据。卸载不会移除 CLI 或其他 Xray 服务。再次部署会生成新凭据。
+**清理中断后**，重新执行对应的预览命令。v0.7 会标出可以继续清理的修订。确认列表后再加 `--apply`，这会同时清理列表中其他符合条件的修订。此过程不需要 `recover`。
+
+清理会跳过手工改动、存在链接、含额外文件或没有清理标记的残缺目录。旧版中断遗留的残缺目录需要人工核对。清理历史文件不会撤销仍然有效的凭据。卸载不会移除 CLI 或其他 Xray 服务。再次部署会生成新凭据。
 
 ## 独立选参
 

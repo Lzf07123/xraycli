@@ -7,8 +7,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
+	"xrayctl/internal/core"
 	"xrayctl/internal/probe"
 )
 
@@ -22,9 +24,19 @@ type selection struct {
 	OwnPermanent bool   `json:"managed_permanent"`
 	Revision     string `json:"revision,omitempty"`
 	Previous     string `json:"previous,omitempty"`
+	CoreVersion  string `json:"core_version,omitempty"`
 }
 
 const schema = "xrayctl/selection/v1"
+
+var versionNumber = regexp.MustCompile(`^[0-9]{1,4}\.[0-9]{1,2}\.[0-9]{1,2}$`)
+
+func (s selection) version() string {
+	if s.CoreVersion == "" && s.Revision != "" {
+		return core.LegacyVersion
+	}
+	return s.CoreVersion
+}
 
 func readSmall(path string) (string, error) {
 	f, err := os.Open(path)
@@ -57,6 +69,9 @@ func load(path string) (selection, error) {
 }
 
 func (s selection) valid() bool {
+	if s.CoreVersion != "" && (s.Revision == "" || !versionNumber.MatchString(s.CoreVersion)) {
+		return false
+	}
 	if s.Schema != schema || s.Port < 1 || s.Port > 65535 || s.Target != s.SNI+":443" {
 		return false
 	}

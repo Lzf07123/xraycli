@@ -14,7 +14,28 @@ import (
 	"xrayctl/internal/core"
 )
 
-const corePath = "/usr/local/bin/xrayctl-core-" + core.Version
+const corePrefix = "/usr/local/bin/xrayctl-core-"
+const corePath = corePrefix + core.Version
+
+// The old executable must remain available for rollback before switching units.
+func verifyPreviousCore(version string) error {
+	asset, ok := core.ForVersion(version, runtime.GOARCH)
+	if !ok {
+		return fmt.Errorf("未知核心版本 %q，拒绝接管", version)
+	}
+	path := corePrefix + version
+	if err := preparePath(path, true); err != nil {
+		return err
+	}
+	info, err := core.VerifyExecutable(path, asset.ExeHash)
+	if err != nil {
+		return fmt.Errorf("无法校验原核心 %s，%w", path, err)
+	}
+	if info.Mode().Perm() != 0755 {
+		return fmt.Errorf("原核心权限异常 %s", path)
+	}
+	return nil
+}
 
 func ensureCore(archive string, source core.Source) error {
 	a, ok := core.ForArch(runtime.GOARCH)

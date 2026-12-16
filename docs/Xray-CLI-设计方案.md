@@ -2,7 +2,7 @@
 
 [首页](../README.md) · [运维手册](operations.md) · [源码与测试](development.md)
 
-xrayctl v0.6.1 面向单机、单节点、单用户部署。管理程序按需运行，systemd 负责长期运行 Xray-core。节点使用 VLESS、REALITY 和 Vision，传输为 RAW/TCP。管理程序不接管系统中的其他 Xray 实例。
+xrayctl v0.7 面向单机、单节点、单用户部署。管理程序按需运行，systemd 负责长期运行 Xray-core。节点使用 VLESS、REALITY 和 Vision，传输为 RAW/TCP。管理程序不接管系统中的其他 Xray 实例。
 
 ## 包的职责
 
@@ -25,7 +25,7 @@ flowchart TD
 ## 一次部署的顺序
 
 1. **预检。** 校验平台、权限、路径和未完成记录。写操作获取状态锁，读取已有修订，检查服务单元、服务端配置及状态是否一致。发现同名服务或未知改动时停止。
-2. **选择参数。** 确认 firewalld 活动区域，检查授权站点、本机端口和已有规则。已运行节点通过 systemd 的主进程与监听套接字归属判断端口能否复用。`plan` 和 `up --dry-run` 到此结束。
+2. **选择参数。** 确认 firewalld 活动区域，检查授权站点、本机端口和已有规则。已运行节点通过 systemd 的主进程与监听套接字归属判断端口能否复用。`plan`、`up --dry-run` 和 `rollback --dry-run` 在此输出变更预览。预览只列出公开的连接参数、服务动作及防火墙规则。
 3. **准备修订。** 首次生成 UUIDv4、X25519 密钥对和 8 字节 short ID。客户端使用公钥，服务端保留私钥。渲染服务端 JSON、客户端 JSON 和导入链接，安装或校验核心，用 [Xray 配置检查](https://xtls.github.io/document/command.html) 验证双端配置。按节点参数的 SHA-256 存放修订。
 4. **激活服务。** 再次核对原服务，持久化变更记录。服务以动态用户运行，由 systemd 通过 [StandardInput=file](https://man7.org/linux/man-pages/man5/systemd.exec.5.html) 提供 root 专用配置。启动后要求同一主进程稳定监听 5 秒，再确认开机自启。
 5. **更新防火墙。** 分别处理 [firewalld](https://firewalld.org/documentation/man-pages/firewall-cmd.html) 运行时和永久规则，写入前记录，写入后回读。只清理此前由工具管理的旧规则。
@@ -39,11 +39,12 @@ flowchart TD
 | --- | --- |
 | `/usr/local/bin/xrayctl-core-26.11.9` | 固定版本的独立核心。已有文件摘要或权限不符时拒绝覆盖 |
 | `/etc/systemd/system/xrayctl.service` | 托管单元，动态用户、失败重启、开机自启 |
-| `/var/lib/xrayctl/selection.json` | 端口、SNI、区域、两层规则的归属和当前及上一修订编号 |
+| `/var/lib/xrayctl/selection.json` | 端口、SNI、区域、两层规则的归属、当前及上一修订编号和可选的核心版本 |
 | `/var/lib/xrayctl/selection.json.lock` | Linux 文件锁使用的普通文件。关掉文件描述符即释放锁，文件本身保留 |
 | `/var/lib/xrayctl/selection.json.pending` | 变更前后状态、原服务状态和已尝试写入的规则，不存储私钥 |
 | `/var/lib/xrayctl/server.json` | 当前服务端配置，供 systemd 读取 |
 | `/var/lib/xrayctl/revisions/<编号>/` | 含 `node.json`、`server.json`、`client.json` 和 `uri.txt`。修订目录权限为 `0700`，新建敏感文件权限为 `0600` |
+| `/var/lib/xrayctl/revisions/.pruning-<编号>/` | 已校验并进入清理流程的修订，清理中断时可能包含凭据 |
 
 历史修订中保留访问凭据和服务端私钥。请限制对修订目录及备份的访问，避免将真实配置纳入版本控制。使用 [prune](operations.md#清理与卸载) 管理历史修订。
 
@@ -58,6 +59,14 @@ flowchart TD
 | 与新旧状态都不符 | 停止恢复，保留记录供排查 |
 
 若新旧状态相同，例如只修复缺失的规则，则以清除记录为完成标志。服务恢复失败时仍会尝试撤回新放行的端口，待服务恢复后再重新开放旧端口。首次安装失败可能保留已校验的核心和部分修订。损坏的存储、缺失的修订或人工并发变更可能需要手动核对。
+
+### 核心迁移
+
+已部署节点没有 `core_version` 字段时，固定解释为 26.11.9。后续核心版本写入选参状态，独立于节点修订编号。只有受支持的核心版本才能生成对应的托管单元模板，旧版本还需校验原文件。迁移使用相同的变更记录和提交机制。若切换后中断，恢复会按原版本重写单元、重新加载 systemd 并恢复原运行状态。即使上次恢复已写回文件但未完成加载，重试仍会执行加载。
+
+### 修订清理
+
+`prune --apply` 持有状态锁，校验完整修订后在同一目录内原子改名为 `.pruning-<编号>`，同步父目录后才开始删除。依次移除链接、客户端配置、服务端配置，最后移除 `node.json` 和空目录。重试时只接受按此顺序删除后可能剩下的文件，并从 `node.json` 重建预期内容逐项比对。遇到未知文件、非普通文件或内容差异会跳过。当前和上一修订始终受到保护。
 
 ## 设计参考
 
