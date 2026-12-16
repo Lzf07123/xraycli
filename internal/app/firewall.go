@@ -42,28 +42,36 @@ func (fw firewallCmd) run(args ...string) (string, error) {
 	return out, nil
 }
 
-func (fw firewallCmd) zone(want string) (string, error) {
+func (fw firewallCmd) activeZones() ([]string, error) {
 	state, err := fw.run("--state")
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if state != "running" {
-		return "", errors.New("firewalld 未正常运行")
+		return nil, errors.New("firewalld 未正常运行")
 	}
 	data, err := fw.run("--get-active-zones")
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	var zones []string
 	for _, line := range strings.Split(data, "\n") {
-		if line == "" || line[0] == ' ' || line[0] == '\t' {
+		if strings.TrimSpace(line) == "" || line[0] == ' ' || line[0] == '\t' {
 			continue
 		}
 		name := strings.Fields(line)[0]
 		if !zoneName.MatchString(name) {
-			return "", fmt.Errorf("无法识别 firewalld 区域 %q", line)
+			return nil, fmt.Errorf("无法识别 firewalld 区域 %q", line)
 		}
 		zones = append(zones, name)
+	}
+	return zones, nil
+}
+
+func (fw firewallCmd) zone(want string) (string, error) {
+	zones, err := fw.activeZones()
+	if err != nil {
+		return "", err
 	}
 	if len(zones) == 0 {
 		return "", errors.New("没有活动的 firewalld 区域，请检查入站网卡绑定")
@@ -104,6 +112,40 @@ func (fw firewallCmd) present(r rule) (bool, error) {
 		return false, nil
 	}
 	return false, fmt.Errorf("无法查询规则 %s，退出码 %d，%s", strings.Join(args, " "), rc, out)
+}
+
+type firewallState struct {
+	zoneActive, runtime, permanent bool
+}
+
+// A zone can retain both rules after the last interface leaves it.
+func (fw firewallCmd) inspect(zone string, port int) (firewallState, error) {
+	var s firewallState
+	var err error
+	s.runtime, err = fw.present(rule{zone, port, false})
+	if err != nil {
+		return s, err
+	}
+	s.permanent, err = fw.present(rule{zone, port, true})
+	if err != nil {
+		return s, err
+	}
+	zones, err := fw.activeZones()
+	if err != nil {
+		return s, err
+	}
+	s.zoneActive = slices.Contains(zones, zone)
+	return s, nil
+}
+
+func (s firewallState) check(zone string) error {
+	if !s.zoneActive {
+		return fmt.Errorf("firewalld 区域 %s 未活动，请核对入站网卡绑定", zone)
+	}
+	if !s.runtime || !s.permanent {
+		return fmt.Errorf("firewalld 区域 %s 缺少运行时或永久规则", zone)
+	}
+	return nil
 }
 
 func (fw firewallCmd) set(r rule, on bool) error {

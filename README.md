@@ -8,7 +8,7 @@
 
 在一台 RHEL 系服务器上部署和管理一个 **VLESS + REALITY + Vision** 节点。xrayctl 负责选择端口和 SNI、配置 systemd 与 firewalld，并生成客户端链接和 JSON。重复执行 `up` 默认复用已有凭据。
 
-[下载 v0.6](https://github.com/Lzf07123/xraycli/releases) · [安装与升级](docs/installation.md) · [命令与故障处理](docs/operations.md) · [开发与发布](docs/development.md) · [架构设计](docs/Xray-CLI-设计方案.md)
+[下载发布版](https://github.com/Lzf07123/xraycli/releases) · [安装与升级](docs/installation.md) · [命令与故障处理](docs/operations.md) · [开发与发布](docs/development.md) · [架构设计](docs/Xray-CLI-设计方案.md)
 
 ## 1. 选择安装文件
 

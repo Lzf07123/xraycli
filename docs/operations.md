@@ -10,7 +10,7 @@
 | --- | --- |
 | `plan` 或 `up --dry-run` | 预览参数，检查站点、端口和防火墙。不会写入或保留随机结果 |
 | `up` | 安装或更新节点，复用身份，补齐服务和防火墙状态 |
-| `status` | 查询本机服务、监听和规则，默认输出 JSON |
+| `status` | 查询本机服务、监听、活动区域和规则，默认输出 JSON |
 | `export` | 导出当前修订的客户端凭据，默认在终端显示链接 |
 | `rollback` | 立即切换到上一成功修订 |
 | `recover` | 预览如何处理未完成的变更 |
@@ -35,11 +35,14 @@ sudo firewall-cmd --get-active-zones
 | --- | --- |
 | `active`、`enabled` | 服务是否运行、是否开机自启。异常时先查看服务日志 |
 | `listening`、`port` | systemd 主进程是否持有该端口的监听套接字 |
-| `zone`、`runtime`、`permanent` | 核对活动网卡区域，并分别确认运行时与永久规则 |
+| `zone`、`zone_active` | 保存的区域及其是否仍在 firewalld 活动区域列表中。若为 `false`，即使两层规则仍在，命令也会返回非零退出码 |
+| `runtime`、`permanent` | 保存的区域内是否分别存在运行时规则和永久规则 |
 | `version`、`revision` | Xray-core 版本和当前配置修订编号 |
 | `external: unverified` | 未验证外部可达性。检查 DNS、云安全组、NAT 和客户端地址，再从其他设备连接 |
 | 目标站点检查失败 | 核对授权域名、IPv4、系统 CA、TLS 1.3 和 HTTP/2。目标不能指向本机 |
 | 状态与配置不一致 | 先核对服务单元和当前修订，避免覆盖手工修改。若存在 `.pending`，按下文恢复 |
+
+如果网卡切换了区域，请用 `firewall-cmd --get-active-zones` 确认入站网卡所在区域。多个区域同时活动时，`zone_active` 只能确认指定区域仍在列表中。需要更换区域时，先用 `plan --zone 区域名` 预览，再用 `up --zone 区域名` 应用。
 
 ## 导出客户端凭据
 

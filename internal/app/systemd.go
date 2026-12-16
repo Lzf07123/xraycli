@@ -220,8 +220,18 @@ func (m service) activate(dir string, prior serviceState, next selection, b bund
 	if e != nil {
 		return e
 	}
-	if !after.enabled || !after.active || !m.owns(after.pid, next.Port) {
-		return errors.New("开机启动或监听检查失败")
+	return m.checkRunning(after, next.Port)
+}
+
+func (m service) checkRunning(s serviceState, port int) error {
+	if !s.active {
+		return fmt.Errorf("%s 未运行", unitName)
+	}
+	if !s.enabled {
+		return fmt.Errorf("%s 未启用开机启动", unitName)
+	}
+	if !m.owns(s.pid, port) {
+		return fmt.Errorf("%s 主进程未监听 %d/TCP", unitName, port)
 	}
 	return nil
 }

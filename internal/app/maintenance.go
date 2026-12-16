@@ -91,22 +91,12 @@ func (d deployment) uninstall(path string, apply, removeCore bool) error {
 }
 
 func verifiedCore(path, hash string) (bool, error) {
-	info, err := os.Lstat(path)
+	_, err := core.VerifyExecutable(path, hash)
 	if os.IsNotExist(err) {
 		return false, nil
 	}
 	if err != nil {
-		return false, err
-	}
-	if !info.Mode().IsRegular() || info.Size() > 64<<20 {
-		return false, errors.New("独立核心文件异常，拒绝删除")
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return false, err
-	}
-	if core.Digest(data) != hash {
-		return false, errors.New("独立核心摘要不匹配，拒绝删除")
+		return false, fmt.Errorf("拒绝删除 %s，%w", path, err)
 	}
 	return true, nil
 }

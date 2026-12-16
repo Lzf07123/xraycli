@@ -8,10 +8,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 )
 
 const Version = "26.11.9"
+
+const (
+	maxArchiveSize    = 32 << 20
+	maxExecutableSize = 64 << 20
+)
 
 type Asset struct{ Name, ArchiveHash, ExeHash string }
 
@@ -28,6 +34,38 @@ func ForArch(arch string) (Asset, bool) {
 
 func Digest(data []byte) string { return fmt.Sprintf("%x", sha256.Sum256(data)) }
 
+var errInvalidExecutable = errors.New("核心必须是大小不超过 64 MiB 的非空普通文件")
+
+func validExecutable(info fs.FileInfo) bool {
+	return info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= maxExecutableSize
+}
+
+// VerifyExecutable checks an installed core without buffering the entire file.
+// Return its metadata so installation can also enforce executable permissions.
+func VerifyExecutable(path, hash string) (os.FileInfo, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !validExecutable(info) {
+		return nil, errInvalidExecutable
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, maxExecutableSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if n != info.Size() || fmt.Sprintf("%x", h.Sum(nil)) != hash {
+		return nil, errors.New("独立核心摘要校验失败")
+	}
+	return info, nil
+}
+
 // Unpack verifies both the original ZIP and the extracted executable.
 func (a Asset) Unpack(data []byte) ([]byte, error) {
 	if Digest(data) != a.ArchiveHash {
@@ -37,12 +75,15 @@ func (a Asset) Unpack(data []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	f, err := z.Open("xray")
+	info, err := fs.Stat(z, "xray")
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
-	b, err := io.ReadAll(io.LimitReader(f, 64<<20))
+	// fs.ReadFile preallocates from the ZIP entry size. Check it first.
+	if !validExecutable(info) {
+		return nil, errInvalidExecutable
+	}
+	b, err := fs.ReadFile(z, "xray")
 	if err != nil {
 		return nil, err
 	}
@@ -73,9 +114,12 @@ func (a Asset) ReadFile(archive string) ([]byte, error) {
 }
 
 func (a Asset) ReadArchive(in io.Reader) ([]byte, error) {
-	data, e := io.ReadAll(io.LimitReader(in, 32<<20))
+	data, e := io.ReadAll(io.LimitReader(in, maxArchiveSize+1))
 	if e != nil {
 		return nil, e
+	}
+	if len(data) > maxArchiveSize {
+		return nil, errors.New("安装包超过 32 MiB")
 	}
 	return a.Unpack(data)
 }

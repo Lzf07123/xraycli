@@ -94,6 +94,74 @@ func TestRecoverInterruptedWrites(t *testing.T) {
 	}
 }
 
+func TestCommitRechecksDeployment(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		update bool
+		change func(*testManager, *fake)
+	}{
+		{"install/stopped", false, func(m *testManager, _ *fake) { m.active = false }},
+		{"update/stopped", true, func(m *testManager, _ *fake) { m.active = false }},
+		{"update/disabled", true, func(m *testManager, _ *fake) { m.enabled = false }},
+		{"update/lost-listener", true, func(m *testManager, _ *fake) { m.port = 0 }},
+		{"install/inactive-zone", false, func(_ *testManager, f *fake) { f.zones = "work" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, r, m, f := setup(t)
+			if tc.update {
+				deployForTest(t, d, r)
+				r.rotatePort = true
+			}
+			old, err := load(r.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rules := maps.Clone(f.rules)
+			// Change host state after activation, while the new rules are being added.
+			changed := false
+			d.fw = func(args ...string) (string, int, error) {
+				out, rc, err := f.cmd(args...)
+				if !changed && err == nil && rc == 0 && len(args) > 1 && strings.HasPrefix(args[1], "--add-port=") {
+					changed = true
+					tc.change(m, f)
+				}
+				return out, rc, err
+			}
+			if _, err := d.up(r); !changed || err == nil {
+				t.Fatal("deployment must fail after host state changes", err)
+			}
+			got, err := load(r.path)
+			if err != nil || got != old || !maps.Equal(rules, f.rules) || checkPending(r.path) != nil {
+				t.Fatal("incomplete rollback", err)
+			}
+			if tc.update {
+				if err := d.status(r.path, true, &bytes.Buffer{}); err != nil {
+					t.Fatal("old deployment is unhealthy", err)
+				}
+			} else if m.active || m.enabled || m.loaded {
+				t.Fatal("left a service after failed install")
+			}
+		})
+	}
+}
+
+func TestSelectRechecksZoneBeforeCommit(t *testing.T) {
+	d, r, _, f := setup(t)
+	d.fw = func(args ...string) (string, int, error) {
+		out, rc, err := f.cmd(args...)
+		if f.writes > 0 {
+			f.zones = ""
+		}
+		return out, rc, err
+	}
+	if _, err := selectParams(context.Background(), r.options, d.probe, d.fw); err == nil {
+		t.Fatal("committed selection without an active zone")
+	}
+	if _, err := os.Stat(r.path); !os.IsNotExist(err) || f.writes == 0 || len(f.rules) != 0 || checkPending(r.path) != nil {
+		t.Fatal("selection not rolled back", err)
+	}
+}
+
 func TestRecoveryRefusesModifiedConfigAndRetries(t *testing.T) {
 	d, r, m, f := setup(t)
 	n := deployForTest(t, d, r)

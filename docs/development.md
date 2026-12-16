@@ -47,6 +47,12 @@ XRAY_ARCHIVES="$PWD/bin" go test -count=1 -run '^TestPinnedAssets$' ./internal/c
 
 `gofmt -l` 无输出表示格式一致。测试中的 systemd 与 firewalld 使用模拟实现，不会在测试机上安装系统服务。Linux 专用的文件锁和套接字归属测试仅在 Linux 上运行。
 
+用仓库中的 amd64 核心分别测量内嵌 ZIP 解压和已安装核心的流式校验。结果中的 `B/op` 表示每次操作累计分配的字节数，进程峰值内存需另行测量。
+
+```bash
+XRAY_ARCHIVES="$PWD/bin" go test -run '^$' -bench '^BenchmarkCore$' -benchmem ./internal/core
+```
+
 | 可选环境变量 | 启用的检查 |
 | --- | --- |
 | `XRAY_ARCHIVES` | 指向两个官方 ZIP 所在目录的绝对路径。校验 ZIP 和解压出的可执行文件 |
@@ -71,13 +77,13 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -buildvcs=false -trimpath -ldflag
 
 ```bash
 bash scripts/release.sh
-(cd dist && sha256sum -c xrayctl-linux-amd64.sha256 xrayctl-linux-arm64.sha256 xrayctl-rhel-v0.6.tar.gz.sha256)
+(cd dist && sha256sum -c xrayctl-linux-amd64.sha256 xrayctl-linux-arm64.sha256 xrayctl-rhel-v0.6.1.tar.gz.sha256)
 ```
 
 | 输出 | 内容 |
 | --- | --- |
 | `dist/xrayctl-linux-amd64`、`dist/xrayctl-linux-arm64` | 各自内嵌一种架构的核心 ZIP |
-| `dist/xrayctl-rhel-v0.6.tar.gz` | 启动脚本、两种架构的外置核心版 CLI、官方 ZIP、示例、源码、测试和文档 |
+| `dist/xrayctl-rhel-v0.6.1.tar.gz` | 启动脚本、两种架构的外置核心版 CLI、官方 ZIP、示例、源码、测试和文档 |
 | 同名 `.sha256` | 对应下载文件的校验值。完整包内还有覆盖解压文件的 `SHA256SUMS` |
 
 完整包用 `-tags externalcore` 构建 CLI，避免重复存放 ZIP。脚本只复制清单中的文件，保留 `internal/` 和 `docs/` 的相对路径。解压后可在包内重新执行构建。
@@ -88,8 +94,8 @@ bash scripts/release.sh
 
 | 触发方式 | 结果 |
 | --- | --- |
-| 推送到 `main` 或在 `main` 手动运行 | 验证通过后按 CLI 版本和运行编号发布，例如 `v0.6-build.42` |
-| 推送与 CLI 版本一致的标签，如 `v0.6` | 验证通过后按该标签发布。标签与版本不符时打包停止 |
+| 推送到 `main` 或在 `main` 手动运行 | 验证通过后按 CLI 版本和运行编号发布，例如 `v0.6.1-build.42` |
+| 推送与 CLI 版本一致的标签，如 `v0.6.1` | 验证通过后按该标签发布。标签与版本不符时打包停止 |
 | 拉取请求、其他分支 | 只验证和上传 Actions 产物 |
 
 只有发布任务申请 `contents: write`。重跑同一次工作流时，已发布文件会逐个比对，有差异则失败。只有提交相同且由 Actions 机器人创建的草稿才会续传。查看[运行记录](https://github.com/Lzf07123/xraycli/actions)或[已发布版本](https://github.com/Lzf07123/xraycli/releases)。

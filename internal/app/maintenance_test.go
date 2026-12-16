@@ -58,6 +58,39 @@ func TestStatusAndActivePortExclusion(t *testing.T) {
 	}
 }
 
+func TestStatusReportsZoneActivity(t *testing.T) {
+	d, r, _, f := setup(t)
+	deployForTest(t, d, r)
+	for _, tc := range []struct {
+		zones  string
+		active bool
+	}{
+		{"work\n  interfaces: eth1\npublic (default)\n  interfaces: eth0", true},
+		{"work\n  interfaces: eth0", false},
+		{"", false},
+	} {
+		f.zones = tc.zones
+		var out bytes.Buffer
+		err := d.status(r.path, true, &out)
+		var fields map[string]any
+		if e := json.Unmarshal(out.Bytes(), &fields); e != nil {
+			t.Fatal("missing JSON status", e)
+		}
+		if (err == nil) != tc.active || fields["zone"] != "public" || fields["zone_active"] != tc.active ||
+			fields["runtime"] != true || fields["permanent"] != true {
+			t.Fatalf("zones %q, status %s, err %v", tc.zones, out.String(), err)
+		}
+		out.Reset()
+		err = d.status(r.path, false, &out)
+		if (err == nil) != tc.active || (!tc.active && !strings.Contains(out.String(), "区域活动 否")) {
+			t.Fatal(out.String(), err)
+		}
+	}
+	if f.writes != 2 {
+		t.Fatal("status changed rules")
+	}
+}
+
 func TestUninstallOwnershipAndRollback(t *testing.T) {
 	d, r, m, f := setup(t)
 	r.port = tcpPort(t)

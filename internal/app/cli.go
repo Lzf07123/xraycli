@@ -16,10 +16,10 @@ import (
 	"xrayctl/internal/probe"
 )
 
-const help = "xrayctl v0.6 · RHEL 系 VLESS + REALITY + Vision\n" +
+const help = "xrayctl v0.6.1 · RHEL 系 VLESS + REALITY + Vision\n" +
 	"  up --host 节点地址 --sni-file domains.txt     安装或更新、启动服务并生成链接\n" +
 	"  plan --host 节点地址 --sni-file domains.txt   仅预览\n" +
-	"  status [--json=false]                          检查服务与防火墙\n" +
+	"  status [--json=false]                          检查服务、活动区域与防火墙规则\n" +
 	"  export [--format uri|json] [--out 文件]       导出当前客户端凭据\n" +
 	"  rollback                                       恢复上一修订\n" +
 	"  recover [--apply]                              预览或恢复中断的变更\n" +

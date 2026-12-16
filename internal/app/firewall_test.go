@@ -139,6 +139,7 @@ func TestOwnershipAndRotation(t *testing.T) {
 		if e := reconcile(dst); e != nil || n != f.writes {
 			t.Fatal("repeat", e)
 		}
+		f.zones = "external\n  interfaces: eth0"
 		if e := reconcile(selection{Port: 52222, Zone: "external"}); e != nil {
 			t.Fatal(e)
 		}

@@ -27,19 +27,15 @@ func ensureCore(archive string, source core.Source) error {
 	if e := preparePath(corePath, false); e != nil {
 		return e
 	}
-	info, e := os.Lstat(corePath)
+	info, e := core.VerifyExecutable(corePath, a.ExeHash)
 	if e == nil {
-		data, err := os.ReadFile(corePath)
-		if err != nil {
-			return err
-		}
-		if core.Digest(data) != a.ExeHash || info.Mode().Perm() != 0755 {
-			return errors.New("已有核心校验失败，未覆盖 " + corePath)
+		if info.Mode().Perm() != 0755 {
+			return errors.New("已有核心权限异常，未覆盖 " + corePath)
 		}
 		return restoreLabel(corePath)
 	}
 	if !os.IsNotExist(e) {
-		return e
+		return fmt.Errorf("已有核心校验失败，未覆盖 %s，%w", corePath, e)
 	}
 	exe, e := a.Load(archive, source)
 	if e != nil {

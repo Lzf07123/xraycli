@@ -131,11 +131,7 @@ func (d deployment) status(path string, jsonOutput bool, out io.Writer) error {
 	if e != nil {
 		return e
 	}
-	runtimeRule, e := d.fw.present(rule{s.Zone, s.Port, false})
-	if e != nil {
-		return e
-	}
-	permanentRule, e := d.fw.present(rule{s.Zone, s.Port, true})
+	fw, e := d.fw.inspect(s.Zone, s.Port)
 	if e != nil {
 		return e
 	}
@@ -143,7 +139,7 @@ func (d deployment) status(path string, jsonOutput bool, out io.Writer) error {
 	if jsonOutput {
 		_, e = out.Write(asJSON(object{"version": core.Version, "revision": s.Revision, "service": unitName,
 			"active": state.active, "enabled": state.enabled, "listening": listening, "port": s.Port, "zone": s.Zone,
-			"runtime": runtimeRule, "permanent": permanentRule, "external": "unverified"}))
+			"zone_active": fw.zoneActive, "runtime": fw.runtime, "permanent": fw.permanent, "external": "unverified"}))
 	} else {
 		yes := func(v bool) string {
 			if v {
@@ -151,16 +147,17 @@ func (d deployment) status(path string, jsonOutput bool, out io.Writer) error {
 			}
 			return "否"
 		}
-		_, e = fmt.Fprintf(out, "%s · Xray %s · 修订 %s\n运行 %s · 开机启动 %s · %d/TCP 监听 %s\nfirewalld %s · 运行时 %s · 永久 %s · 外网未验证\n",
-			unitName, core.Version, s.Revision, yes(state.active), yes(state.enabled), s.Port, yes(listening), s.Zone, yes(runtimeRule), yes(permanentRule))
+		_, e = fmt.Fprintf(out, "%s · Xray %s · 修订 %s\n运行 %s · 开机启动 %s · %d/TCP 监听 %s\nfirewalld %s · 区域活动 %s · 运行时 %s · 永久 %s · 外网未验证\n",
+			unitName, core.Version, s.Revision, yes(state.active), yes(state.enabled), s.Port, yes(listening),
+			s.Zone, yes(fw.zoneActive), yes(fw.runtime), yes(fw.permanent))
 	}
 	if e != nil {
 		return e
 	}
-	if !listening || !state.enabled || !runtimeRule || !permanentRule {
-		return errors.New("检查未通过")
+	if !listening || !state.enabled {
+		return errors.New("服务运行、开机启动或监听检查未通过")
 	}
-	return nil
+	return fw.check(s.Zone)
 }
 
 func export(path, format, out string) error {

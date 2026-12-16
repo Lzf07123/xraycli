@@ -90,16 +90,8 @@ func (d deployment) apply(path string, old, next selection, prior serviceState, 
 				return err
 			}
 		}
-		if next.Port != 0 {
-			for _, permanent := range []bool{false, true} {
-				ok, err := d.fw.present(rule{next.Zone, next.Port, permanent})
-				if err != nil {
-					return err
-				}
-				if !ok {
-					return errors.New("防火墙规则在提交前丢失")
-				}
-			}
+		if err := d.verifyBeforeCommit(filepath.Dir(path), next); err != nil {
+			return fmt.Errorf("提交前检查失败，%w", err)
 		}
 		current, err := load(path)
 		if err != nil {
@@ -123,6 +115,29 @@ func (d deployment) apply(path string, old, next selection, prior serviceState, 
 		return err
 	}
 	return removeFile(journal)
+}
+
+// Firewall writes can outlive the process or zone checked during activation.
+// Check even when the selection is unchanged, e.g. when repairing missing rules.
+func (d deployment) verifyBeforeCommit(dir string, next selection) error {
+	if next.Port == 0 { // Uninstall has no destination.
+		return nil
+	}
+	fw, err := d.fw.inspect(next.Zone, next.Port)
+	if err != nil {
+		return err
+	}
+	if err = fw.check(next.Zone); err != nil {
+		return err
+	}
+	if next.Revision == "" { // Standalone selection has no service.
+		return nil
+	}
+	state, err := d.service.checkFiles(dir, next)
+	if err != nil {
+		return err
+	}
+	return d.service.checkRunning(state, next.Port)
 }
 
 func readTransaction(path string) (transaction, error) {
