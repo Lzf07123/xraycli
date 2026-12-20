@@ -11,26 +11,41 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"xrayctl/internal/core"
 	"xrayctl/internal/probe"
 )
 
 const help = "xrayctl v0.8 · RHEL 系 VLESS + REALITY + Vision\n" +
-	"  up --host 节点地址 --sni-file domains.txt     安装或更新、启动服务并生成链接\n" +
+	"  up --host 节点地址 --sni-file domains.txt     按需启动 firewalld，部署节点并生成链接\n" +
 	"  up --host 节点地址 --auto-sni                 从授权资产优选，提交前验证本机 REALITY 连接\n" +
+	"  up --tag 显示名                               设置 VLESS 链接的节点名称，传空字符串恢复默认\n" +
 	"  sni list | best | check                       列出候选、推荐站点或检查当前 SNI\n" +
 	"  verify                                        经本机节点验证 REALITY 和目标 TLS 握手\n" +
 	"  plan [--json]                                 预览配置、服务与规则变更\n" +
 	"  up --upgrade-core                             迁移到内置核心版本\n" +
 	"  status [--json=false]                          检查服务、活动区域与防火墙规则\n" +
 	"  export [--format uri|json] [--out 文件]       导出当前客户端凭据\n" +
-	"  rollback [--dry-run]                           恢复上一修订或预览变更\n" +
+	"  rollback [--revision 修订号] [--dry-run]       回到指定修订，省略时切换到上一修订\n" +
 	"  recover [--apply]                              预览或恢复中断的变更\n" +
 	"  uninstall [--apply]                            预览或移除托管服务与规则，保留修订\n" +
 	"  prune [--apply]                                预览或清理非当前、非上一修订\n" +
 	"  select                                         仅选参并放行端口，部署前使用\n" +
 	"每个命令可加 -h 查看参数。首次部署可用 --target 域名替代 --sni-file。"
+
+func (r *request) setTag(tag string) error {
+	if !utf8.ValidString(tag) || strings.IndexFunc(tag, unicode.IsControl) >= 0 || strings.ContainsAny(tag, "\u2028\u2029") {
+		return errors.New("节点标签须为单行 UTF-8 文本，不能包含控制字符")
+	}
+	tag = strings.TrimSpace(tag)
+	if utf8.RuneCountInString(tag) > 128 {
+		return errors.New("节点标签最多 128 个字符")
+	}
+	r.tag = &tag
+	return nil
+}
 
 func prompt(r *request) error {
 	old, e := load(r.path)
@@ -60,7 +75,7 @@ func prompt(r *request) error {
 			return errors.New("缺少域名列表")
 		}
 	}
-	if asked && !strings.EqualFold(ask("将安装 Xray、启动 systemd 服务并放行对应 TCP 端口。继续吗 [y/N] "), "y") {
+	if asked && !strings.EqualFold(ask("将按需启动 firewalld、安装并启动 Xray、放行对应 TCP 端口。请先确认防火墙允许 SSH 等管理连接。继续吗 [y/N] "), "y") {
 		return errors.New("未确认安装，已退出")
 	}
 	return nil
@@ -97,6 +112,7 @@ func Run(args []string, source core.Source) error {
 			fs.StringVar(&r.path, "state", defaultState, "由 root 管理的选参文件")
 		} else {
 			fs.StringVar(&r.host, "host", "", "客户端使用的服务器 IPv4 或域名，首次必填")
+			fs.Func("tag", "VLESS 链接的节点显示名，最多 128 个字符，省略则沿用，传空字符串恢复默认", r.setTag)
 			fs.BoolVar(&r.autoSNI, "auto-sni", false, "从授权资产优选 SNI，正式部署时验证本机 REALITY 连接")
 			fs.StringVar(&r.sniDir, "sni-dir", "", "--auto-sni 的授权资产目录，默认 "+defaultSNIDir)
 		}
@@ -106,6 +122,13 @@ func Run(args []string, source core.Source) error {
 		}
 	case "rollback":
 		r.rollback = true
+		fs.Func("revision", "要恢复的完整修订号，自动化重试时固定使用同一编号", func(id string) error {
+			if !revisionID.MatchString(id) {
+				return errors.New("请指定完整的 64 位小写十六进制修订号")
+			}
+			r.revision = id
+			return nil
+		})
 		fs.BoolVar(&r.dry, "dry-run", false, "预览回滚，不写入文件、服务或防火墙")
 	case "status":
 		fs.BoolVar(&jsonOutput, "json", true, "以 JSON 显示服务检查结果，--json=false 显示文本")
@@ -192,13 +215,14 @@ func Run(args []string, source core.Source) error {
 		}
 	}
 	d := deployment{
-		service:  systemService(),
-		fw:       firewallCLI,
-		probe:    probe.Check,
-		measure:  probe.Measure,
-		verify:   verifyReality,
-		install:  func(path string) error { return ensureCore(path, source) },
-		validate: func(b bundle) error { return verifyConfigs(corePath, b) },
+		service:     systemService(),
+		fw:          firewallCLI,
+		probe:       probe.Check,
+		measure:     probe.Measure,
+		verify:      verifyReality,
+		install:     func(path string, before func() error) error { return ensureCore(path, source, before) },
+		discardCore: discardCore,
+		validate:    func(b bundle) error { return verifyConfigs(corePath, b) },
 	}
 	if path != defaultState {
 		d.service = service{}
@@ -247,7 +271,7 @@ func Run(args []string, source core.Source) error {
 		fmt.Println("SNI 三次握手及本机 REALITY 转发验证通过")
 	}
 	fmt.Printf("Xray %s · %s 已启动并启用开机启动\n入口 %s:%d/TCP · SNI %s · firewalld %s 运行时及永久规则已确认\n外网未验证，请确认云安全组和 NAT 允许该端口。\n", core.Version, unitName, n.Host, n.Port, n.SNI, n.Zone)
-	fmt.Printf("客户端链接已保存至 %s，使用 export 查看。请勿公开分享。\n", filepath.Join(filepath.Dir(path), "revisions", n.id(), "uri.txt"))
+	fmt.Printf("节点名称 %s\n客户端链接已保存至 %s，使用 export 查看。请勿公开分享。\n", n.displayName(), filepath.Join(filepath.Dir(path), "revisions", n.id(), "uri.txt"))
 	if show {
 		return export(path, "uri", "")
 	}

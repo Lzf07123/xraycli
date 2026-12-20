@@ -37,7 +37,18 @@ func verifyPreviousCore(version string) error {
 	return nil
 }
 
-func ensureCore(archive string, source core.Source) error {
+func discardCore(version string) error {
+	path := corePrefix + version
+	if _, err := os.Lstat(path); os.IsNotExist(err) {
+		return nil
+	}
+	if err := verifyPreviousCore(version); err != nil {
+		return err
+	}
+	return removeFile(path)
+}
+
+func ensureCore(archive string, source core.Source, beforeInstall func() error) error {
 	a, ok := core.ForArch(runtime.GOARCH)
 	if !ok {
 		return errors.New("仅提供 amd64 和 arm64 安装包")
@@ -60,6 +71,9 @@ func ensureCore(archive string, source core.Source) error {
 	}
 	exe, e := a.Load(archive, source)
 	if e != nil {
+		return e
+	}
+	if e = beforeInstall(); e != nil {
 		return e
 	}
 	if e = saveMode(corePath, exe, 0755); e != nil {

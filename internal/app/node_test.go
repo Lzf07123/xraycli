@@ -55,6 +55,9 @@ func TestLinkAndRevision(t *testing.T) {
 	if u.Scheme != "vless" || u.User.Username() != n.UUID || u.Hostname() != n.Host || u.Port() != "51983" {
 		t.Fatal("authority")
 	}
+	if u.Fragment != "xrayctl-"+n.Host || bytes.Contains(asJSON(n), []byte(`"Tag"`)) {
+		t.Fatal("default link name or existing revision format changed")
+	}
 	for k, v := range map[string]string{"pbk": public, "sni": n.SNI, "sid": n.ShortID, "fp": "chrome", "type": "tcp", "flow": flow, "security": "reality", "encryption": "none"} {
 		if u.Query().Get(k) != v {
 			t.Fatal(k)

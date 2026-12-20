@@ -79,6 +79,11 @@ func TestRecoverInterruptedWrites(t *testing.T) {
 			if err = d.recover(r.path, true); err != nil {
 				t.Fatal("retry", err)
 			}
+			if op == "install" {
+				if _, err := revisionDir(filepath.Dir(r.path), txn.Next.Revision, false); !os.IsNotExist(err) {
+					t.Fatal("interrupted first install left credentials", err)
+				}
+			}
 			restored, err := load(r.path)
 			if err != nil || old != restored || !maps.Equal(before, f.rules) {
 				t.Fatal("rollback mismatch", err)
@@ -91,6 +96,80 @@ func TestRecoverInterruptedWrites(t *testing.T) {
 				t.Fatal("left a service")
 			}
 		})
+	}
+}
+
+func TestFirstInstallCleanupAndRetry(t *testing.T) {
+	d, r, m, f := setup(t)
+	dir := filepath.Dir(r.path)
+	history := testNode(t)
+	b, err := history.render()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := storeNode(dir, history, b); err != nil {
+		t.Fatal(err)
+	}
+	removed := 0
+	d.install = func(_ string, before func() error) error { return before() }
+	d.discardCore = func(string) error {
+		removed++
+		if removed == 1 {
+			return os.ErrPermission
+		}
+		return nil
+	}
+	m.fail = "restart"
+	if _, err := d.up(r); err == nil || removed != 1 {
+		t.Fatal("cleanup failed without reporting an error")
+	}
+	txn, err := readTransaction(r.path)
+	if err != nil || !txn.Preparing || !txn.NewCore || !txn.NewRevision {
+		t.Fatal("missing cleanup record", err)
+	}
+	if _, err = revisionDir(dir, txn.Next.Revision, false); !os.IsNotExist(err) {
+		t.Fatal("failed deployment kept credentials")
+	}
+	if err := d.recover(r.path, true); err != nil || removed != 2 || checkPending(r.path) != nil {
+		t.Fatal("retry depended on a deleted revision", err)
+	}
+	if err := verifyRevision(dir, history.id(), false); err != nil {
+		t.Fatal("removed pre-existing revision", err)
+	}
+	deployForTest(t, d, r)
+	if !m.active || len(f.rules) != 2 || removed != 2 {
+		t.Fatal("retry after cleanup failed")
+	}
+}
+
+func TestInterruptedPreparationProtectsEditedFiles(t *testing.T) {
+	d, r, m, _ := setup(t)
+	dir := filepath.Dir(r.path)
+	n := testNode(t)
+	s := selection{Schema: schema, SNI: n.SNI, Target: n.SNI + ":443", Port: n.Port, Zone: n.Zone, Revision: n.id()}
+	tx := transaction{Next: s, Preparing: true, NewRevision: true}
+	if err := save(r.path+".pending", asJSON(tx)); err != nil {
+		t.Fatal(err)
+	}
+	rev, err := revisionDir(dir, n.id(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(rev, "node.json")
+	if err := save(path, []byte("manual edit")); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.recover(r.path, true); err == nil || checkPending(r.path) == nil {
+		t.Fatal("discarded modified revision")
+	}
+	if data, err := readSmall(path); err != nil || data != "manual edit" {
+		t.Fatal("edited file changed")
+	}
+	if err := save(path, asJSON(n)); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.recover(r.path, true); err != nil || m.starts != 0 || checkPending(r.path) != nil {
+		t.Fatal("failed to clean verified partial revision", err)
 	}
 }
 

@@ -17,6 +17,9 @@ type transaction struct {
 	Old, Next       selection
 	Active, Enabled bool
 	Attempted       []change
+	Preparing       bool `json:",omitempty"`
+	NewCore         bool `json:",omitempty"`
+	NewRevision     bool `json:",omitempty"`
 }
 
 func (t transaction) serviceChange() bool {
@@ -50,24 +53,33 @@ func checkPending(path string) error {
 	return fmt.Errorf("发现未完成的变更 %s.pending，请先运行 recover 检查", path)
 }
 
-func (d deployment) apply(path string, old, next selection, prior serviceState, changes []change, update func() error) error {
+func (d deployment) apply(path string, old, next selection, prior serviceState, changes []change, prepare func(*transaction) error, update func() error) error {
 	t := transaction{Old: old, Next: next, Active: prior.active, Enabled: prior.enabled}
-	// Installation and target checks can take minutes. Recheck ownership
-	// before taking responsibility for any system changes.
-	if update != nil {
-		current, err := d.service.checkFiles(filepath.Dir(path), old)
-		if err != nil {
-			return err
-		}
-		if current != prior {
-			return errors.New("预检期间服务状态发生变化，请重试")
-		}
-	}
 	journal := path + ".pending"
-	if err := save(journal, asJSON(t)); err != nil {
-		return err
-	}
+	started := false
 	run := func() error {
+		if prepare != nil {
+			if err := prepare(&t); err != nil {
+				return err
+			}
+		}
+		// Recheck ownership after installation and target checks.
+		if update != nil {
+			current, err := d.service.checkFiles(filepath.Dir(path), old)
+			if err != nil {
+				return err
+			}
+			if current != prior {
+				return errors.New("预检期间服务状态发生变化，请重试")
+			}
+		}
+		if update != nil || old != next || len(changes) > 0 {
+			t.Preparing = false
+			if err := save(journal, asJSON(t)); err != nil {
+				return err
+			}
+			started = true
+		}
 		if update != nil {
 			if err := update(); err != nil {
 				return err
@@ -109,10 +121,19 @@ func (d deployment) apply(path string, old, next selection, prior serviceState, 
 		return save(path, asJSON(next))
 	}
 	if err := run(); err != nil {
+		if !started {
+			if !t.NewCore && !t.NewRevision {
+				return err
+			}
+			t.Preparing = true
+		}
 		if rollback := d.resolve(path, t); rollback != nil {
 			return errors.Join(err, fmt.Errorf("恢复未完成，请运行 recover 检查 %w", rollback))
 		}
 		return err
+	}
+	if !started {
+		return nil
 	}
 	return removeFile(journal)
 }
@@ -162,6 +183,12 @@ func readTransaction(path string) (transaction, error) {
 		len(t.Attempted) > 4 {
 		return t, errors.New("恢复记录格式错误")
 	}
+	if t.Preparing || t.NewCore || t.NewRevision {
+		if t.Old.Revision != "" || t.Next.Revision == "" || t.Next.Previous != "" || t.Active || t.Enabled ||
+			(t.Preparing && (len(t.Attempted) > 0 || (!t.NewCore && !t.NewRevision))) {
+			return t, errors.New("首次部署的恢复记录不一致")
+		}
+	}
 	for _, c := range t.Attempted {
 		s := t.Old
 		if c.On {
@@ -194,7 +221,7 @@ func (d deployment) resolve(path string, t transaction) error {
 	if err != nil {
 		return err
 	}
-	if !done {
+	if !done && !t.Preparing {
 		if t.serviceChange() {
 			err = d.service.restore(filepath.Dir(path), t)
 		}
@@ -216,6 +243,30 @@ func (d deployment) resolve(path string, t transaction) error {
 		}
 		if err != nil {
 			return err
+		}
+	}
+	if !done && (t.NewRevision || t.NewCore) {
+		// On retry the revision may already be gone. Never restore a service
+		// again after moving into the cleanup-only phase.
+		if !t.Preparing {
+			t.Preparing, t.Attempted = true, nil
+			if err := save(path+".pending", asJSON(t)); err != nil {
+				return err
+			}
+		}
+		dir := filepath.Dir(path)
+		if _, err := d.service.checkFiles(dir, t.Old); err != nil {
+			return err
+		}
+		if t.NewRevision {
+			if err := discardRevision(dir, t.Next.Revision); err != nil {
+				return err
+			}
+		}
+		if t.NewCore {
+			if err := d.discardCore(t.Next.version()); err != nil {
+				return err
+			}
 		}
 	}
 	return removeFile(path + ".pending")
@@ -247,7 +298,10 @@ func (d deployment) recover(path string, apply bool) error {
 	if done {
 		fmt.Println("状态已提交，仅需清理恢复记录")
 	} else {
-		fmt.Printf("回到变更前的状态 · 涉及服务 %t · 待核对规则 %d\n", t.serviceChange(), len(t.Attempted))
+		fmt.Printf("回到变更前的状态 · 涉及服务 %t · 待核对规则 %d\n", t.serviceChange() && !t.Preparing, len(t.Attempted))
+		if t.NewCore || t.NewRevision {
+			fmt.Printf("清理本次首次部署新增的文件 · 核心 %t · 修订 %t\n", t.NewCore, t.NewRevision)
+		}
 		if t.Old.Port != 0 {
 			fmt.Printf("原端口 %d/TCP · 原区域 %s\n", t.Old.Port, t.Old.Zone)
 		}

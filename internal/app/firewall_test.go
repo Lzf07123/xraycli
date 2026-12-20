@@ -122,7 +122,7 @@ func TestOwnershipAndRotation(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			if err = (deployment{fw: fw}).apply(path, old, next, serviceState{}, changes, nil); err != nil {
+			if err = (deployment{fw: fw}).apply(path, old, next, serviceState{}, changes, nil, nil); err != nil {
 				return err
 			}
 			old, err = load(path)
@@ -180,7 +180,7 @@ func TestFailureRollback(t *testing.T) {
 					return f.cmd(args...)
 				}
 			}
-			err = d.apply(path, old, next, serviceState{}, changes, nil)
+			err = d.apply(path, old, next, serviceState{}, changes, nil, nil)
 		}
 		if err == nil || !maps.Equal(before, f.rules) {
 			t.Fatal(fail, err, f.rules)

@@ -13,7 +13,9 @@ sudo firewall-cmd --get-active-zones
 ```
 
 - 支持 `x86_64` 和 `aarch64`。系统按 `/etc/os-release` 的 `ID` 判断，接受 `rhel`、`rocky`、`almalinux`、`centos`、`ol`。
-- 需要 systemd 239 或更高版本，firewalld 的状态应为 `running`。工具不会启用停止的防火墙，也不会关闭 SELinux。启用 SELinux 时需要 `restorecon`。
+- 需要 systemd 239 或更高版本和 firewalld。工具不会关闭 SELinux。启用 SELinux 时需要 `restorecon`。
+- **先确认永久规则允许 SSH 等管理连接。** 正式执行 `up` 或 `rollback` 时，若 firewalld 已停止，程序会执行 `systemctl start firewalld.service`，再检查状态和活动区域。启动失败或状态不是 `running` 时退出。启动时会加载[永久规则](https://firewalld.org/documentation/configuration/runtime-versus-permanent.html)，部署失败后防火墙仍会保持运行。工具不改变 firewalld 的开机自启设置。
+- `plan`、`--dry-run` 和独立选参 `select` 要求 firewalld 已在运行。需要预览时，确认管理连接可用后先执行 `sudo systemctl start firewalld.service`。
 - 管理命令需要 root 权限。帮助、`sni list` 和 `sni best` 只需相应的文件读取权限。目标站点检查依赖 DNS、IPv4 网络和系统 CA 证书。单文件程序只省去核心下载，仍会在线检查站点。
 - 仅有一个活动防火墙区域时会自动使用。首次部署有多个活动区域时，核对入站网卡绑定，再给 `plan` 和 `up` 加上相同的参数，例如 `--zone public`。
 

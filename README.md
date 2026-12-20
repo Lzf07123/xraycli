@@ -23,7 +23,9 @@
 
 ## 2. 校验并安装
 
-支持 RHEL、Rocky Linux、AlmaLinux、CentOS / Stream 和 Oracle Linux。需要 root、systemd 239 及以上版本、正在运行的 firewalld、系统 CA 证书和可用的 DNS。启用 SELinux 时需要 `restorecon`。
+支持 RHEL、Rocky Linux、AlmaLinux、CentOS / Stream 和 Oracle Linux。需要 root、systemd 239 及以上版本、firewalld、系统 CA 证书和可用的 DNS。启用 SELinux 时需要 `restorecon`。
+
+**远程部署前请确认 firewalld 的永久规则允许 SSH 等管理连接。** 正式执行 `up` 或 `rollback` 时，若 firewalld 已停止，程序会尝试启动并复查，失败则退出。`plan` 和 `--dry-run` 预览需要 firewalld 已在运行。[查看启动行为](docs/installation.md#检查服务器)
 
 在下载目录执行以下命令。ARM 服务器请把第一行改为 `arch=arm64`。
 

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -76,7 +77,7 @@ func setup(t *testing.T) (deployment, request, *testManager, *fake) {
 	d := deployment{
 		service: svc, fw: fw.cmd,
 		probe:   func(context.Context, string) error { return nil },
-		install: func(string) error { return nil },
+		install: func(string, func() error) error { return nil },
 		validate: func(b bundle) error {
 			if exe := os.Getenv("XRAY_TEST_EXE"); exe != "" {
 				return verifyConfigs(exe, b)
@@ -146,15 +147,225 @@ func TestDeploymentLifecycle(t *testing.T) {
 	}
 }
 
+func TestNodeTagLifecycle(t *testing.T) {
+	d, r, m, f := setup(t)
+	first := deployForTest(t, d, r)
+	const tag = "香港 01 #A + 50% / 🚀"
+	r = request{options: options{path: r.path}}
+	if err := r.setTag("  " + tag + "  "); err != nil {
+		t.Fatal(err)
+	}
+	p := previewForTest(t, d, r, first)
+	if p.Before.Tag != "xrayctl-"+first.Host || p.After.Tag != tag || !p.ClientChanged || p.Service != "keep" || len(p.Firewall) != 0 {
+		t.Fatal("incorrect rename preview")
+	}
+	tagged := deployForTest(t, d, r)
+	want := first
+	want.Tag = tag
+	if tagged != want || tagged.id() == first.id() {
+		t.Fatal("rename changed connection settings or failed to save a revision")
+	}
+	r.tag = nil
+	if repeat := deployForTest(t, d, r); repeat != tagged {
+		t.Fatal("repeat lost tag")
+	}
+	file := filepath.Join(filepath.Dir(r.path), "tagged.uri")
+	if err := export(r.path, "uri", file); err != nil {
+		t.Fatal(err)
+	}
+	link, err := readSmall(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(strings.TrimSpace(link))
+	if err != nil || u.Fragment != tag || u.Query().Get("sni") != first.SNI {
+		t.Fatal("exported name did not round-trip")
+	}
+	if err := r.setTag(""); err != nil {
+		t.Fatal(err)
+	}
+	if cleared := deployForTest(t, d, r); cleared != first {
+		t.Fatal("empty tag did not restore the default revision")
+	}
+	r = request{options: options{path: r.path}, rollback: true}
+	if restored := deployForTest(t, d, r); restored != tagged || m.starts != 1 || f.writes != 2 {
+		t.Fatal("tag change affected service or firewall, or rollback lost tag")
+	}
+}
+
+func TestRollbackToRevisionIsRetryable(t *testing.T) {
+	d, r, m, f := setup(t)
+	first := deployForTest(t, d, r)
+	r.host = "second.example.com"
+	deployForTest(t, d, r)
+	r.target = "another.example.com"
+	last := deployForTest(t, d, r)
+	r = request{options: options{path: r.path}, rollback: true, revision: first.id()}
+	p := previewForTest(t, d, r, last)
+	if !p.Changed || p.Before.Revision != last.id() || p.After.Revision != first.id() {
+		t.Fatal("preview did not target the requested revision")
+	}
+	if got := deployForTest(t, d, r); got != first {
+		t.Fatal("did not restore requested revision")
+	}
+	var out bytes.Buffer
+	if err := d.status(r.path, true, &out); err != nil {
+		t.Fatal(err)
+	}
+	var status map[string]any
+	if json.Unmarshal(out.Bytes(), &status) != nil || status["previous_revision"] != last.id() || status["revision"] != first.id() {
+		t.Fatal("missing rollback identifiers")
+	}
+	if p := previewForTest(t, d, r, first); p.Changed || p.Service != "keep" {
+		t.Fatal("repeat should have no changes")
+	}
+	starts, writes := m.starts, f.writes
+	d.fw = func(args ...string) (string, int, error) {
+		if err := checkPending(r.path); err != nil {
+			t.Fatal("unchanged retry created a journal")
+		}
+		return f.cmd(args...)
+	}
+	if got := deployForTest(t, d, r); got != first || m.starts != starts || f.writes != writes {
+		t.Fatal("retry changed deployment")
+	}
+	if s, err := load(r.path); err != nil || s.Previous != last.id() {
+		t.Fatal("retry changed rollback history", err)
+	}
+	d.fw = f.cmd
+	clear(f.rules)
+	if got := deployForTest(t, d, r); got != first || len(f.rules) != 2 || m.starts != starts {
+		t.Fatal("retry failed to repair missing rules")
+	}
+}
+
+func TestRollbackRejectsInvalidTarget(t *testing.T) {
+	for _, id := range []string{"", "../other", "abc"} {
+		if err := Run([]string{"rollback", "--revision", id}, nil); err == nil || !strings.Contains(err.Error(), "64") {
+			t.Fatal("invalid revision was allowed to fall back to previous", err)
+		}
+	}
+	d, r, m, f := setup(t)
+	first := deployForTest(t, d, r)
+	foreign := testNode(t)
+	b, err := foreign.render()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := storeNode(filepath.Dir(r.path), foreign, b); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{foreign.id(), strings.Repeat("a", 64)} {
+		r = request{options: options{path: r.path}, rollback: true, revision: id}
+		if _, err := d.up(r); err == nil {
+			t.Fatal("accepted foreign or missing revision")
+		}
+	}
+	if s, err := load(r.path); err != nil || s.Revision != first.id() || m.starts != 1 || f.writes != 2 {
+		t.Fatal("invalid target changed deployment", err)
+	}
+}
+
+func TestInvalidNodeTags(t *testing.T) {
+	for _, tag := range []string{"one\ntwo", "a\x1b[31m", "\xff", strings.Repeat("名", 129)} {
+		var r request
+		if err := r.setTag(tag); err == nil || r.tag != nil {
+			t.Fatal("invalid node tag accepted")
+		}
+	}
+}
+
+func TestDeploymentStartsFirewalld(t *testing.T) {
+	d, r, m, f := setup(t)
+	starts := 0
+	d.service.ctl = func(args ...string) (string, error) {
+		if strings.Join(args, " ") == "start firewalld.service" {
+			starts++
+			f.inactive = false
+			return "", nil
+		}
+		return m.ctl(args...)
+	}
+	f.inactive, r.dry = true, true
+	if _, err := d.up(r); !errors.Is(err, errFirewalldStopped) || starts != 0 || f.writes != 0 {
+		t.Fatal("preview started firewalld or ignored stopped state", err)
+	}
+	r.dry = false
+	first := deployForTest(t, d, r)
+	if starts != 1 || first.Zone != "public" || f.writes != 2 {
+		t.Fatal("firewalld startup or port rules missing")
+	}
+	r.rotatePort = true
+	deployForTest(t, d, r)
+	if starts != 1 {
+		t.Fatal("started an already running firewall")
+	}
+	f.inactive = true
+	r = request{options: options{path: r.path}, rollback: true}
+	if n := deployForTest(t, d, r); n != first || starts != 2 || len(f.rules) != 2 {
+		t.Fatal("rollback did not restore the original port with firewalld running")
+	}
+}
+
+func TestDeploymentRequiresRunningFirewalld(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		rc     int
+		starts int
+	}{
+		{"start failed", 252, 1},
+		{"still stopped", 252, 1},
+		{"startup error", 251, 0},
+		{"not authorized", 253, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, r, m, f := setup(t)
+			starts := 0
+			d.fw = func(args ...string) (string, int, error) {
+				if strings.Join(args, " ") != "--state" {
+					t.Fatal("queried zones or rules before confirming startup")
+				}
+				return "not running", tc.rc, nil
+			}
+			d.service.ctl = func(args ...string) (string, error) {
+				if strings.Join(args, " ") != "start firewalld.service" {
+					return m.ctl(args...)
+				}
+				starts++
+				if tc.name == "start failed" {
+					return "", errors.New("mock start failure")
+				}
+				return "", nil
+			}
+			d.install = func(string, func() error) error {
+				t.Fatal("installed core before confirming startup")
+				return nil
+			}
+			_, err := d.up(r)
+			if err == nil || starts != tc.starts || m.starts != 0 || f.writes != 0 || checkPending(r.path) != nil {
+				t.Fatal("unsafe deployment after firewall failure", err)
+			}
+			if tc.name == "start failed" && !strings.Contains(err.Error(), "mock start failure") {
+				t.Fatal("lost startup error", err)
+			}
+		})
+	}
+}
+
 func TestDeployFailures(t *testing.T) {
-	for _, where := range []string{"install", "test", "restart", "enable", "firewall"} {
+	for _, where := range []string{"install", "test", "restart", "enable", "firewall", "firewalld stopped"} {
 		t.Run(where, func(t *testing.T) {
 			d, r, m, f := setup(t)
 			switch where {
 			case "install":
-				d.install = func(string) error { return errors.New("download failed") }
+				d.install = func(string, func() error) error { return errors.New("download failed") }
 			case "test":
 				d.validate = func(bundle) error { return errors.New("bad config") }
+			case "firewalld stopped":
+				d.validate = func(bundle) error {
+					f.inactive = true
+					return nil
+				}
 			case "firewall":
 				d.fw = func(args ...string) (string, int, error) {
 					if strings.Contains(strings.Join(args, " "), "--add-port=") && len(args) == 3 {
@@ -168,8 +379,15 @@ func TestDeployFailures(t *testing.T) {
 			if _, e := d.up(r); e == nil {
 				t.Fatal("accepted failure")
 			}
+			if where == "firewalld stopped" && (m.starts != 0 || f.writes != 0) {
+				t.Fatal("activated service after firewalld stopped")
+			}
 			if m.active || m.loaded || m.enabled || len(f.rules) != 0 {
 				t.Fatal("first deploy rollback")
+			}
+			entries, err := os.ReadDir(filepath.Join(filepath.Dir(r.path), "revisions"))
+			if (err != nil && !os.IsNotExist(err)) || len(entries) > 0 || checkPending(r.path) != nil {
+				t.Fatal("first deploy left revisions or a journal", err)
 			}
 			for _, p := range []string{r.path, m.unit, filepath.Join(filepath.Dir(r.path), "server.json")} {
 				if _, e := os.Stat(p); !errors.Is(e, os.ErrNotExist) {

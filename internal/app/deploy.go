@@ -14,22 +14,38 @@ import (
 )
 
 type deployment struct {
-	service  service
-	fw       firewallCmd
-	probe    probe.CheckFunc
-	install  func(string) error
-	validate func(bundle) error
-	measure  func(context.Context, string) probe.Result
-	verify   func(string, node) error
+	service     service
+	fw          firewallCmd
+	probe       probe.CheckFunc
+	install     func(string, func() error) error
+	discardCore func(string) error
+	validate    func(bundle) error
+	measure     func(context.Context, string) probe.Result
+	verify      func(string, node) error
 }
 
 type request struct {
 	options
 	host, archive string
+	tag           *string
 	rollback      bool
+	revision      string
 	upgradeCore   bool
 	preview       io.Writer
 	jsonPlan      bool
+}
+
+// Starting the host firewall is a deployment prerequisite. Never stop it on rollback.
+func (d deployment) deploymentZone(want string) (string, error) {
+	zone, err := d.fw.zone(want)
+	if !errors.Is(err, errFirewalldStopped) {
+		return zone, err
+	}
+	fmt.Fprintln(os.Stderr, "firewalld 未运行，正在启动，现有防火墙策略将生效")
+	if _, err = d.service.ctl("start", "firewalld.service"); err != nil {
+		return "", fmt.Errorf("启动 firewalld 失败，%w", err)
+	}
+	return d.fw.zone(want)
 }
 
 func (d deployment) up(r request) (node, error) {
@@ -61,17 +77,32 @@ func (d deployment) up(r request) (node, error) {
 	}
 	n := current
 	if r.rollback {
-		if old.Previous == "" {
+		target := r.revision
+		if target == "" {
+			target = old.Previous
+		}
+		if old.Revision == "" || target == "" {
 			return empty, errors.New("没有可回滚的历史修订")
 		}
-		n, e = readNode(dir, old.Previous)
+		if r.revision != "" {
+			if e = verifyRevision(dir, target, false); e != nil {
+				return empty, fmt.Errorf("无法验证目标修订 %s，%w", target, e)
+			}
+		}
+		n, e = readNode(dir, target)
 		if e != nil {
 			return empty, e
+		}
+		if n.UUID != current.UUID || n.Private != current.Private || n.ShortID != current.ShortID {
+			return empty, errors.New("目标修订不属于当前节点，拒绝恢复其他节点的凭据")
 		}
 		r.target, r.port, r.zone, r.host = n.SNI, n.Port, n.Zone, n.Host
 	}
 	if r.host != "" {
 		n.Host = r.host
+	}
+	if r.tag != nil {
+		n.Tag = *r.tag
 	}
 	n.Host, e = address(n.Host)
 	if e != nil {
@@ -81,8 +112,6 @@ func (d deployment) up(r request) (node, error) {
 	if prior.active && d.service.owns(prior.pid, old.Port) {
 		owned = old.Port
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
 	check := func(ctx context.Context, name string) error {
 		if name == n.Host {
 			return errors.New("目标站点与节点地址相同，请选择独立的回落站点")
@@ -90,7 +119,13 @@ func (d deployment) up(r request) (node, error) {
 		return d.probe(ctx, name)
 	}
 	var report *sniReport
+	resolveZone := d.fw.zone
+	if !r.dry {
+		resolveZone = d.deploymentZone
+	}
 	s, e := choose(r.options, old, owned, func(names []string, exclude string) (string, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
 		if !r.autoSNI {
 			return probe.PickSNI(ctx, names, exclude, check)
 		}
@@ -103,11 +138,14 @@ func (d deployment) up(r request) (node, error) {
 		}
 		report = summarize(best)
 		return best.Name, nil
-	}, d.fw)
+	}, resolveZone)
 	if e != nil {
 		return empty, e
 	}
 	n.Port, n.SNI, n.Zone = s.Port, s.SNI, s.Zone
+	if r.rollback && r.revision != "" && n.id() != r.revision {
+		return empty, errors.New("实际选参与目标修订不一致")
+	}
 	s, changes, e := d.fw.plan(old, s)
 	if e != nil {
 		return empty, e
@@ -129,15 +167,6 @@ func (d deployment) up(r request) (node, error) {
 	if e != nil {
 		return empty, e
 	}
-	if e = d.install(r.archive); e != nil {
-		return empty, e
-	}
-	if e = d.validate(b); e != nil {
-		return empty, e
-	}
-	if e = storeNode(dir, n, b); e != nil {
-		return empty, e
-	}
 	s.Revision, s.Previous = n.id(), old.Previous
 	// Preserve the original selection format for the legacy core.
 	if core.Version != core.LegacyVersion {
@@ -146,20 +175,72 @@ func (d deployment) up(r request) (node, error) {
 	if s.Revision != old.Revision {
 		s.Previous = old.Revision
 	}
-	if e = d.apply(r.path, old, s, prior, changes, func() error {
-		if err := d.service.activate(dir, prior, s, b, upgrade); err != nil {
-			return err
-		}
+	verify := func() error {
 		if r.autoSNI {
 			if err := d.verify(core.Version, n); err != nil {
 				return fmt.Errorf("本机 REALITY 验证失败，%w", err)
 			}
 		}
 		return nil
-	}); e != nil {
+	}
+	var update func() error
+	if old != s || len(changes) != 0 || !prior.active || !prior.enabled {
+		update = func() error {
+			if err := d.service.activate(dir, prior, s, b, upgrade); err != nil {
+				return err
+			}
+			return verify()
+		}
+	}
+	prepare := func(t *transaction) error {
+		if err := d.prepareFiles(r, n, b, t); err != nil {
+			return err
+		}
+		if err := d.fw.checkRunning(); err != nil {
+			return err
+		}
+		if update == nil {
+			if err := d.service.healthy(s.Port); err != nil {
+				return err
+			}
+			return verify()
+		}
+		return nil
+	}
+	if e = d.apply(r.path, old, s, prior, changes, prepare, update); e != nil {
 		return empty, e
 	}
 	return n, nil
+}
+
+// Journal only files absent before a first deployment. Existing cores and
+// revisions must survive rollback, including those left by an uninstall.
+func (d deployment) prepareFiles(r request, n node, b bundle, t *transaction) error {
+	dir := filepath.Dir(r.path)
+	beforeInstall := func() error {
+		if t.Old.Revision != "" {
+			return nil
+		}
+		t.Preparing, t.NewCore = true, true
+		return save(r.path+".pending", asJSON(t))
+	}
+	if err := d.install(r.archive, beforeInstall); err != nil {
+		return err
+	}
+	if err := d.validate(b); err != nil {
+		return err
+	}
+	if t.Old.Revision == "" {
+		if _, err := revisionDir(dir, t.Next.Revision, false); os.IsNotExist(err) {
+			t.Preparing, t.NewRevision = true, true
+			if err := save(r.path+".pending", asJSON(t)); err != nil {
+				return err
+			}
+		} else if err != nil {
+			return err
+		}
+	}
+	return storeNode(dir, n, b)
 }
 
 func (d deployment) status(path string, jsonOutput bool, out io.Writer) error {
@@ -180,7 +261,7 @@ func (d deployment) status(path string, jsonOutput bool, out io.Writer) error {
 	}
 	listening := state.active && d.service.owns(state.pid, s.Port)
 	if jsonOutput {
-		_, e = out.Write(asJSON(object{"version": s.version(), "bundled_version": core.Version, "revision": s.Revision, "service": unitName,
+		_, e = out.Write(asJSON(object{"version": s.version(), "bundled_version": core.Version, "revision": s.Revision, "previous_revision": s.Previous, "service": unitName,
 			"active": state.active, "enabled": state.enabled, "listening": listening, "port": s.Port, "zone": s.Zone,
 			"zone_active": fw.zoneActive, "runtime": fw.runtime, "permanent": fw.permanent, "external": "unverified"}))
 	} else {

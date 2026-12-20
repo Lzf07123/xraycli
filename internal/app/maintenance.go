@@ -77,7 +77,7 @@ func (d deployment) uninstall(path string, apply, removeCore bool) error {
 		return nil
 	}
 	if old.Schema != "" {
-		if err = d.apply(path, old, selection{}, prior, changes, update); err != nil {
+		if err = d.apply(path, old, selection{}, prior, changes, nil, update); err != nil {
 			return err
 		}
 	}
@@ -201,6 +201,24 @@ func pruneRevision(dir, id string, staged bool) error {
 	if err := verifyRevision(dir, id, true); err != nil {
 		return err
 	}
+	return removeRevisionFiles(dest)
+}
+
+func discardRevision(dir, id string) error {
+	rev, err := revisionDir(dir, id, false)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := verifyRevisionFiles(rev, id, true); err != nil {
+		return err
+	}
+	return removeRevisionFiles(rev)
+}
+
+func removeRevisionFiles(dest string) error {
 	for _, name := range pruneOrder {
 		if err := removeFile(filepath.Join(dest, name)); err != nil {
 			return err
@@ -221,12 +239,16 @@ func verifyRevision(dir, id string, staged bool) error {
 	if err != nil {
 		return err
 	}
+	return verifyRevisionFiles(rev, id, staged)
+}
+
+func verifyRevisionFiles(rev, id string, partial bool) error {
 	entries, err := os.ReadDir(rev)
 	if err != nil {
 		return err
 	}
 	remaining := len(entries)
-	if remaining > len(pruneOrder) || (!staged && remaining != len(pruneOrder)) {
+	if remaining > len(pruneOrder) || (!partial && remaining != len(pruneOrder)) {
 		return errors.New("文件数量与预期不符")
 	}
 	if remaining == 0 {

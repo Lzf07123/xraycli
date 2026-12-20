@@ -34,7 +34,7 @@ func selectParams(ctx context.Context, o options, check probe.CheckFunc, fw fire
 	}
 	next, err := choose(o, old, 0, func(names []string, exclude string) (string, error) {
 		return probe.PickSNI(ctx, names, exclude, check)
-	}, fw)
+	}, fw.zone)
 	if err != nil {
 		return nil, err
 	}
@@ -44,14 +44,14 @@ func selectParams(ctx context.Context, o options, check probe.CheckFunc, fw fire
 	}
 	if !o.dry {
 		d := deployment{fw: fw}
-		if err := d.apply(o.path, old, next, serviceState{}, changes, nil); err != nil {
+		if err := d.apply(o.path, old, next, serviceState{}, changes, nil, nil); err != nil {
 			return nil, err
 		}
 	}
 	return asJSON(next), nil
 }
 
-func choose(o options, old selection, activePort int, pick func([]string, string) (string, error), fw firewallCmd) (selection, error) {
+func choose(o options, old selection, activePort int, pick func([]string, string) (string, error), resolveZone func(string) (string, error)) (selection, error) {
 	var err error
 	if o.path == "" || (o.target != "" && o.pool != "") || (o.port != 0 && o.ports != "") || o.port < 0 || o.port > 65535 ||
 		(o.rotatePort && o.port != 0) || (o.rotateSNI && o.target != "") {
@@ -107,7 +107,7 @@ func choose(o options, old selection, activePort int, pick func([]string, string
 	if o.zone == "" {
 		o.zone = old.Zone
 	}
-	zone, err := fw.zone(o.zone)
+	zone, err := resolveZone(o.zone)
 	if err != nil {
 		return selection{}, err
 	}

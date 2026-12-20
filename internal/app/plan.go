@@ -11,11 +11,13 @@ import (
 
 // Only project public connection settings. A node or bundle includes secrets.
 type planEndpoint struct {
-	Host    string `json:"host,omitempty"`
-	Port    int    `json:"port"`
-	SNI     string `json:"sni"`
-	Zone    string `json:"zone"`
-	Version string `json:"version,omitempty"`
+	Host     string `json:"host,omitempty"`
+	Port     int    `json:"port"`
+	SNI      string `json:"sni"`
+	Zone     string `json:"zone"`
+	Version  string `json:"version,omitempty"`
+	Tag      string `json:"tag,omitempty"`
+	Revision string `json:"revision,omitempty"`
 }
 
 type planRule struct {
@@ -28,6 +30,7 @@ type planRule struct {
 type deploymentPlan struct {
 	Before        *planEndpoint `json:"before"`
 	After         planEndpoint  `json:"after"`
+	Changed       bool          `json:"changed"`
 	Service       string        `json:"service"`
 	Enable        bool          `json:"enable"`
 	UpgradeCore   bool          `json:"upgrade_core"`
@@ -39,14 +42,17 @@ type deploymentPlan struct {
 func writePlan(out io.Writer, jsonOutput bool, prior serviceState, old selection, current, next node, changes []change, auto *sniReport) error {
 	p := deploymentPlan{
 		AutoSNI: auto,
-		After:   planEndpoint{next.Host, next.Port, next.SNI, next.Zone, core.Version},
+		After:   planEndpoint{Host: next.Host, Port: next.Port, SNI: next.SNI, Zone: next.Zone, Version: core.Version, Tag: next.displayName()},
 		Service: "start", Enable: !prior.enabled, ClientChanged: true,
 		Firewall: make([]planRule, 0, len(changes)),
 	}
 	if old.Port != 0 {
-		p.Before = &planEndpoint{current.Host, old.Port, old.SNI, old.Zone, old.version()}
+		p.Before = &planEndpoint{Host: current.Host, Port: old.Port, SNI: old.SNI, Zone: old.Zone, Version: old.version()}
 	}
 	if old.Revision != "" {
+		p.Before.Tag = current.displayName()
+		p.Before.Revision = old.Revision
+		p.After.Revision = next.id()
 		before, err := current.render()
 		if err != nil {
 			return err
@@ -64,6 +70,7 @@ func writePlan(out io.Writer, jsonOutput bool, prior serviceState, old selection
 			}
 		}
 	}
+	p.Changed = p.Service != "keep" || p.Enable || old.Revision != p.After.Revision || len(changes) > 0
 	for _, c := range changes {
 		r := planRule{"remove", "runtime", c.Rule.Zone, c.Rule.Port}
 		if c.On {
@@ -90,7 +97,7 @@ func (p deploymentPlan) text() string {
 			fmt.Fprintf(&b, "%s · 已选参，尚未部署 · %d/TCP · SNI %s · 区域 %s\n", label, e.Port, e.SNI, e.Zone)
 			return
 		}
-		fmt.Fprintf(&b, "%s · %s:%d/TCP · SNI %s · 区域 %s · Xray %s\n", label, e.Host, e.Port, e.SNI, e.Zone, e.Version)
+		fmt.Fprintf(&b, "%s · %s:%d/TCP · SNI %s · 区域 %s · Xray %s · 节点名称 %s\n", label, e.Host, e.Port, e.SNI, e.Zone, e.Version, e.Tag)
 	}
 	if p.Before == nil {
 		b.WriteString("当前 · 尚未部署\n")
@@ -109,7 +116,9 @@ func (p deploymentPlan) text() string {
 	if p.Enable {
 		b.WriteString("，启用开机启动")
 	}
-	if p.ClientChanged {
+	if p.ClientChanged && p.Before != nil && p.Before.Host == p.After.Host && p.Before.Port == p.After.Port && p.Before.SNI == p.After.SNI {
+		b.WriteString(" · 链接显示名变更，连接参数不变\n")
+	} else if p.ClientChanged {
 		b.WriteString(" · 需导入新客户端配置\n")
 	} else {
 		b.WriteString(" · 客户端配置不变\n")

@@ -16,7 +16,7 @@
 | `verify` | 通过当前节点执行本机 REALITY 和目标 TLS 验证，公网入口仍需单独检查 |
 | `status` | 查询本机服务、监听、活动区域和规则，默认输出 JSON |
 | `export` | 导出当前修订的客户端凭据，默认在终端显示链接 |
-| `rollback` | 立即切换到上一成功修订。加 `--dry-run` 仅预览 |
+| `rollback` | 切换到上一修订，自动化重试用 `--revision` 固定目标。加 `--dry-run` 仅预览 |
 | `recover` | 预览如何处理未完成的变更 |
 | `prune` | 预览可以删除的历史修订 |
 | `uninstall` | 预览卸载范围 |
@@ -38,11 +38,12 @@ sudo /usr/local/bin/xrayctl rollback --dry-run --json
 
 | JSON 字段 | 含义 |
 | --- | --- |
-| `before`、`after` | 地址、端口、SNI、区域和核心版本。首次选参前 `before` 为 `null`。只有独立选参记录时，原值不含地址和版本 |
+| `before`、`after` | 地址、端口、SNI、区域、核心版本和链接显示名 `tag`。首次选参前 `before` 为 `null`。只有独立选参记录时，原值不含地址、版本和显示名 |
+| `changed` | 是否计划更改修订、服务、开机自启或端口规则。已有部署时，`before.revision` 和 `after.revision` 给出当前与目标修订编号。首次部署前尚未生成身份，预览不提供目标编号 |
 | `service`、`enable` | `start` 表示启动，`restart` 表示重启，`keep` 表示保持运行。`enable` 表示是否需要启用开机启动 |
 | `upgrade_core` | 是否需要显式[迁移核心](installation.md#迁移核心) |
 | `auto_sni` | 仅自动模式返回，含目标握手的 `passed`、`samples`、`mean_ms` 和 `expires_at`。预览不会启动验证客户端 |
-| `client_changed` | 是否需要导入客户端配置。仅改连接地址时服务可以保持运行，客户端仍需更新 |
+| `client_changed` | 客户端链接是否变化。仅改显示名时原连接仍可用，改连接地址时客户端需要更新 |
 | `firewall` | 按执行顺序列出规则的 `action`（`add` 或 `remove`）、`layer`（`runtime` 或 `permanent`）、`zone` 和 `port`。空数组表示无需修改 |
 
 ## 检查连接
@@ -64,7 +65,8 @@ sudo firewall-cmd --get-active-zones
 | `listening`、`port` | systemd 主进程是否持有该端口的监听套接字 |
 | `zone`、`zone_active` | 保存的区域及其是否仍在 firewalld 活动区域列表中。若为 `false`，即使两层规则仍在，命令也会返回非零退出码 |
 | `runtime`、`permanent` | 保存的区域内是否分别存在运行时规则和永久规则 |
-| `version`、`bundled_version`、`revision` | 托管单元使用的核心版本、CLI 随附的目标版本及当前配置修订编号 |
+| `version`、`bundled_version` | 托管单元使用的核心版本及 CLI 随附的目标版本 |
+| `revision`、`previous_revision` | 当前和上一修订的完整编号。没有上一修订时后者为空字符串 |
 | `external: unverified` | 未验证外部可达性。检查 DNS、云安全组、NAT 和客户端地址，再从其他设备连接 |
 | 目标站点检查失败 | 核对授权域名、IPv4、系统 CA、TLS 1.3 和 HTTP/2。目标不能指向本机 |
 | 状态与配置不一致 | 先核对服务单元和当前修订，避免覆盖手工修改。若存在 `.pending`，按下文恢复 |
@@ -95,13 +97,29 @@ sudo /usr/local/bin/xrayctl up --port 54433
 sudo /usr/local/bin/xrayctl up --rotate-port --port-range 52000-52999
 sudo /usr/local/bin/xrayctl up --rotate-sni --sni-file domains.txt
 sudo /usr/local/bin/xrayctl up --host node.example.com
+sudo /usr/local/bin/xrayctl up --tag "香港 01"
 ```
 
+- **节点显示名** 可在首次部署或后续更新时用 `--tag` 设置，支持中文和空格，最多 128 个字符。用 `plan --tag "香港 01"` 预览。省略时沿用当前名称，`up --tag ""` 恢复默认的 `xrayctl-服务器地址`。标签随修订回滚。
+- `export` 和 `--show-uri` 生成的 VLESS 链接会带上显示名。仅改名时无需重启健康服务，也不改变客户端 JSON。已导入的节点可在客户端改名或重新导入链接。
 - 重复执行 `up` 默认复用 UUID、密钥、short ID、端口、SNI、区域和地址。仅更新客户端连接地址时，健康服务不会重启。
 - 轮换端口时需再次指定范围。范围内没有其他可用端口就会失败。若旧 SNI 已从候选文件移除，需用 `--rotate-sni` 明确更换。
 - 端口、SNI 或主机地址改变后，请重新导入链接。更换端口或区域会清理本工具管理的旧规则，保留预先存在的非托管规则。
 
 **撤销成功提交的变更** 时，先用 `sudo /usr/local/bin/xrayctl rollback --dry-run` 核对，再执行 `sudo /usr/local/bin/xrayctl rollback`。该命令在当前和上一份成功修订之间切换，旧端口须可用，旧站点须再次通过检查。核心版本不变。
+
+### 自动化部署与重试
+
+用 `up --non-interactive` 部署，首次提供地址和站点来源。以退出码判断成功，再读取 `status` 的 JSON。配置、服务和规则已符合预期时，重复执行会复查健康状态，跳过事务记录和服务重启。缺失的托管规则会补齐。需要重复执行同一目标时，避免使用 `--rotate-port` 和 `--rotate-sni`。
+
+更新前保存 `status` 中的 `revision` 作为 `TARGET_REVISION`，整个回滚任务及其重试都使用这一个值。每次重读 `previous_revision` 会在成功回滚后得到不同的目标。
+
+```bash
+sudo /usr/local/bin/xrayctl rollback --revision "$TARGET_REVISION" --dry-run --json
+sudo /usr/local/bin/xrayctl rollback --revision "$TARGET_REVISION"
+```
+
+目标必须是当前节点仍保留、文件完整的修订，编号为 64 位小写十六进制。传入空值、其他节点的编号或已清理的修订会报错。已到达目标时再次执行保留现有回滚历史。未指定编号的 `rollback` 仍会切换修订，不适合自动重试。
 
 ## 恢复中断的变更
 
@@ -111,7 +129,7 @@ sudo /usr/local/bin/xrayctl up --host node.example.com
 sudo /usr/local/bin/xrayctl recover
 ```
 
-确认后执行 `sudo /usr/local/bin/xrayctl recover --apply`，再用 `status` 核对结果。已提交的变更仅清理记录。未提交的变更会尝试恢复原服务和规则。若本来没有节点，恢复后 `status` 提示没有部署记录是预期结果。
+确认后执行 `sudo /usr/local/bin/xrayctl recover --apply`，再用 `status` 核对结果。已提交的变更仅清理记录。未提交的变更会尝试恢复原服务和规则。首次部署失败还会核对并清理本次新增的修订和独立核心，保留原有文件及已启动的 firewalld。若本来没有节点，恢复后 `status` 提示没有部署记录是预期结果。
 
 恢复失败时保留记录，排除故障后可重试。请勿手工删除 `.pending`、锁或相关修订。断电、文件损坏或其他管理员并发更改都可能需要人工核对。[查看文件位置与恢复过程](Xray-CLI-设计方案.md#文件与权限)。
 

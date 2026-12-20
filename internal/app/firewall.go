@@ -42,13 +42,25 @@ func (fw firewallCmd) run(args ...string) (string, error) {
 	return out, nil
 }
 
-func (fw firewallCmd) activeZones() ([]string, error) {
-	state, err := fw.run("--state")
+var errFirewalldStopped = errors.New("firewalld 未运行，请先检查管理端口放行策略并启动 firewalld")
+
+func (fw firewallCmd) checkRunning() error {
+	state, rc, err := fw("--state")
 	if err != nil {
-		return nil, err
+		return fmt.Errorf("执行 firewall-cmd --state 失败 %w", err)
 	}
-	if state != "running" {
-		return nil, errors.New("firewalld 未正常运行")
+	if rc == 252 { // NOT_RUNNING, distinct from RUNNING_BUT_FAILED and NOT_AUTHORIZED.
+		return errFirewalldStopped
+	}
+	if rc != 0 || state != "running" {
+		return fmt.Errorf("firewalld 未正常运行，firewall-cmd --state 退出码 %d，%s", rc, state)
+	}
+	return nil
+}
+
+func (fw firewallCmd) activeZones() ([]string, error) {
+	if err := fw.checkRunning(); err != nil {
+		return nil, err
 	}
 	data, err := fw.run("--get-active-zones")
 	if err != nil {

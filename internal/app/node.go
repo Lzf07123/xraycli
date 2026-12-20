@@ -27,6 +27,15 @@ type node struct {
 	Host, UUID, Private, ShortID string
 	Port                         int
 	SNI, Zone                    string
+	// Omit the default so existing node.json files keep their revision IDs.
+	Tag string `json:",omitempty"`
+}
+
+func (n node) displayName() string {
+	if n.Tag != "" {
+		return n.Tag
+	}
+	return "xrayctl-" + n.Host
 }
 
 func address(s string) (string, error) {
@@ -92,7 +101,7 @@ func (n node) render() (bundle, error) {
 		"streamSettings": stream(object{"serverName": n.SNI, "password": public, "shortId": n.ShortID, "fingerprint": "chrome"}),
 	}}}
 	params := url.Values{"security": {"reality"}, "encryption": {"none"}, "type": {"tcp"}, "flow": {flow}, "sni": {n.SNI}, "fp": {"chrome"}, "pbk": {public}, "sid": {n.ShortID}}
-	u := url.URL{Scheme: "vless", User: url.User(n.UUID), Host: net.JoinHostPort(n.Host, strconv.Itoa(n.Port)), RawQuery: params.Encode(), Fragment: "xrayctl-" + n.Host}
+	u := url.URL{Scheme: "vless", User: url.User(n.UUID), Host: net.JoinHostPort(n.Host, strconv.Itoa(n.Port)), RawQuery: params.Encode(), Fragment: n.displayName()}
 	return bundle{asJSON(server), asJSON(client), []byte(u.String() + "\n")}, nil
 }
 
@@ -157,7 +166,12 @@ func storeNode(dir string, n node, b bundle) error {
 	if e != nil {
 		return e
 	}
-	for name, content := range n.files(b) {
+	// Write node.json first and remove it last, so even a partial first
+	// deployment can be verified before cleanup.
+	files := n.files(b)
+	for i := len(pruneOrder) - 1; i >= 0; i-- {
+		name := pruneOrder[i]
+		content := files[name]
 		file := filepath.Join(path, name)
 		existing, e := managedFile(file)
 		if e == nil {
