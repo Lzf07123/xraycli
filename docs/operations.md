@@ -10,6 +10,10 @@
 | --- | --- |
 | `plan` 或 `up --dry-run` | 预览参数差异、服务动作和防火墙变更，支持 `--json` |
 | `up` | 安装或更新节点，复用身份，补齐服务和防火墙状态 |
+| `sni list` / `sni best` | 离线列出授权候选，或实际检测并推荐站点。支持 [授权目录或清单](installation.md#自动优选-sni) |
+| `sni check` | 复测当前 SNI 的目标 TLS 握手，显示成功次数、平均耗时和证书到期时间 |
+| `up --auto-sni` | 首次自动优选，已有节点默认保留当前 SNI。提交前验证本机 REALITY 转发 |
+| `verify` | 通过当前节点执行本机 REALITY 和目标 TLS 验证，公网入口仍需单独检查 |
 | `status` | 查询本机服务、监听、活动区域和规则，默认输出 JSON |
 | `export` | 导出当前修订的客户端凭据，默认在终端显示链接 |
 | `rollback` | 立即切换到上一成功修订。加 `--dry-run` 仅预览 |
@@ -37,10 +41,13 @@ sudo /usr/local/bin/xrayctl rollback --dry-run --json
 | `before`、`after` | 地址、端口、SNI、区域和核心版本。首次选参前 `before` 为 `null`。只有独立选参记录时，原值不含地址和版本 |
 | `service`、`enable` | `start` 表示启动，`restart` 表示重启，`keep` 表示保持运行。`enable` 表示是否需要启用开机启动 |
 | `upgrade_core` | 是否需要显式[迁移核心](installation.md#迁移核心) |
+| `auto_sni` | 仅自动模式返回，含目标握手的 `passed`、`samples`、`mean_ms` 和 `expires_at`。预览不会启动验证客户端 |
 | `client_changed` | 是否需要导入客户端配置。仅改连接地址时服务可以保持运行，客户端仍需更新 |
 | `firewall` | 按执行顺序列出规则的 `action`（`add` 或 `remove`）、`layer`（`runtime` 或 `permanent`）、`zone` 和 `port`。空数组表示无需修改 |
 
 ## 检查连接
+
+使用 `sudo /usr/local/bin/xrayctl sni check` 确认服务器能否直连当前目标。再用 `sudo /usr/local/bin/xrayctl verify` 确认本机客户端能通过运行中的节点完成相同的 TLS 握手。两项检查都不会更换 SNI。若两项均通过但外部设备连接失败，请检查客户端导入的配置、DNS、云安全组和端口映射。
 
 ```bash
 sudo /usr/local/bin/xrayctl status --json=false

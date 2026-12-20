@@ -24,6 +24,7 @@ go vet ./...
 | [internal/app/deploy.go](../internal/app/deploy.go) | 部署、回滚、状态检查和凭据导出 |
 | [internal/app/plan.go](../internal/app/plan.go) | 部署与回滚的文本和 JSON 预览，按公开字段构造输出 |
 | [internal/app/selection.go](../internal/app/selection.go) 与 [state.go](../internal/app/state.go) | 选参和复用策略、状态校验及原子写入 |
+| [sni.go](../internal/app/sni.go)、[rank.go](../internal/probe/rank.go) 和 [verify.go](../internal/app/verify.go) | 从本机授权资产发现候选、并发测量和排序、经本机节点验证握手 |
 | [internal/app/node.go](../internal/app/node.go) | 身份、双端配置、链接与修订存储 |
 | [internal/app/transaction.go](../internal/app/transaction.go) 与 [maintenance.go](../internal/app/maintenance.go) | 变更记录、恢复、卸载与清理 |
 | [internal/app/](../internal/app/) | 同包的 `platform.go`、`install.go`、`systemd.go`、`firewall.go` 和平台相关文件负责主机操作 |
@@ -80,13 +81,13 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -buildvcs=false -trimpath -ldflag
 
 ```bash
 bash scripts/release.sh
-(cd dist && sha256sum -c xrayctl-linux-amd64.sha256 xrayctl-linux-arm64.sha256 xrayctl-rhel-v0.7.tar.gz.sha256)
+(cd dist && sha256sum -c xrayctl-linux-amd64.sha256 xrayctl-linux-arm64.sha256 xrayctl-rhel-v0.8.tar.gz.sha256)
 ```
 
 | 输出 | 内容 |
 | --- | --- |
 | `dist/xrayctl-linux-amd64`、`dist/xrayctl-linux-arm64` | 各自内嵌一种架构的核心 ZIP |
-| `dist/xrayctl-rhel-v0.7.tar.gz` | 启动脚本、两种架构的外置核心版 CLI、官方 ZIP、示例、源码、测试和文档 |
+| `dist/xrayctl-rhel-v0.8.tar.gz` | 启动脚本、两种架构的外置核心版 CLI、官方 ZIP、示例、源码、测试和文档 |
 | 同名 `.sha256` | 对应下载文件的校验值。完整包内还有覆盖解压文件的 `SHA256SUMS` |
 
 完整包用 `-tags externalcore` 构建 CLI，避免重复存放 ZIP。脚本只复制清单中的文件，保留 `internal/` 和 `docs/` 的相对路径。解压后可在包内重新执行构建。
@@ -97,8 +98,8 @@ bash scripts/release.sh
 
 | 触发方式 | 结果 |
 | --- | --- |
-| 推送到 `main` 或在 `main` 手动运行 | 验证通过后按 CLI 版本和运行编号发布，例如 `v0.7-build.42` |
-| 推送与 CLI 版本一致的标签，如 `v0.7` | 验证通过后按该标签发布。标签与版本不符时打包停止 |
+| 推送到 `main` 或在 `main` 手动运行 | 验证通过后按 CLI 版本和运行编号发布，例如 `v0.8-build.42` |
+| 推送与 CLI 版本一致的标签，如 `v0.8` | 验证通过后按该标签发布。标签与版本不符时打包停止 |
 | 拉取请求、其他分支 | 只验证和上传 Actions 产物 |
 
 只有发布任务申请 `contents: write`。重跑同一次工作流时，已发布文件会逐个比对，有差异则失败。只有提交相同且由 Actions 机器人创建的草稿才会续传。查看[运行记录](https://github.com/Lzf07123/xraycli/actions)或[已发布版本](https://github.com/Lzf07123/xraycli/releases)。

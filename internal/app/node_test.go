@@ -2,7 +2,9 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdh"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -15,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -160,5 +163,19 @@ func TestRealXray(t *testing.T) {
 	data, _ := io.ReadAll(res.Body)
 	if string(data) != "xrayctl-ok" {
 		t.Fatal("wrong response")
+	}
+	if runtime.GOOS == "linux" {
+		roots := x509.NewCertPool()
+		roots.AddCert(endpoint.Certificate())
+		dst := endpoint.Listener.Addr().(*net.TCPAddr).AddrPort()
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := verifyTransport(ctx, exe, n, dst, roots); err != nil {
+			t.Fatal("local REALITY verification", err)
+		}
+		n.ShortID = "00"
+		if err := verifyTransport(ctx, exe, n, dst, roots); err == nil {
+			t.Fatal("REALITY fallback incorrectly counted as success")
+		}
 	}
 }

@@ -19,6 +19,8 @@ type deployment struct {
 	probe    probe.CheckFunc
 	install  func(string) error
 	validate func(bundle) error
+	measure  func(context.Context, string) probe.Result
+	verify   func(string, node) error
 }
 
 type request struct {
@@ -87,7 +89,21 @@ func (d deployment) up(r request) (node, error) {
 		}
 		return d.probe(ctx, name)
 	}
-	s, e := choose(ctx, r.options, old, owned, check, d.fw)
+	var report *sniReport
+	s, e := choose(r.options, old, owned, func(names []string, exclude string) (string, error) {
+		if !r.autoSNI {
+			return probe.PickSNI(ctx, names, exclude, check)
+		}
+		best, err := d.recommend(ctx, names, n.Host, exclude)
+		if err != nil {
+			if old.SNI != "" && !r.rotateSNI {
+				return "", fmt.Errorf("保留原 SNI，如需更换请用 --rotate-sni，%w", err)
+			}
+			return "", err
+		}
+		report = summarize(best)
+		return best.Name, nil
+	}, d.fw)
 	if e != nil {
 		return empty, e
 	}
@@ -98,7 +114,7 @@ func (d deployment) up(r request) (node, error) {
 	}
 	if r.dry {
 		if r.preview != nil {
-			e = writePlan(r.preview, r.jsonPlan, prior, old, current, n, changes)
+			e = writePlan(r.preview, r.jsonPlan, prior, old, current, n, changes, report)
 		}
 		return n, e
 	}
@@ -131,7 +147,15 @@ func (d deployment) up(r request) (node, error) {
 		s.Previous = old.Revision
 	}
 	if e = d.apply(r.path, old, s, prior, changes, func() error {
-		return d.service.activate(dir, prior, s, b, upgrade)
+		if err := d.service.activate(dir, prior, s, b, upgrade); err != nil {
+			return err
+		}
+		if r.autoSNI {
+			if err := d.verify(core.Version, n); err != nil {
+				return fmt.Errorf("本机 REALITY 验证失败，%w", err)
+			}
+		}
+		return nil
 	}); e != nil {
 		return empty, e
 	}

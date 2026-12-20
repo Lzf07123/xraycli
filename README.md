@@ -55,6 +55,8 @@ sudo /usr/local/bin/xrayctl status --json=false
 
 | 目的 | 命令或说明 |
 | --- | --- |
+| 自动优选 SNI 并验证握手 | [授权目录、候选排名与部署](docs/installation.md#自动优选-sni) |
+| 单独验证当前节点 | `sudo /usr/local/bin/xrayctl verify`，通过本机节点完成目标站点 TLS 握手 |
 | 查看本机状态 | `sudo /usr/local/bin/xrayctl status`，默认输出 JSON |
 | 导出客户端配置 | [导出链接或 JSON](docs/operations.md#导出客户端凭据) |
 | 预览回滚 | `sudo /usr/local/bin/xrayctl rollback --dry-run` |

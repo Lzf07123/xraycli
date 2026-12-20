@@ -33,10 +33,12 @@ type deploymentPlan struct {
 	UpgradeCore   bool          `json:"upgrade_core"`
 	ClientChanged bool          `json:"client_changed"`
 	Firewall      []planRule    `json:"firewall"`
+	AutoSNI       *sniReport    `json:"auto_sni,omitempty"`
 }
 
-func writePlan(out io.Writer, jsonOutput bool, prior serviceState, old selection, current, next node, changes []change) error {
+func writePlan(out io.Writer, jsonOutput bool, prior serviceState, old selection, current, next node, changes []change, auto *sniReport) error {
 	p := deploymentPlan{
+		AutoSNI: auto,
 		After:   planEndpoint{next.Host, next.Port, next.SNI, next.Zone, core.Version},
 		Service: "start", Enable: !prior.enabled, ClientChanged: true,
 		Firewall: make([]planRule, 0, len(changes)),
@@ -96,6 +98,9 @@ func (p deploymentPlan) text() string {
 		endpoint("当前", *p.Before)
 	}
 	endpoint("计划", p.After)
+	if p.AutoSNI != nil {
+		fmt.Fprintf(&b, "目标站点 · %s · 正式部署时验证本机 REALITY 连接\n", p.AutoSNI)
+	}
 	if p.UpgradeCore {
 		b.WriteString("迁移核心需执行 up --upgrade-core，原核心将保留\n")
 	}

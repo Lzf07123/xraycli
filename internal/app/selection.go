@@ -13,6 +13,8 @@ type options struct {
 	path, pool, target, ports string
 	port                      int
 	rotatePort, rotateSNI     bool
+	autoSNI                   bool
+	sniDir                    string
 	zone                      string
 	dry                       bool
 }
@@ -30,7 +32,9 @@ func selectParams(ctx context.Context, o options, check probe.CheckFunc, fw fire
 	if old.Revision != "" {
 		return nil, errors.New("已部署实例请使用 up 变更，避免独立修改防火墙")
 	}
-	next, err := choose(ctx, o, old, 0, check, fw)
+	next, err := choose(o, old, 0, func(names []string, exclude string) (string, error) {
+		return probe.PickSNI(ctx, names, exclude, check)
+	}, fw)
 	if err != nil {
 		return nil, err
 	}
@@ -47,7 +51,7 @@ func selectParams(ctx context.Context, o options, check probe.CheckFunc, fw fire
 	return asJSON(next), nil
 }
 
-func choose(ctx context.Context, o options, old selection, activePort int, check probe.CheckFunc, fw firewallCmd) (selection, error) {
+func choose(o options, old selection, activePort int, pick func([]string, string) (string, error), fw firewallCmd) (selection, error) {
 	var err error
 	if o.path == "" || (o.target != "" && o.pool != "") || (o.port != 0 && o.ports != "") || o.port < 0 || o.port > 65535 ||
 		(o.rotatePort && o.port != 0) || (o.rotateSNI && o.target != "") {
@@ -57,12 +61,8 @@ func choose(ctx context.Context, o options, old selection, activePort int, check
 		return selection{}, errors.New("首次选择无需指定轮换选项")
 	}
 	var names []string
-	if o.pool != "" {
-		data, e := readSmall(o.pool)
-		if e != nil {
-			return selection{}, e
-		}
-		names, err = probe.Domains(data)
+	if o.pool != "" || o.sniDir != "" || (o.autoSNI && (old.SNI == "" || o.rotateSNI)) {
+		names, err = candidates(o)
 	} else if o.target != "" {
 		names, err = probe.Domains(o.target)
 		if err == nil && (len(names) != 1 || names[0] != strings.ToLower(o.target)) {
@@ -111,7 +111,7 @@ func choose(ctx context.Context, o options, old selection, activePort int, check
 	if err != nil {
 		return selection{}, err
 	}
-	name, err := probe.PickSNI(ctx, names, exclude, check)
+	name, err := pick(names, exclude)
 	if err != nil {
 		return selection{}, err
 	}

@@ -2,7 +2,7 @@
 
 [首页](../README.md) · [运维手册](operations.md) · [源码与测试](development.md)
 
-xrayctl v0.7 面向单机、单节点、单用户部署。管理程序按需运行，systemd 负责长期运行 Xray-core。节点使用 VLESS、REALITY 和 Vision，传输为 RAW/TCP。管理程序不接管系统中的其他 Xray 实例。
+xrayctl v0.8 面向单机、单节点、单用户部署。管理程序按需运行，systemd 负责长期运行 Xray-core。节点使用 VLESS、REALITY 和 Vision，传输为 RAW/TCP。管理程序不接管系统中的其他 Xray 实例。
 
 ## 包的职责
 
@@ -28,7 +28,7 @@ flowchart TD
 2. **选择参数。** 确认 firewalld 活动区域，检查授权站点、本机端口和已有规则。已运行节点通过 systemd 的主进程与监听套接字归属判断端口能否复用。`plan`、`up --dry-run` 和 `rollback --dry-run` 在此输出变更预览。预览只列出公开的连接参数、服务动作及防火墙规则。
 3. **准备修订。** 首次生成 UUIDv4、X25519 密钥对和 8 字节 short ID。客户端使用公钥，服务端保留私钥。渲染服务端 JSON、客户端 JSON 和导入链接，安装或校验核心，用 [Xray 配置检查](https://xtls.github.io/document/command.html) 验证双端配置。按节点参数的 SHA-256 存放修订。
 4. **激活服务。** 再次核对原服务，持久化变更记录。服务以动态用户运行，由 systemd 通过 [StandardInput=file](https://man7.org/linux/man-pages/man5/systemd.exec.5.html) 提供 root 专用配置。启动后要求同一主进程稳定监听 5 秒，再确认开机自启。
-5. **更新防火墙。** 分别处理 [firewalld](https://firewalld.org/documentation/man-pages/firewall-cmd.html) 运行时和永久规则，写入前记录，写入后回读。只清理此前由工具管理的旧规则。
+5. **验证与更新防火墙。** 自动优选时，先用临时 Xray 客户端连接本机节点，将一次 TLS 握手转发至已检查的目标 IPv4 地址。临时入口只监听回环地址，限制为单一目标，凭据经标准输入传入。验证失败会触发事务回退。随后分别处理 [firewalld](https://firewalld.org/documentation/man-pages/firewall-cmd.html) 运行时和永久规则，写入前记录，写入后回读。只清理此前由工具管理的旧规则。
 6. **复查并提交。** 确认两层规则仍存在，目标区域仍在活动列表内。部署和回滚还会复查服务单元、配置、运行状态、开机自启和主进程的监听归属。检查失败会尝试回退。通过后才提交选参状态并清理变更记录。
 
 只更改客户端地址时，服务端配置内容不变，健康服务无需重启。预检与激活之间的外部更改可能使部署失败，建议避免并发手工修改。

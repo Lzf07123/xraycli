@@ -16,8 +16,11 @@ import (
 	"xrayctl/internal/probe"
 )
 
-const help = "xrayctl v0.7 · RHEL 系 VLESS + REALITY + Vision\n" +
+const help = "xrayctl v0.8 · RHEL 系 VLESS + REALITY + Vision\n" +
 	"  up --host 节点地址 --sni-file domains.txt     安装或更新、启动服务并生成链接\n" +
+	"  up --host 节点地址 --auto-sni                 从授权资产优选，提交前验证本机 REALITY 连接\n" +
+	"  sni list | best | check                       列出候选、推荐站点或检查当前 SNI\n" +
+	"  verify                                        经本机节点验证 REALITY 和目标 TLS 握手\n" +
 	"  plan [--json]                                 预览配置、服务与规则变更\n" +
 	"  up --upgrade-core                             迁移到内置核心版本\n" +
 	"  status [--json=false]                          检查服务、活动区域与防火墙规则\n" +
@@ -50,7 +53,7 @@ func prompt(r *request) error {
 		r.host = ask("请输入客户端连接的服务器 IPv4 或域名 > ")
 		asked = true
 	}
-	if old.SNI == "" && r.pool == "" && r.target == "" {
+	if old.SNI == "" && r.pool == "" && r.target == "" && !r.autoSNI {
 		r.pool = ask("请输入授权域名列表文件路径，每行一个域名 > ")
 		asked = true
 		if r.pool == "" {
@@ -70,6 +73,9 @@ func Run(args []string, source core.Source) error {
 		return nil
 	}
 	action := args[0]
+	if action == "sni" {
+		return runSNI(args[1:], os.Stdout)
+	}
 	fs := flag.NewFlagSet(action, flag.ContinueOnError)
 	var r request
 	var show, nonInteractive, jsonOutput, apply, all, removeCore bool
@@ -82,7 +88,7 @@ func Run(args []string, source core.Source) error {
 		fs.StringVar(&r.ports, "port-range", "", "随机端口范围，默认 49152-65535")
 		fs.IntVar(&r.port, "port", 0, "固定 TCP 端口，0 表示自动选择或复用")
 		fs.BoolVar(&r.rotatePort, "rotate-port", false, "选择不同的端口")
-		fs.BoolVar(&r.rotateSNI, "rotate-sni", false, "从 --sni-file 选择不同的 SNI")
+		fs.BoolVar(&r.rotateSNI, "rotate-sni", false, "从授权候选中选择不同的 SNI")
 		fs.StringVar(&r.zone, "zone", "", "firewalld 入站区域，默认选择唯一活动区域")
 		if action != "plan" {
 			fs.BoolVar(&r.dry, "dry-run", false, "仅预览，保留现有文件、服务与防火墙")
@@ -91,6 +97,12 @@ func Run(args []string, source core.Source) error {
 			fs.StringVar(&r.path, "state", defaultState, "由 root 管理的选参文件")
 		} else {
 			fs.StringVar(&r.host, "host", "", "客户端使用的服务器 IPv4 或域名，首次必填")
+			fs.BoolVar(&r.autoSNI, "auto-sni", false, "从授权资产优选 SNI，正式部署时验证本机 REALITY 连接")
+			fs.StringVar(&r.sniDir, "sni-dir", "", "--auto-sni 的授权资产目录，默认 "+defaultSNIDir)
+		}
+	case "verify":
+		fs.Usage = func() {
+			fmt.Fprintln(fs.Output(), "xrayctl verify · 验证本机 REALITY 转发和目标 TLS 握手，不检查公网入口")
 		}
 	case "rollback":
 		r.rollback = true
@@ -134,6 +146,12 @@ func Run(args []string, source core.Source) error {
 	if fs.NArg() != 0 || r.path == "" {
 		return errors.New("参数无效，请使用子命令 -h 查看说明")
 	}
+	if r.autoSNI && r.target != "" {
+		return errors.New("--auto-sni 与 --target 互斥")
+	}
+	if r.sniDir != "" && (!r.autoSNI || r.pool != "") {
+		return errors.New("--sni-dir 需配合 --auto-sni 使用，且与 --sni-file 互斥")
+	}
 	if action == "plan" || (!apply && (action == "prune" || action == "recover" || action == "uninstall")) {
 		r.dry = true
 	}
@@ -153,7 +171,7 @@ func Run(args []string, source core.Source) error {
 	if e != nil {
 		return e
 	}
-	if e = preparePath(path, r.dry || action == "status" || action == "export"); e != nil {
+	if e = preparePath(path, r.dry || action == "status" || action == "export" || action == "verify"); e != nil {
 		return e
 	}
 	r.path = path
@@ -177,6 +195,8 @@ func Run(args []string, source core.Source) error {
 		service:  systemService(),
 		fw:       firewallCLI,
 		probe:    probe.Check,
+		measure:  probe.Measure,
+		verify:   verifyReality,
 		install:  func(path string) error { return ensureCore(path, source) },
 		validate: func(b bundle) error { return verifyConfigs(corePath, b) },
 	}
@@ -184,6 +204,12 @@ func Run(args []string, source core.Source) error {
 		d.service = service{}
 	}
 	switch action {
+	case "verify":
+		if e := d.verifyCurrent(path); e != nil {
+			return e
+		}
+		fmt.Println("本机 REALITY 转发和目标 TLS 1.3、HTTP/2 握手通过，公网入口未验证")
+		return nil
 	case "status":
 		return d.status(path, jsonOutput, os.Stdout)
 	case "recover":
@@ -216,6 +242,9 @@ func Run(args []string, source core.Source) error {
 	}
 	if r.dry {
 		return nil
+	}
+	if r.autoSNI {
+		fmt.Println("SNI 三次握手及本机 REALITY 转发验证通过")
 	}
 	fmt.Printf("Xray %s · %s 已启动并启用开机启动\n入口 %s:%d/TCP · SNI %s · firewalld %s 运行时及永久规则已确认\n外网未验证，请确认云安全组和 NAT 允许该端口。\n", core.Version, unitName, n.Host, n.Port, n.SNI, n.Zone)
 	fmt.Printf("客户端链接已保存至 %s，使用 export 查看。请勿公开分享。\n", filepath.Join(filepath.Dir(path), "revisions", n.id(), "uri.txt"))

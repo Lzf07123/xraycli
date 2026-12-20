@@ -100,18 +100,20 @@ func Domains(s string) ([]string, error) {
 	return names, nil
 }
 
-func handshake(ctx context.Context, addr, name string, roots *x509.CertPool) error {
+// Handshake dials the checked address but authenticates the original DNS name.
+func Handshake(ctx context.Context, addr, name string, roots *x509.CertPool) (time.Time, error) {
 	d := tls.Dialer{Config: &tls.Config{ServerName: name, MinVersion: tls.VersionTLS13,
 		RootCAs: roots, NextProtos: []string{"h2"}}}
 	c, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 	defer c.Close()
-	if c.(*tls.Conn).ConnectionState().NegotiatedProtocol != "h2" {
-		return errors.New("未协商 HTTP/2")
+	state := c.(*tls.Conn).ConnectionState()
+	if state.NegotiatedProtocol != "h2" {
+		return time.Time{}, errors.New("未协商 HTTP/2")
 	}
-	return nil
+	return state.PeerCertificates[0].NotAfter, nil
 }
 
 var shared = netip.MustParsePrefix("100.64.0.0/10")
@@ -120,31 +122,40 @@ func publicIPv4(ip netip.Addr) bool {
 	return ip.Is4() && ip.IsGlobalUnicast() && !ip.IsPrivate() && !shared.Contains(ip) && ip.As4()[0] != 0 && ip.As4()[0] < 224
 }
 
-// Check validates DNS results and tests TLS and HTTP/2 on the first IPv4 address.
-func Check(ctx context.Context, name string) error {
+// Resolve rejects the entire answer if any address fails the destination checks.
+func Resolve(ctx context.Context, name string) ([]netip.Addr, error) {
 	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", name)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(ips) == 0 {
-		return errors.New("没有 IPv4 地址")
+		return nil, errors.New("没有 IPv4 地址")
 	}
 	local, err := net.InterfaceAddrs()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for _, ip := range ips {
 		if !publicIPv4(ip) {
-			return errors.New("目标解析含非公网 IPv4 地址")
+			return nil, errors.New("目标解析含非公网 IPv4 地址")
 		}
 		for _, a := range local {
 			if n, ok := a.(*net.IPNet); ok && n.IP.Equal(net.IP(ip.AsSlice())) {
-				return errors.New("目标指向本机")
+				return nil, errors.New("目标指向本机")
 			}
 		}
 	}
-	// Dial a checked address. Keep the DNS name for SNI and certificate verification.
-	return handshake(ctx, net.JoinHostPort(ips[0].String(), "443"), name, nil)
+	return ips, nil
+}
+
+// Check retains the single-attempt policy for manual selections.
+func Check(ctx context.Context, name string) error {
+	ips, err := Resolve(ctx, name)
+	if err != nil {
+		return err
+	}
+	_, err = Handshake(ctx, net.JoinHostPort(ips[0].String(), "443"), name, nil)
+	return err
 }
 
 type CheckFunc func(context.Context, string) error

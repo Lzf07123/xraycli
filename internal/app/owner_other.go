@@ -2,6 +2,11 @@
 
 package app
 
-import "os"
+import (
+	"os"
+	"syscall"
+)
+
+var clientProcess *syscall.SysProcAttr
 
 func rootOwned(os.FileInfo) bool { return false }

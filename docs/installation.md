@@ -14,7 +14,7 @@ sudo firewall-cmd --get-active-zones
 
 - 支持 `x86_64` 和 `aarch64`。系统按 `/etc/os-release` 的 `ID` 判断，接受 `rhel`、`rocky`、`almalinux`、`centos`、`ol`。
 - 需要 systemd 239 或更高版本，firewalld 的状态应为 `running`。工具不会启用停止的防火墙，也不会关闭 SELinux。启用 SELinux 时需要 `restorecon`。
-- 除帮助外，管理命令需要 root 权限。目标站点检查依赖 DNS、IPv4 网络和系统 CA 证书。单文件程序只省去核心下载，仍会在线检查站点。
+- 管理命令需要 root 权限。帮助、`sni list` 和 `sni best` 只需相应的文件读取权限。目标站点检查依赖 DNS、IPv4 网络和系统 CA 证书。单文件程序只省去核心下载，仍会在线检查站点。
 - 仅有一个活动防火墙区域时会自动使用。首次部署有多个活动区域时，核对入站网卡绑定，再给 `plan` 和 `up` 加上相同的参数，例如 `--zone public`。
 
 ## 单文件程序
@@ -25,11 +25,11 @@ sudo firewall-cmd --get-active-zones
 
 ## 完整包
 
-从[发布页](https://github.com/Lzf07123/xraycli/releases)下载同一版本的完整包和 `.sha256` 文件。在空目录中校验并解压。以下示例使用 v0.7，其他版本请替换文件名。
+从[发布页](https://github.com/Lzf07123/xraycli/releases)下载同一版本的完整包和 `.sha256` 文件。在空目录中校验并解压。以下示例使用 v0.8，其他版本请替换文件名。
 
 ```bash
-sha256sum -c xrayctl-rhel-v0.7.tar.gz.sha256 &&
-  tar -xzf xrayctl-rhel-v0.7.tar.gz &&
+sha256sum -c xrayctl-rhel-v0.8.tar.gz.sha256 &&
+  tar -xzf xrayctl-rhel-v0.8.tar.gz &&
   cd xrayctl &&
   sha256sum -c SHA256SUMS &&
   ./xrayctl help
@@ -49,6 +49,22 @@ sha256sum -c xrayctl-rhel-v0.7.tar.gz.sha256 &&
 - 有多个候选时，使用 `--sni-file domains.txt`。按[示例文件](../domains.example.txt)准备 1–32 个不同的纯域名，每行一个，可用 `#` 写注释。不要填写协议、通配符、路径或端口。
 - 两个参数互斥。首次选择会打乱列表，检查 DNS 返回的 IPv4 地址，在首个地址的 443 端口验证 TLS 1.3、证书信任链、主机名和 HTTP/2。每个候选最多 5 秒，候选检查共用 30 秒预算。
 
+## 自动优选 SNI
+
+首次部署可以直接使用已有的授权清单。将示例 IP 换成节点地址，按需先执行前两条命令查看排名和变更。最后一条命令独立完成优选、部署与本机验证。
+
+```bash
+xrayctl sni best --sni-file domains.txt
+sudo /usr/local/bin/xrayctl plan --auto-sni --host 203.0.113.10 --sni-file domains.txt
+sudo /usr/local/bin/xrayctl up --auto-sni --host 203.0.113.10 --sni-file domains.txt
+```
+
+也可以把授权清单和公开站点证书放在 `/etc/xrayctl/sni.d/`，省去 `--sni-file`，或用 `--sni-dir` 指定另一个目录。仅放入你有权使用的资产。程序只读取该目录第一层的普通 `.txt` 和 `.crt` 文件，从 PEM 文件首张站点证书提取明确的 DNS 名称，忽略通配符。请勿放入私钥。合并去重后最多 32 个域名。用 `xrayctl sni list` 可离线查看候选。
+
+自动模式最多并行检测 4 个站点，共用 30 秒预算。每个站点按解析顺序轮流使用 IPv4 地址，独立握手 3 次，每次最多 5 秒。只有 TLS 1.3、证书和 HTTP/2 全部通过 3 次的站点才可入选，优先选择平均连接耗时最短的站点。预览和执行会分别测量，结果可能不同。
+
+正式部署会在开通新防火墙规则前，通过本机 Xray 客户端和刚启动的服务再次验证。失败时尝试恢复原状态。已有节点默认重新检查原 SNI，需更换时同时指定 `--auto-sni --rotate-sni` 和候选来源。切换后请重新导入客户端配置。固定站点请单独使用 `--target`。
+
 ## 首次部署
 
 在终端执行 `sudo /usr/local/bin/xrayctl up` 可交互输入地址和域名列表路径。自动化部署使用 `--non-interactive`，缺少首次参数时会直接报错。
@@ -67,7 +83,7 @@ sudo /usr/local/bin/xrayctl status
 
 ## 升级已有节点
 
-**从 v0.5、v0.6 或 v0.6.1 更新到 v0.7** 时，将新版 CLI 安装到原管理程序路径，或在新目录解压完整包。先执行 `sudo /usr/local/bin/xrayctl status --json=false`。这些版本都使用 Xray-core 26.11.9，已有节点无需迁移核心、重启服务或重新导入链接。自动化脚本请留意 [status 的 zone_active 和 bundled_version 字段](operations.md#检查连接)。
+**从 v0.5、v0.6、v0.6.1 或 v0.7 更新到 v0.8** 时，将新版 CLI 安装到原管理程序路径，或在新目录解压完整包。先执行 `sudo /usr/local/bin/xrayctl status --json=false`。这些版本都使用 Xray-core 26.11.9，已有节点无需迁移核心、重启服务或重新导入链接。自动化脚本请留意 [status 的 zone_active 和 bundled_version 字段](operations.md#检查连接)。
 
 从 v0.6 起，写操作会留下普通文件 `selection.json.lock`。进程退出时内核自动释放锁，文件保留是正常现象。请统一使用新版管理节点，旧版会把该文件视为锁冲突。若同名路径是 v0.5 遗留的**目录**，请先检查是否仍有进程运行，并核对服务配置、选参状态及防火墙规则。新版不会接管旧目录，也无法恢复旧版没有记录的变更。
 

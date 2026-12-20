@@ -82,11 +82,14 @@ func TestHandshake(t *testing.T) {
 			roots.AddCert(s.Certificate())
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		err := handshake(ctx, s.Listener.Addr().String(), tc.name, roots)
+		expiry, err := Handshake(ctx, s.Listener.Addr().String(), tc.name, roots)
 		cancel()
 		s.Close()
 		if (err == nil) != tc.pass {
 			t.Fatalf("%+v: %v", tc, err)
+		}
+		if tc.pass && !expiry.Equal(s.Certificate().NotAfter) {
+			t.Fatal("wrong certificate expiration")
 		}
 	}
 }
