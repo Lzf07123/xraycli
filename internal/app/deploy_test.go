@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -108,21 +109,21 @@ func TestDeploymentLifecycle(t *testing.T) {
 		t.Fatal("missing enable or rules")
 	}
 	r.host, r.target = "", ""
-	if n, e := d.up(r); e != nil || first != n || m.starts != 1 || f.writes != 2 {
+	if n, e := d.up(r); e != nil || !reflect.DeepEqual(first, n) || m.starts != 1 || f.writes != 2 {
 		t.Fatal("repeat changed state", e)
 	}
 	if _, e := selectParams(context.Background(), r.options, d.probe, d.fw); e == nil {
 		t.Fatal("select bypassed deployment")
 	}
 	out := filepath.Join(filepath.Dir(r.path), "user.uri")
-	if e = export(r.path, "uri", out); e != nil {
+	if e = export(r.path, "uri", out, ""); e != nil {
 		t.Fatal(e)
 	}
 	link, _ := os.ReadFile(out)
 	if !bytes.HasPrefix(link, []byte("vless://")) || bytes.Contains(link, []byte(first.Private)) {
 		t.Fatal("export")
 	}
-	if e = export(r.path, "json", out); e == nil {
+	if e = export(r.path, "json", out, ""); e == nil {
 		t.Fatal("overwrote existing export")
 	}
 	r.rotatePort = true
@@ -133,7 +134,7 @@ func TestDeploymentLifecycle(t *testing.T) {
 	r.rotatePort = false
 	r.rollback = true
 	n, e := d.up(r)
-	if e != nil || n != first || m.port != first.Port || len(f.rules) != 2 {
+	if e != nil || !reflect.DeepEqual(n, first) || m.port != first.Port || len(f.rules) != 2 {
 		t.Fatal("rollback", e)
 	}
 	r.rollback = false
@@ -147,30 +148,187 @@ func TestDeploymentLifecycle(t *testing.T) {
 	}
 }
 
+func TestRelayLifecycle(t *testing.T) {
+	d, r, m, fw := setup(t)
+	first := deployForTest(t, d, r)
+	dir := filepath.Dir(r.path)
+	us, jp := testNode(t), testNode(t)
+	jp.Host = "jp.example.com"
+	writeLink := func(name string, n node) string {
+		t.Helper()
+		b, err := n.render()
+		if err != nil {
+			t.Fatal(err)
+		}
+		file := filepath.Join(dir, name)
+		if err := os.WriteFile(file, b.uri, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return file
+	}
+	a, b := writeLink("a.uri", us), writeLink("b.uri", jp)
+	var verified []string
+	var checked int
+	d.checkUpstream = func(upstream) error { checked++; return nil }
+	d.verify = func(_ string, n node) error {
+		if !m.active || n.Port != m.port || len(n.Upstreams) != 0 {
+			t.Fatal("verification must use a client of the active entry")
+		}
+		verified = append(verified, n.UUID)
+		return nil
+	}
+	r.upstreamFiles = []string{a}
+	p := previewForTest(t, d, r, us)
+	if p.ClientChanged || p.Service != "restart" || len(p.After.Upstreams) != 1 || checked != 0 || len(verified) != 0 {
+		t.Fatal("wrong single exit preview")
+	}
+	reachable := d.checkUpstream
+	d.checkUpstream = func(upstream) error { return errors.New("unreachable") }
+	if _, err := d.up(r); err == nil || m.starts != 1 || fw.writes != 2 {
+		t.Fatal("unreachable exit changed the active deployment")
+	}
+	d.checkUpstream = reachable
+	single := deployForTest(t, d, r)
+	if len(verified) != 1 || verified[0] != first.UUID || checked != 1 || single.id() != p.After.Revision {
+		t.Fatal("unnamed exit did not reuse the original entry")
+	}
+	r.upstreamFiles = []string{"美国=" + a, "日本=" + b}
+	p = previewForTest(t, d, r, jp)
+	if !p.ClientChanged || len(p.After.Upstreams) != 2 || len(p.Firewall) != 0 {
+		t.Fatal("expected changed links and no new port")
+	}
+	verified = nil
+	multi := deployForTest(t, d, r)
+	if len(verified) != 2 || verified[0] == verified[1] || verified[0] == first.UUID || verified[1] == first.UUID {
+		t.Fatal("missing independent relay users")
+	}
+	verified = nil
+	if err := d.verifyCurrent(r.path); err != nil || len(verified) != 2 {
+		t.Fatal("standalone relay verification", err)
+	}
+	all := filepath.Join(dir, "all.uri")
+	if err := export(r.path, "uri", all, ""); err != nil {
+		t.Fatal(err)
+	}
+	links, err := readSmall(all)
+	if err != nil || strings.Count(links, "vless://") != 2 {
+		t.Fatal("expected one link per exit")
+	}
+	var status bytes.Buffer
+	if err := d.status(r.path, true, &status); err != nil || !strings.Contains(status.String(), jp.Host) {
+		t.Fatal("missing public exit information", err)
+	}
+	for _, route := range multi.Upstreams {
+		for _, secret := range []string{route.UUID, route.Public, route.ShortID} {
+			if strings.Contains(status.String(), secret) || strings.Contains(links, secret) {
+				t.Fatal("upstream credential disclosed")
+			}
+		}
+		client := multi.entry(route.Name)
+		for _, format := range []string{"uri", "json"} {
+			path := filepath.Join(dir, route.Name+"."+format)
+			if err := export(r.path, format, path, route.Name); err != nil {
+				t.Fatal(err)
+			}
+			data, err := readSmall(path)
+			if err != nil || !strings.Contains(data, client.UUID) || strings.Contains(data, route.UUID) ||
+				(format == "uri" && !strings.Contains(links, data)) || (format == "json" && !json.Valid([]byte(data))) {
+				t.Fatal("incorrect client export")
+			}
+		}
+	}
+	invalid := filepath.Join(dir, "invalid")
+	if export(r.path, "json", invalid, "") == nil || export(r.path, "uri", invalid, "missing") == nil {
+		t.Fatal("ambiguous or missing exit accepted")
+	}
+	r.upstreamFiles[0], r.upstreamFiles[1] = r.upstreamFiles[1], r.upstreamFiles[0]
+	if repeat := deployForTest(t, d, r); !reflect.DeepEqual(repeat, multi) || m.starts != 3 || fw.writes != 2 {
+		t.Fatal("reordering routes changed deployment")
+	}
+	jp.Port++
+	writeLink("b.uri", jp)
+	p = previewForTest(t, d, r, jp)
+	if !p.Changed || p.ClientChanged || p.Service != "restart" {
+		t.Fatal("replacing a named exit should keep its entry link")
+	}
+	healthy := d.verify
+	d.verify = func(_ string, n node) error {
+		if n.UUID == multi.entry("日本").UUID {
+			return errors.New("handshake failed")
+		}
+		return nil
+	}
+	if _, err := d.up(r); err == nil || !strings.Contains(err.Error(), "日本") {
+		t.Fatal("failed exit was not identified")
+	}
+	d.verify = healthy
+	if s, err := load(r.path); err != nil || s.Revision != multi.id() || checkPending(r.path) != nil || d.verifyCurrent(r.path) != nil {
+		t.Fatal("failed switch did not restore previous relay", err)
+	}
+	r.upstreamFiles = nil
+	for _, file := range []string{a, b} {
+		if err := os.Remove(file); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := deployForTest(t, d, r); !reflect.DeepEqual(got, multi) {
+		t.Fatal("omitting files lost upstream configuration")
+	}
+	r.clearUpstream = true
+	if got := deployForTest(t, d, r); !reflect.DeepEqual(got, first) {
+		t.Fatal("clearing routes did not restore the direct revision")
+	}
+	r = request{options: options{path: r.path}, rollback: true, revision: multi.id()}
+	if got := deployForTest(t, d, r); !reflect.DeepEqual(got, multi) || fw.writes != 2 {
+		t.Fatal("rollback did not restore all exits")
+	}
+}
+
 func TestNodeTagLifecycle(t *testing.T) {
 	d, r, m, f := setup(t)
 	first := deployForTest(t, d, r)
 	const tag = "香港 01 #A + 50% / 🚀"
+	base := "xrayctl-" + first.Host
 	r = request{options: options{path: r.path}}
 	if err := r.setTag("  " + tag + "  "); err != nil {
 		t.Fatal(err)
 	}
 	p := previewForTest(t, d, r, first)
-	if p.Before.Tag != "xrayctl-"+first.Host || p.After.Tag != tag || !p.ClientChanged || p.Service != "keep" || len(p.Firewall) != 0 {
-		t.Fatal("incorrect rename preview")
+	if p.Before.Tag != base || p.After.Tag != base+"-"+tag || !p.ClientChanged || p.Service != "keep" || len(p.Firewall) != 0 {
+		t.Fatal("incorrect tag preview")
 	}
 	tagged := deployForTest(t, d, r)
 	want := first
-	want.Tag = tag
-	if tagged != want || tagged.id() == first.id() {
+	want.Tags = tag
+	if !reflect.DeepEqual(tagged, want) || tagged.id() == first.id() {
 		t.Fatal("rename changed connection settings or failed to save a revision")
 	}
-	r.tag = nil
-	if repeat := deployForTest(t, d, r); repeat != tagged {
+	r.tags = nil
+	if repeat := deployForTest(t, d, r); !reflect.DeepEqual(repeat, tagged) {
 		t.Fatal("repeat lost tag")
 	}
+	for _, value := range []string{"专线", "  " + tag, "专线", "01"} {
+		if err := r.setTag(value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fullName := base + "-" + tag + "-专线-01"
+	p = previewForTest(t, d, r, tagged)
+	if p.Before.Tag != base+"-"+tag || p.After.Tag != fullName || p.Service != "keep" || !p.ClientChanged {
+		t.Fatal("preview did not retain existing tags in order")
+	}
+	appended := deployForTest(t, d, r)
+	if appended.displayName() != fullName || appended.id() != p.After.Revision {
+		t.Fatal("appended name differs from preview")
+	}
+	if p := previewForTest(t, d, r, appended); p.Changed || p.ClientChanged {
+		t.Fatal("duplicate tags changed the plan")
+	}
+	if repeat := deployForTest(t, d, r); !reflect.DeepEqual(repeat, appended) {
+		t.Fatal("retry duplicated tags")
+	}
 	file := filepath.Join(filepath.Dir(r.path), "tagged.uri")
-	if err := export(r.path, "uri", file); err != nil {
+	if err := export(r.path, "uri", file, ""); err != nil {
 		t.Fatal(err)
 	}
 	link, err := readSmall(file)
@@ -178,17 +336,18 @@ func TestNodeTagLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	u, err := url.Parse(strings.TrimSpace(link))
-	if err != nil || u.Fragment != tag || u.Query().Get("sni") != first.SNI {
+	if err != nil || u.Fragment != fullName || u.Query().Get("sni") != first.SNI {
 		t.Fatal("exported name did not round-trip")
 	}
+	r.tags = nil
 	if err := r.setTag(""); err != nil {
 		t.Fatal(err)
 	}
-	if cleared := deployForTest(t, d, r); cleared != first {
+	if cleared := deployForTest(t, d, r); !reflect.DeepEqual(cleared, first) {
 		t.Fatal("empty tag did not restore the default revision")
 	}
 	r = request{options: options{path: r.path}, rollback: true}
-	if restored := deployForTest(t, d, r); restored != tagged || m.starts != 1 || f.writes != 2 {
+	if restored := deployForTest(t, d, r); !reflect.DeepEqual(restored, appended) || m.starts != 1 || f.writes != 2 {
 		t.Fatal("tag change affected service or firewall, or rollback lost tag")
 	}
 }
@@ -205,7 +364,7 @@ func TestRollbackToRevisionIsRetryable(t *testing.T) {
 	if !p.Changed || p.Before.Revision != last.id() || p.After.Revision != first.id() {
 		t.Fatal("preview did not target the requested revision")
 	}
-	if got := deployForTest(t, d, r); got != first {
+	if got := deployForTest(t, d, r); !reflect.DeepEqual(got, first) {
 		t.Fatal("did not restore requested revision")
 	}
 	var out bytes.Buffer
@@ -226,7 +385,7 @@ func TestRollbackToRevisionIsRetryable(t *testing.T) {
 		}
 		return f.cmd(args...)
 	}
-	if got := deployForTest(t, d, r); got != first || m.starts != starts || f.writes != writes {
+	if got := deployForTest(t, d, r); !reflect.DeepEqual(got, first) || m.starts != starts || f.writes != writes {
 		t.Fatal("retry changed deployment")
 	}
 	if s, err := load(r.path); err != nil || s.Previous != last.id() {
@@ -234,7 +393,7 @@ func TestRollbackToRevisionIsRetryable(t *testing.T) {
 	}
 	d.fw = f.cmd
 	clear(f.rules)
-	if got := deployForTest(t, d, r); got != first || len(f.rules) != 2 || m.starts != starts {
+	if got := deployForTest(t, d, r); !reflect.DeepEqual(got, first) || len(f.rules) != 2 || m.starts != starts {
 		t.Fatal("retry failed to repair missing rules")
 	}
 }
@@ -269,9 +428,16 @@ func TestRollbackRejectsInvalidTarget(t *testing.T) {
 func TestInvalidNodeTags(t *testing.T) {
 	for _, tag := range []string{"one\ntwo", "a\x1b[31m", "\xff", strings.Repeat("名", 129)} {
 		var r request
-		if err := r.setTag(tag); err == nil || r.tag != nil {
+		if err := r.setTag(tag); err == nil || r.tags != nil {
 			t.Fatal("invalid node tag accepted")
 		}
+	}
+	n := testNode(t)
+	for i := 0; i < 64; i++ {
+		n.appendTags([]string{fmt.Sprintf("%02d%s", i, strings.Repeat("名", 126))})
+	}
+	if _, err := n.render(); err == nil {
+		t.Fatal("encoded link exceeds the revision file size limit")
 	}
 }
 
@@ -302,7 +468,7 @@ func TestDeploymentStartsFirewalld(t *testing.T) {
 	}
 	f.inactive = true
 	r = request{options: options{path: r.path}, rollback: true}
-	if n := deployForTest(t, d, r); n != first || starts != 2 || len(f.rules) != 2 {
+	if n := deployForTest(t, d, r); !reflect.DeepEqual(n, first) || starts != 2 || len(f.rules) != 2 {
 		t.Fatal("rollback did not restore the original port with firewalld running")
 	}
 }
@@ -504,7 +670,7 @@ func TestAutoSNIDeployment(t *testing.T) {
 		t.Fatal("rotation did not exclude current SNI or changed identity")
 	}
 	r.rotateSNI, r.rotatePort = false, false
-	if repeat := deployForTest(t, d, r); repeat != second {
+	if repeat := deployForTest(t, d, r); !reflect.DeepEqual(repeat, second) {
 		t.Fatal("repeat silently rotated SNI")
 	}
 	d.measure = func(_ context.Context, name string) probe.Result {

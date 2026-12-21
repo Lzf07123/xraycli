@@ -13,7 +13,8 @@
 | `sni list` / `sni best` | 离线列出授权候选，或实际检测并推荐站点。支持 [授权目录或清单](installation.md#自动优选-sni) |
 | `sni check` | 复测当前 SNI 的目标 TLS 握手，显示成功次数、平均耗时和证书到期时间 |
 | `up --auto-sni` | 首次自动优选，已有节点默认保留当前 SNI。提交前验证本机 REALITY 转发 |
-| `verify` | 通过当前节点执行本机 REALITY 和目标 TLS 验证，公网入口仍需单独检查 |
+| `up --upstream-file [名称=]路径` | [设置服务端中转](#服务端中转)，可重复指定多个落地，`--clear-upstream` 恢复直连 |
+| `verify` | 逐条验证本机 REALITY 和目标 TLS 握手，公网入口和出口 IP 仍需单独检查 |
 | `status` | 查询本机服务、监听、活动区域和规则，默认输出 JSON |
 | `export` | 导出当前修订的客户端凭据，默认在终端显示链接 |
 | `rollback` | 切换到上一修订，自动化重试用 `--revision` 固定目标。加 `--dry-run` 仅预览 |
@@ -39,6 +40,7 @@ sudo /usr/local/bin/xrayctl rollback --dry-run --json
 | JSON 字段 | 含义 |
 | --- | --- |
 | `before`、`after` | 地址、端口、SNI、区域、核心版本和链接显示名 `tag`。首次选参前 `before` 为 `null`。只有独立选参记录时，原值不含地址、版本和显示名 |
+| `before.upstreams`、`after.upstreams` | 已部署节点的出站列表。每项含线路名称 `name`、上游地址 `host` 和端口 `port`，空数组表示直连。仅选参时原值为 `null` |
 | `changed` | 是否计划更改修订、服务、开机自启或端口规则。已有部署时，`before.revision` 和 `after.revision` 给出当前与目标修订编号。首次部署前尚未生成身份，预览不提供目标编号 |
 | `service`、`enable` | `start` 表示启动，`restart` 表示重启，`keep` 表示保持运行。`enable` 表示是否需要启用开机启动 |
 | `upgrade_core` | 是否需要显式[迁移核心](installation.md#迁移核心) |
@@ -67,6 +69,7 @@ sudo firewall-cmd --get-active-zones
 | `runtime`、`permanent` | 保存的区域内是否分别存在运行时规则和永久规则 |
 | `version`、`bundled_version` | 托管单元使用的核心版本及 CLI 随附的目标版本 |
 | `revision`、`previous_revision` | 当前和上一修订的完整编号。没有上一修订时后者为空字符串 |
+| `upstreams` | 同预览中的出站列表。只展示当前配置，使用 `verify` 检查实际连通性 |
 | `external: unverified` | 未验证外部可达性。检查 DNS、云安全组、NAT 和客户端地址，再从其他设备连接 |
 | 目标站点检查失败 | 核对授权域名、IPv4、系统 CA、TLS 1.3 和 HTTP/2。目标不能指向本机 |
 | 状态与配置不一致 | 先核对服务单元和当前修订，避免覆盖手工修改。若存在 `.pending`，按下文恢复 |
@@ -87,6 +90,17 @@ sudo /usr/local/bin/xrayctl export --format json --out ./client.json
 - `--out` 创建权限为 `0600` 的新文件，拒绝覆盖已有文件。自动化请使用该方式。
 - `up` 和 `rollback` 即使省略 `--show-uri` 也会生成链接。该选项只在正式执行时用于可信交互终端。
 
+## 服务端中转
+
+入口服务器共用一个 TCP 端口，每条线路通过独立的入口 UUID 选择一个落地。先在各落地用 `export --out` 导出单条链接，安全传到入口服务器。文件必须是 root 所有的普通文件，建议权限 `0600`。仅支持 xrayctl 导出的 VLESS + REALITY + Vision TCP 链接。请确认落地允许来自入口的连接，避免相互转发。
+
+在已有入口上用 `plan --upstream-file 美国=/root/us.uri --upstream-file 日本=/root/jp.uri` 预览，确认后将 `plan` 换成 `up`。首次部署还需指定入口的 `--host` 和 SNI 来源。入口的 `--target` 仍用于自身的 REALITY 回落。
+
+- **替换与保留**　只要指定 `--upstream-file`，本次列表就替换整个上游集合。省略时沿用已保存的配置，重复导入和调换顺序不改变修订。名称区分大小写，支持中文、字母、数字和 `_.-`，须以字母或数字开头，最长 64 个字符。
+- **链接有效期**　不写名称的 `--upstream-file /root/us.uri` 使用保留名 `default`，原直连链接继续可用。只配置命名线路时原链接失效。同名更换落地保留入口链接，删除线路会停用它，重新使用该名称会恢复原链接的访问权。用 `up --clear-upstream` 恢复直连和原始入口凭据。
+- **导出**　`export` 与 `--show-uri` 每行输出一条入口链接。用 `export --upstream 日本` 选择线路，多落地导出 `--format json` 必须指定名称。修订内的 `client.json` 对应按名称排序的第一条线路。上游凭据只写入受保护的节点和服务端配置，历史修订也会保留它们。
+- **切换与故障**　预览不连接上游。正式部署先检查各落地 TCP 端口，更新服务后逐条通过本机入口访问目标站点。任一失败都会中止提交并尝试恢复原配置，原配置可能是直连。运行期间落地故障不会切换到其他出口或直连。更改出站会重启服务，已有连接可能中断。
+
 ## 修改配置与回滚
 
 以下是分别执行的示例。先预览预期变更，再选取需要的命令。
@@ -97,10 +111,11 @@ sudo /usr/local/bin/xrayctl up --port 54433
 sudo /usr/local/bin/xrayctl up --rotate-port --port-range 52000-52999
 sudo /usr/local/bin/xrayctl up --rotate-sni --sni-file domains.txt
 sudo /usr/local/bin/xrayctl up --host node.example.com
-sudo /usr/local/bin/xrayctl up --tag "香港 01"
+sudo /usr/local/bin/xrayctl up --tag "香港" --tag "01"
 ```
 
-- **节点显示名** 可在首次部署或后续更新时用 `--tag` 设置，支持中文和空格，最多 128 个字符。用 `plan --tag "香港 01"` 预览。省略时沿用当前名称，`up --tag ""` 恢复默认的 `xrayctl-服务器地址`。标签随修订回滚。
+- **节点标签** 依次追加到默认名称后，用连字符 `-` 分隔。已有标签“香港”时，执行 `up --tag "01"` 后显示为 `xrayctl-服务器地址-香港-01`。一次指定 `--tag "香港" --tag "01"` 也能得到相同结果。每个参数是一个完整标签，支持中文和内部空格，最多 128 个字符。去除首尾空白后完全相同的标签只保留第一次出现的位置。
+- 用 `plan --tag "01"` 预览。省略 `--tag` 保留原名，`up --tag ""` 清空标签，标签随修订回滚。旧版自定义名称在首次追加时作为第一个标签保留。
 - `export` 和 `--show-uri` 生成的 VLESS 链接会带上显示名。仅改名时无需重启健康服务，也不改变客户端 JSON。已导入的节点可在客户端改名或重新导入链接。
 - 重复执行 `up` 默认复用 UUID、密钥、short ID、端口、SNI、区域和地址。仅更新客户端连接地址时，健康服务不会重启。
 - 轮换端口时需再次指定范围。范围内没有其他可用端口就会失败。若旧 SNI 已从候选文件移除，需用 `--rotate-sni` 明确更换。

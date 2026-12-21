@@ -4,20 +4,60 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 
 	"xrayctl/internal/core"
 )
 
 // Only project public connection settings. A node or bundle includes secrets.
+type routeEndpoint struct {
+	Name string `json:"name"`
+	Host string `json:"host"`
+	Port int    `json:"port"`
+}
+
+type publicRoutes []routeEndpoint
+
+func (n node) publicRoutes() publicRoutes {
+	routes := make(publicRoutes, 0, len(n.Upstreams))
+	for _, up := range n.Upstreams {
+		routes = append(routes, routeEndpoint{up.Name, up.Host, up.Port})
+	}
+	return routes
+}
+
+func (routes publicRoutes) description() string {
+	if len(routes) == 0 {
+		return "出站 · 直连"
+	}
+	var lines []string
+	for _, route := range routes {
+		lines = append(lines, fmt.Sprintf("%s → %s:%d", route.Name, route.Host, route.Port))
+	}
+	return "出站 · 中转 · " + strings.Join(lines, "，")
+}
+
+func (routes publicRoutes) names() []string {
+	if len(routes) == 0 {
+		return []string{defaultRoute}
+	}
+	names := make([]string, len(routes))
+	for i, r := range routes {
+		names[i] = r.Name
+	}
+	return names
+}
+
 type planEndpoint struct {
-	Host     string `json:"host,omitempty"`
-	Port     int    `json:"port"`
-	SNI      string `json:"sni"`
-	Zone     string `json:"zone"`
-	Version  string `json:"version,omitempty"`
-	Tag      string `json:"tag,omitempty"`
-	Revision string `json:"revision,omitempty"`
+	Upstreams publicRoutes `json:"upstreams"`
+	Host      string       `json:"host,omitempty"`
+	Port      int          `json:"port"`
+	SNI       string       `json:"sni"`
+	Zone      string       `json:"zone"`
+	Version   string       `json:"version,omitempty"`
+	Tag       string       `json:"tag,omitempty"`
+	Revision  string       `json:"revision,omitempty"`
 }
 
 type planRule struct {
@@ -42,7 +82,7 @@ type deploymentPlan struct {
 func writePlan(out io.Writer, jsonOutput bool, prior serviceState, old selection, current, next node, changes []change, auto *sniReport) error {
 	p := deploymentPlan{
 		AutoSNI: auto,
-		After:   planEndpoint{Host: next.Host, Port: next.Port, SNI: next.SNI, Zone: next.Zone, Version: core.Version, Tag: next.displayName()},
+		After:   planEndpoint{Host: next.Host, Port: next.Port, SNI: next.SNI, Zone: next.Zone, Version: core.Version, Tag: next.displayName(), Upstreams: next.publicRoutes()},
 		Service: "start", Enable: !prior.enabled, ClientChanged: true,
 		Firewall: make([]planRule, 0, len(changes)),
 	}
@@ -50,6 +90,7 @@ func writePlan(out io.Writer, jsonOutput bool, prior serviceState, old selection
 		p.Before = &planEndpoint{Host: current.Host, Port: old.Port, SNI: old.SNI, Zone: old.Zone, Version: old.version()}
 	}
 	if old.Revision != "" {
+		p.Before.Upstreams = current.publicRoutes()
 		p.Before.Tag = current.displayName()
 		p.Before.Revision = old.Revision
 		p.After.Revision = next.id()
@@ -98,6 +139,7 @@ func (p deploymentPlan) text() string {
 			return
 		}
 		fmt.Fprintf(&b, "%s · %s:%d/TCP · SNI %s · 区域 %s · Xray %s · 节点名称 %s\n", label, e.Host, e.Port, e.SNI, e.Zone, e.Version, e.Tag)
+		fmt.Fprintln(&b, e.Upstreams.description())
 	}
 	if p.Before == nil {
 		b.WriteString("当前 · 尚未部署\n")
@@ -105,6 +147,11 @@ func (p deploymentPlan) text() string {
 		endpoint("当前", *p.Before)
 	}
 	endpoint("计划", p.After)
+	if len(p.After.Upstreams) != 0 {
+		b.WriteString("正式部署时逐条验证中转线路，失败则不提交\n")
+	} else if p.Before != nil && len(p.Before.Upstreams) > 0 {
+		b.WriteString("恢复直连后，原入口凭据将生效，流量从本机出站\n")
+	}
 	if p.AutoSNI != nil {
 		fmt.Fprintf(&b, "目标站点 · %s · 正式部署时验证本机 REALITY 连接\n", p.AutoSNI)
 	}
@@ -116,7 +163,9 @@ func (p deploymentPlan) text() string {
 	if p.Enable {
 		b.WriteString("，启用开机启动")
 	}
-	if p.ClientChanged && p.Before != nil && p.Before.Host == p.After.Host && p.Before.Port == p.After.Port && p.Before.SNI == p.After.SNI {
+	if p.Before != nil && p.Before.Version != "" && !slices.Equal(p.Before.Upstreams.names(), p.After.Upstreams.names()) {
+		b.WriteString(" · 线路列表变更，已移除线路的链接将失效，请更新客户端\n")
+	} else if p.ClientChanged && p.Before != nil && p.Before.Host == p.After.Host && p.Before.Port == p.After.Port && p.Before.SNI == p.After.SNI {
 		b.WriteString(" · 链接显示名变更，连接参数不变\n")
 	} else if p.ClientChanged {
 		b.WriteString(" · 需导入新客户端配置\n")

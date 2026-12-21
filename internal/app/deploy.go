@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"xrayctl/internal/core"
@@ -14,20 +15,23 @@ import (
 )
 
 type deployment struct {
-	service     service
-	fw          firewallCmd
-	probe       probe.CheckFunc
-	install     func(string, func() error) error
-	discardCore func(string) error
-	validate    func(bundle) error
-	measure     func(context.Context, string) probe.Result
-	verify      func(string, node) error
+	service       service
+	fw            firewallCmd
+	probe         probe.CheckFunc
+	checkUpstream func(upstream) error
+	install       func(string, func() error) error
+	discardCore   func(string) error
+	validate      func(bundle) error
+	measure       func(context.Context, string) probe.Result
+	verify        func(string, node) error
 }
 
 type request struct {
 	options
 	host, archive string
-	tag           *string
+	tags          []string
+	upstreamFiles []string
+	clearUpstream bool
 	rollback      bool
 	revision      string
 	upgradeCore   bool
@@ -101,12 +105,16 @@ func (d deployment) up(r request) (node, error) {
 	if r.host != "" {
 		n.Host = r.host
 	}
-	if r.tag != nil {
-		n.Tag = *r.tag
-	}
+	n.appendTags(r.tags)
 	n.Host, e = address(n.Host)
 	if e != nil {
 		return empty, e
+	}
+	if r.clearUpstream || len(r.upstreamFiles) != 0 {
+		n.Upstreams, e = loadUpstreams(r.upstreamFiles)
+		if e != nil {
+			return empty, e
+		}
 	}
 	owned := 0
 	if prior.active && d.service.owns(prior.pid, old.Port) {
@@ -143,6 +151,9 @@ func (d deployment) up(r request) (node, error) {
 		return empty, e
 	}
 	n.Port, n.SNI, n.Zone = s.Port, s.SNI, s.Zone
+	if e = n.checkRoutes(); e != nil {
+		return empty, e
+	}
 	if r.rollback && r.revision != "" && n.id() != r.revision {
 		return empty, errors.New("实际选参与目标修订不一致")
 	}
@@ -167,6 +178,11 @@ func (d deployment) up(r request) (node, error) {
 	if e != nil {
 		return empty, e
 	}
+	for _, up := range n.Upstreams {
+		if e = d.checkUpstream(up); e != nil {
+			return empty, e
+		}
+	}
 	s.Revision, s.Previous = n.id(), old.Previous
 	// Preserve the original selection format for the legacy core.
 	if core.Version != core.LegacyVersion {
@@ -176,8 +192,8 @@ func (d deployment) up(r request) (node, error) {
 		s.Previous = old.Revision
 	}
 	verify := func() error {
-		if r.autoSNI {
-			if err := d.verify(core.Version, n); err != nil {
+		if r.autoSNI || len(n.Upstreams) > 0 {
+			if err := d.verifyRoutes(core.Version, n); err != nil {
 				return fmt.Errorf("本机 REALITY 验证失败，%w", err)
 			}
 		}
@@ -255,6 +271,11 @@ func (d deployment) status(path string, jsonOutput bool, out io.Writer) error {
 	if e != nil {
 		return e
 	}
+	n, e := readNode(filepath.Dir(path), s.Revision)
+	if e != nil {
+		return e
+	}
+	routes := n.publicRoutes()
 	fw, e := d.fw.inspect(s.Zone, s.Port)
 	if e != nil {
 		return e
@@ -263,7 +284,8 @@ func (d deployment) status(path string, jsonOutput bool, out io.Writer) error {
 	if jsonOutput {
 		_, e = out.Write(asJSON(object{"version": s.version(), "bundled_version": core.Version, "revision": s.Revision, "previous_revision": s.Previous, "service": unitName,
 			"active": state.active, "enabled": state.enabled, "listening": listening, "port": s.Port, "zone": s.Zone,
-			"zone_active": fw.zoneActive, "runtime": fw.runtime, "permanent": fw.permanent, "external": "unverified"}))
+			"zone_active": fw.zoneActive, "runtime": fw.runtime, "permanent": fw.permanent, "external": "unverified",
+			"upstreams": routes}))
 	} else {
 		yes := func(v bool) string {
 			if v {
@@ -277,6 +299,9 @@ func (d deployment) status(path string, jsonOutput bool, out io.Writer) error {
 		if e == nil && s.version() != core.Version {
 			_, e = fmt.Fprintf(out, "内置核心 %s 可用，先用 plan 预览，再用 up --upgrade-core 迁移\n", core.Version)
 		}
+		if e == nil {
+			_, e = fmt.Fprintln(out, routes.description())
+		}
 	}
 	if e != nil {
 		return e
@@ -284,7 +309,7 @@ func (d deployment) status(path string, jsonOutput bool, out io.Writer) error {
 	return errors.Join(state.healthError(s.Port, listening), fw.check(s.Zone))
 }
 
-func export(path, format, out string) error {
+func export(path, format, out, route string) error {
 	s, e := load(path)
 	if e != nil {
 		return e
@@ -292,6 +317,14 @@ func export(path, format, out string) error {
 	n, e := readNode(filepath.Dir(path), s.Revision)
 	if e != nil {
 		return e
+	}
+	if route != "" {
+		if !slices.ContainsFunc(n.Upstreams, func(up upstream) bool { return up.Name == route }) {
+			return errors.New("当前修订没有该上游，请用 status 查看名称")
+		}
+		n = n.entry(route)
+	} else if format == "json" && len(n.Upstreams) > 1 {
+		return errors.New("多个落地时，请用 --upstream 名称 选择要导出 JSON 的线路")
 	}
 	b, e := n.render()
 	if e != nil {

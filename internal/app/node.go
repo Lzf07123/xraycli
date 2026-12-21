@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -27,15 +28,44 @@ type node struct {
 	Host, UUID, Private, ShortID string
 	Port                         int
 	SNI, Zone                    string
-	// Omit the default so existing node.json files keep their revision IDs.
+	// Older revisions used Tag as the entire name. Keep their JSON and URI
+	// byte-identical until the user explicitly edits the tags.
 	Tag string `json:",omitempty"`
+	// Each CLI tag is a single line and can contain spaces.
+	Tags      string     `json:",omitempty"`
+	Upstreams []upstream `json:",omitempty"`
 }
 
 func (n node) displayName() string {
 	if n.Tag != "" {
 		return n.Tag
 	}
-	return "xrayctl-" + n.Host
+	name := "xrayctl-" + n.Host
+	if n.Tags != "" {
+		name += "-" + strings.ReplaceAll(n.Tags, "\n", "-")
+	}
+	return name
+}
+
+func (n *node) appendTags(values []string) {
+	if len(values) == 0 {
+		return
+	}
+	var tags []string
+	if n.Tag != "" {
+		tags = []string{n.Tag}
+		n.Tag = ""
+	} else if n.Tags != "" {
+		tags = strings.Split(n.Tags, "\n")
+	}
+	for _, tag := range values {
+		if tag == "" {
+			tags = nil
+		} else if !slices.Contains(tags, tag) {
+			tags = append(tags, tag)
+		}
+	}
+	n.Tags = strings.Join(tags, "\n")
 }
 
 func address(s string) (string, error) {
@@ -58,10 +88,13 @@ func newIdentity() (node, error) {
 	if _, e = rand.Read(b[:]); e != nil {
 		return node{}, e
 	}
+	return node{UUID: formatUUID(b[:]), Private: base64.RawURLEncoding.EncodeToString(key.Bytes()), ShortID: hex.EncodeToString(b[16:])}, nil
+}
+
+func formatUUID(b []byte) string {
 	b[6] = b[6]&15 | 64
 	b[8] = b[8]&63 | 128
-	uuid := fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:16])
-	return node{UUID: uuid, Private: base64.RawURLEncoding.EncodeToString(key.Bytes()), ShortID: hex.EncodeToString(b[16:])}, nil
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
 type object = map[string]any
@@ -75,6 +108,23 @@ func asJSON(v any) []byte {
 	return append(b, '\n')
 }
 
+func stream(settings object) object {
+	return object{"network": "raw", "security": "reality", "realitySettings": settings}
+}
+
+func (up upstream) outbound() object {
+	return object{
+		"protocol": "vless", "settings": object{"address": up.Host, "port": up.Port, "id": up.UUID, "flow": flow, "encryption": "none"},
+		"streamSettings": stream(object{"serverName": up.SNI, "password": up.Public, "shortId": up.ShortID, "fingerprint": "chrome"}),
+	}
+}
+
+func (n node) link(public string) string {
+	params := url.Values{"security": {"reality"}, "encryption": {"none"}, "type": {"tcp"}, "flow": {flow}, "sni": {n.SNI}, "fp": {"chrome"}, "pbk": {public}, "sid": {n.ShortID}}
+	u := url.URL{Scheme: "vless", User: url.User(n.UUID), Host: net.JoinHostPort(n.Host, strconv.Itoa(n.Port)), RawQuery: params.Encode(), Fragment: n.displayName()}
+	return u.String() + "\n"
+}
+
 func (n node) render() (bundle, error) {
 	raw, err := base64.RawURLEncoding.DecodeString(n.Private)
 	if err != nil {
@@ -85,24 +135,57 @@ func (n node) render() (bundle, error) {
 		return bundle{}, errors.New("密钥长度无效")
 	}
 	public := base64.RawURLEncoding.EncodeToString(key.PublicKey().Bytes())
-	stream := func(settings object) object {
-		return object{"network": "raw", "security": "reality", "realitySettings": settings}
-	}
 	log := object{"loglevel": "warning", "access": "none"}
-	server := object{"log": log, "inbounds": []object{{
+	server := object{"log": log}
+	var users, outbounds []object
+	var links strings.Builder
+	entry := n
+	if len(n.Upstreams) == 0 {
+		users = []object{{"id": n.UUID, "flow": flow}}
+		outbounds = []object{{"protocol": "freedom"}}
+		links.WriteString(n.link(public))
+	} else {
+		if err := n.checkRoutes(); err != nil {
+			return bundle{}, err
+		}
+		// The first outbound handles unmatched traffic. Never let it select
+		// another user's exit or the local network.
+		outbounds = []object{{"protocol": "blackhole"}}
+		var rules []object
+		for i, up := range n.Upstreams {
+			if up.Public == public {
+				return bundle{}, errors.New("上游使用了当前入口的 REALITY 公钥")
+			}
+			c := n.entry(up.Name)
+			if i == 0 {
+				entry = c
+			}
+			tag := "exit-" + strconv.Itoa(i+1)
+			email := tag + "@xrayctl.local"
+			users = append(users, object{"id": c.UUID, "flow": flow, "email": email})
+			outbound := up.outbound()
+			outbound["tag"] = tag
+			outbounds = append(outbounds, outbound)
+			rules = append(rules, object{"user": []string{email}, "outboundTag": tag})
+			links.WriteString(c.link(public))
+		}
+		server["routing"] = object{"rules": rules}
+	}
+	server["outbounds"] = outbounds
+	server["inbounds"] = []object{{
 		"listen": "0.0.0.0", "port": n.Port, "protocol": "vless",
-		"settings":       object{"users": []object{{"id": n.UUID, "flow": flow}}, "decryption": "none"},
+		"settings":       object{"users": users, "decryption": "none"},
 		"streamSettings": stream(object{"target": n.SNI + ":443", "serverNames": []string{n.SNI}, "privateKey": n.Private, "shortIds": []string{n.ShortID}}),
-	}}, "outbounds": []object{{"protocol": "freedom"}}}
+	}}
+	remote := upstream{Host: entry.Host, Port: entry.Port, UUID: entry.UUID, SNI: entry.SNI, Public: public, ShortID: entry.ShortID}
 	client := object{"log": log, "inbounds": []object{{
 		"listen": "127.0.0.1", "port": 10808, "protocol": "socks", "settings": object{"udp": true},
-	}}, "outbounds": []object{{
-		"protocol": "vless", "settings": object{"address": n.Host, "port": n.Port, "id": n.UUID, "flow": flow, "encryption": "none"},
-		"streamSettings": stream(object{"serverName": n.SNI, "password": public, "shortId": n.ShortID, "fingerprint": "chrome"}),
-	}}}
-	params := url.Values{"security": {"reality"}, "encryption": {"none"}, "type": {"tcp"}, "flow": {flow}, "sni": {n.SNI}, "fp": {"chrome"}, "pbk": {public}, "sid": {n.ShortID}}
-	u := url.URL{Scheme: "vless", User: url.User(n.UUID), Host: net.JoinHostPort(n.Host, strconv.Itoa(n.Port)), RawQuery: params.Encode(), Fragment: n.displayName()}
-	return bundle{asJSON(server), asJSON(client), []byte(u.String() + "\n")}, nil
+	}}, "outbounds": []object{remote.outbound()}}
+	b := bundle{asJSON(server), asJSON(client), []byte(links.String())}
+	if len(b.uri) > maxStateFileSize || len(b.server) > maxStateFileSize || len(asJSON(n)) > maxStateFileSize {
+		return bundle{}, errors.New("修订文件超过 64 KiB，请减少标签或上游数量")
+	}
+	return b, nil
 }
 
 var revisionID = regexp.MustCompile("^[0-9a-f]{64}$")

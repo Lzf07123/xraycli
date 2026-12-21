@@ -38,14 +38,16 @@ func (s selection) version() string {
 	return s.CoreVersion
 }
 
+const maxStateFileSize = 64 << 10
+
 func readSmall(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
-	b, err := io.ReadAll(io.LimitReader(f, 65537))
-	if len(b) > 65536 {
+	b, err := io.ReadAll(io.LimitReader(f, maxStateFileSize+1))
+	if len(b) > maxStateFileSize {
 		return "", errors.New("文件超过 64 KiB")
 	}
 	return string(b), err

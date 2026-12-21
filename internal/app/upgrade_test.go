@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -63,7 +64,7 @@ func TestCoreUpgradeIsExplicitAndPreservesRevision(t *testing.T) {
 		t.Fatal("unexpected upgrade preview", p)
 	}
 	r.upgradeCore = true
-	if got := deployForTest(t, d, r); got != previous {
+	if got := deployForTest(t, d, r); !reflect.DeepEqual(got, previous) {
 		t.Fatal("core upgrade changed identity or connection settings")
 	}
 	current, err := load(r.path)

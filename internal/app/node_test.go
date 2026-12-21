@@ -13,10 +13,12 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -55,7 +57,7 @@ func TestLinkAndRevision(t *testing.T) {
 	if u.Scheme != "vless" || u.User.Username() != n.UUID || u.Hostname() != n.Host || u.Port() != "51983" {
 		t.Fatal("authority")
 	}
-	if u.Fragment != "xrayctl-"+n.Host || bytes.Contains(asJSON(n), []byte(`"Tag"`)) {
+	if u.Fragment != "xrayctl-"+n.Host || bytes.Contains(asJSON(n), []byte(`"Tag"`)) || bytes.Contains(asJSON(n), []byte(`"Tags"`)) {
 		t.Fatal("default link name or existing revision format changed")
 	}
 	for k, v := range map[string]string{"pbk": public, "sni": n.SNI, "sid": n.ShortID, "fp": "chrome", "type": "tcp", "flow": flow, "security": "reality", "encryption": "none"} {
@@ -68,11 +70,81 @@ func TestLinkAndRevision(t *testing.T) {
 		t.Fatal(e)
 	}
 	got, e := readNode(dir, n.id())
-	if e != nil || got != n {
+	if e != nil || !reflect.DeepEqual(got, n) {
 		t.Fatal("revision")
 	}
 	if _, e = readNode(dir, "../evil"); e == nil {
 		t.Fatal("untrusted path")
+	}
+	legacy := n
+	legacy.Tag = "香港"
+	previous, err := legacy.render()
+	if err != nil || legacy.displayName() != "香港" || bytes.Contains(asJSON(legacy), []byte(`"Tags"`)) {
+		t.Fatal("legacy link or revision format changed", err)
+	}
+	if err = storeNode(dir, legacy, previous); err != nil {
+		t.Fatal(err)
+	}
+	updated := legacy
+	updated.appendTags([]string{"01", "香港", "01"})
+	if updated.displayName() != "xrayctl-"+n.Host+"-香港-01" || updated.id() == legacy.id() {
+		t.Fatal("legacy tag was overwritten or duplicated")
+	}
+	next, err := updated.render()
+	if err != nil || !bytes.Equal(next.server, previous.server) || !bytes.Equal(next.client, previous.client) {
+		t.Fatal("adding tags changed connection settings", err)
+	}
+	if err = verifyRevision(dir, legacy.id(), false); err != nil {
+		t.Fatal("legacy revision can no longer be verified", err)
+	}
+}
+
+func TestUpstreamInput(t *testing.T) {
+	n := testNode(t)
+	b, err := n.render()
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := strings.TrimSpace(string(b.uri))
+	up, err := parseUpstream(link)
+	if err != nil || up.Host != n.Host || up.UUID != n.UUID || up.SNI != n.SNI || up.ShortID != n.ShortID {
+		t.Fatal("cannot import xrayctl link", err)
+	}
+	for _, invalid := range []string{
+		link + "\n" + link, link + "%zz", strings.Replace(link, "tcp", "ws", 1),
+		strings.Replace(link, "sid=", "sid=00&sid=", 1), strings.Replace(link, "pbk=", "pbk=%0a", 1),
+		strings.Replace(link, n.UUID, "invalid", 1), strings.Replace(link, n.Host, "127.0.0.1", 1),
+	} {
+		if _, err := parseUpstream(invalid); err == nil || strings.Contains(err.Error(), n.UUID) {
+			t.Fatal("bad link accepted or disclosed in error")
+		}
+	}
+	file := filepath.Join(t.TempDir(), "exit.uri")
+	if err := os.WriteFile(file, b.uri, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadUpstreams([]string{"one=" + file, "two=" + file}); err == nil {
+		t.Fatal("duplicate upstream accepted")
+	}
+	if err := os.Symlink(file, file+".link"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadUpstreams([]string{file + ".link"}); err == nil {
+		t.Fatal("symlink accepted")
+	}
+	if err := os.Chmod(file, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadUpstreams([]string{file}); err == nil {
+		t.Fatal("unprotected file accepted")
+	}
+	up.Name = defaultRoute
+	n.Upstreams = []upstream{up}
+	if _, err := n.render(); err == nil {
+		t.Fatal("self route accepted")
+	}
+	if err := Run([]string{"up", "--clear-upstream", "--upstream-file", file}, nil); err == nil || !strings.Contains(err.Error(), "互斥") {
+		t.Fatal("conflicting options accepted")
 	}
 }
 func tcpPort(t *testing.T) int {
@@ -102,6 +174,25 @@ func runTestCore(t *testing.T, exe string, v object, port int) {
 	}
 	t.Fatal("core did not start")
 }
+
+// Keep real Xray fixtures on loopback. Each freedom exit can reach only
+// the TLS endpoint assigned to it. Relay routes are tested as rendered.
+func runLocalNode(t *testing.T, exe string, b bundle, port int, dst netip.AddrPort) {
+	t.Helper()
+	var server object
+	if err := json.Unmarshal(b.server, &server); err != nil {
+		t.Fatal(err)
+	}
+	in := server["inbounds"].([]any)[0].(object)
+	in["listen"] = "127.0.0.1"
+	in["streamSettings"].(object)["realitySettings"].(object)["target"] = dst.String()
+	out := server["outbounds"].([]any)[0].(object)
+	if out["protocol"] == "freedom" {
+		out["settings"] = object{"finalRules": []object{{"action": "allow", "ip": []string{"127.0.0.1/32"}, "port": dst.Port()}}}
+	}
+	runTestCore(t, exe, server, port)
+}
+
 func TestRealXray(t *testing.T) {
 	exe := os.Getenv("XRAY_TEST_EXE")
 	if exe == "" {
@@ -125,14 +216,12 @@ func TestRealXray(t *testing.T) {
 	endpoint.Config.ErrorLog = log.New(io.Discard, "", 0)
 	endpoint.StartTLS()
 	defer endpoint.Close()
-	var server, client object
-	json.Unmarshal(b.server, &server)
-	json.Unmarshal(b.client, &client)
-	inbound := server["inbounds"].([]any)[0].(object)
-	inbound["listen"] = "127.0.0.1"
-	inbound["streamSettings"].(object)["realitySettings"].(object)["target"] = endpoint.Listener.Addr().String()
-	server["outbounds"].([]any)[0].(object)["settings"] = object{"finalRules": []object{{"action": "allow", "ip": []string{"127.0.0.1/32"}, "port": endpoint.Listener.Addr().(*net.TCPAddr).Port}}}
-	runTestCore(t, exe, server, n.Port)
+	dst := endpoint.Listener.Addr().(*net.TCPAddr).AddrPort()
+	runLocalNode(t, exe, b, n.Port, dst)
+	var client object
+	if err := json.Unmarshal(b.client, &client); err != nil {
+		t.Fatal(err)
+	}
 	// Rebuild the entire outbound using only the share link, independent of
 	// the generated client configuration that was checked above.
 	link, e := url.Parse(strings.TrimSpace(string(b.uri)))
@@ -170,15 +259,69 @@ func TestRealXray(t *testing.T) {
 	if runtime.GOOS == "linux" {
 		roots := x509.NewCertPool()
 		roots.AddCert(endpoint.Certificate())
-		dst := endpoint.Listener.Addr().(*net.TCPAddr).AddrPort()
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		if err := verifyTransport(ctx, exe, n, dst, roots); err != nil {
 			t.Fatal("local REALITY verification", err)
 		}
-		n.ShortID = "00"
-		if err := verifyTransport(ctx, exe, n, dst, roots); err == nil {
+		bad := n
+		bad.ShortID = "00"
+		if err := verifyTransport(ctx, exe, bad, dst, roots); err == nil {
 			t.Fatal("REALITY fallback incorrectly counted as success")
 		}
+		t.Run("relay", func(t *testing.T) {
+			other := httptest.NewUnstartedServer(endpoint.Config.Handler)
+			other.EnableHTTP2 = true
+			other.Config.ErrorLog = log.New(io.Discard, "", 0)
+			other.StartTLS()
+			defer other.Close()
+			roots.AddCert(other.Certificate())
+			targets := []netip.AddrPort{dst, other.Listener.Addr().(*net.TCPAddr).AddrPort()}
+			second := testNode(t)
+			second.SNI, second.Port = n.SNI, tcpPort(t)
+			relay := testNode(t)
+			relay.Host, relay.SNI = n.Host, n.SNI
+			for i, exit := range []node{n, second} {
+				// Import with a valid external host, then restrict the fixture to loopback.
+				exit.Host = "exit.example.com"
+				config, err := exit.render()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if i == 1 {
+					runLocalNode(t, exe, config, exit.Port, targets[i])
+				}
+				up, err := parseUpstream(strings.TrimSpace(string(config.uri)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				up.Host, up.Name = n.Host, fmt.Sprintf("exit%d", i)
+				relay.Upstreams = append(relay.Upstreams, up)
+			}
+			relay.Port = tcpPort(t)
+			config, err := relay.render()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := verifyConfigs(exe, config); err != nil {
+				t.Fatal(err)
+			}
+			runLocalNode(t, exe, config, relay.Port, dst)
+			for i, up := range relay.Upstreams {
+				entry := relay.entry(up.Name)
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				err := verifyTransport(ctx, exe, entry, targets[i], roots)
+				cancel()
+				if err != nil {
+					t.Fatalf("route %d: %v", i, err)
+				}
+				ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+				err = verifyTransport(ctx, exe, entry, targets[1-i], roots)
+				cancel()
+				if err == nil {
+					t.Fatalf("route %d reached the other exit's target", i)
+				}
+			}
+		})
 	}
 }

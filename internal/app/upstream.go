@@ -1,0 +1,159 @@
+package app
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/url"
+	"os"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"xrayctl/internal/probe"
+)
+
+// Store only the connection parameters, never the source file or its fragment.
+type upstream struct {
+	Name, Host                 string
+	Port                       int
+	UUID, SNI, Public, ShortID string
+}
+
+const defaultRoute = "default"
+
+var routeName = regexp.MustCompile(`^[\p{L}\p{N}][\p{L}\p{N}_.-]{0,63}$`)
+var uuidPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+func readUpstream(path string) (string, error) {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || (os.Geteuid() == 0 && !rootOwned(info)) {
+		return "", errors.New("上游链接须存放在仅所有者可读写的普通文件中，请检查路径、所有者和权限")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", errors.New("无法打开上游链接文件")
+	}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil || !os.SameFile(info, opened) {
+		return "", errors.New("上游链接文件已变化")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxStateFileSize+1))
+	if err != nil || len(data) > maxStateFileSize {
+		return "", errors.New("上游链接文件读取失败或超过 64 KiB")
+	}
+	return strings.TrimSpace(string(data)), nil
+}
+
+func parseUpstream(link string) (upstream, error) {
+	var empty upstream
+	// net/url errors can contain the entire bearer credential.
+	u, err := url.Parse(link)
+	if err != nil || u.Scheme != "vless" || u.User == nil || u.Path != "" || strings.ContainsAny(link, "\r\n") {
+		return empty, errors.New("文件应只包含一条 xrayctl 导出的 VLESS 链接")
+	}
+	host, err := address(u.Hostname())
+	port, portErr := strconv.Atoi(u.Port())
+	if err != nil || portErr != nil || port < 1 || port > 65535 {
+		return empty, errors.New("上游地址或端口无效")
+	}
+	id := strings.ToLower(u.User.Username())
+	if _, hasPassword := u.User.Password(); hasPassword || !uuidPattern.MatchString(id) {
+		return empty, errors.New("上游用户标识无效")
+	}
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil || len(q) != 8 || q.Get("security") != "reality" || q.Get("flow") != flow ||
+		q.Get("encryption") != "none" || q.Get("type") != "tcp" || q.Get("fp") != "chrome" {
+		return empty, errors.New("上游仅支持 xrayctl 的 VLESS + REALITY + Vision TCP 配置")
+	}
+	for _, values := range q {
+		if len(values) != 1 {
+			return empty, errors.New("上游链接包含重复参数")
+		}
+	}
+	sni := strings.ToLower(q.Get("sni"))
+	names, err := probe.Domains(sni)
+	if err != nil || len(names) != 1 || names[0] != sni {
+		return empty, errors.New("上游 SNI 无效")
+	}
+	key, err := base64.RawURLEncoding.Strict().DecodeString(q.Get("pbk"))
+	sid, sidErr := hex.DecodeString(q.Get("sid"))
+	if err != nil || len(key) != 32 || base64.RawURLEncoding.EncodeToString(key) != q.Get("pbk") || sidErr != nil || len(sid) != 8 {
+		return empty, errors.New("上游 REALITY 公钥或 short ID 无效")
+	}
+	return upstream{Host: host, Port: port, UUID: id, SNI: sni, Public: q.Get("pbk"), ShortID: hex.EncodeToString(sid)}, nil
+}
+
+func loadUpstreams(files []string) ([]upstream, error) {
+	var routes []upstream
+	for i, spec := range files {
+		name, path, named := strings.Cut(spec, "=")
+		if !named {
+			name, path = defaultRoute, spec
+		}
+		if !routeName.MatchString(name) || path == "" {
+			return nil, errors.New("--upstream-file 使用 [名称=]路径，名称限 1–64 个字母、数字、点、下划线或连字符，以字母或数字开头")
+		}
+		link, err := readUpstream(path)
+		if err != nil {
+			return nil, fmt.Errorf("第 %d 个上游，%w", i+1, err)
+		}
+		up, err := parseUpstream(link)
+		if err != nil {
+			return nil, fmt.Errorf("第 %d 个上游，%w", i+1, err)
+		}
+		up.Name = name
+		for _, prev := range routes {
+			if prev.Name == name {
+				return nil, errors.New("上游名称重复，多个落地请用不同的 名称=路径")
+			}
+			if prev.Host == up.Host && prev.Port == up.Port && prev.UUID == up.UUID {
+				return nil, errors.New("重复的上游节点")
+			}
+		}
+		routes = append(routes, up)
+	}
+	slices.SortFunc(routes, func(a, b upstream) int { return strings.Compare(a.Name, b.Name) })
+	return routes, nil
+}
+
+// A route's entry credential is independent of the exit and argument order.
+// The default route keeps the pre-relay credential and display name.
+func (n node) entry(name string) node {
+	n.Upstreams = nil
+	if name != defaultRoute {
+		mac := hmac.New(sha256.New, []byte(n.Private))
+		mac.Write([]byte("xrayctl/entry/" + name))
+		n.UUID = formatUUID(mac.Sum(nil))
+		n.Tag = n.displayName() + "-" + name
+	}
+	return n
+}
+
+func (n node) checkRoutes() error {
+	for _, up := range n.Upstreams {
+		if up.Host == n.Host && up.Port == n.Port || up.UUID == n.UUID {
+			return errors.New("上游不能指向当前入口")
+		}
+	}
+	return nil
+}
+
+func probeUpstream(up upstream) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", net.JoinHostPort(up.Host, strconv.Itoa(up.Port)))
+	if err != nil {
+		return fmt.Errorf("上游 %s TCP 连接失败，%w", up.Name, err)
+	}
+	return conn.Close()
+}

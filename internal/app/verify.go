@@ -94,6 +94,18 @@ func verifyTransport(ctx context.Context, exe string, n node, dst netip.AddrPort
 	}
 }
 
+func (d deployment) verifyRoutes(version string, n node) error {
+	if len(n.Upstreams) == 0 {
+		return d.verify(version, n)
+	}
+	for _, up := range n.Upstreams {
+		if err := d.verify(version, n.entry(up.Name)); err != nil {
+			return fmt.Errorf("上游 %s 验证失败，%w", up.Name, err)
+		}
+	}
+	return nil
+}
+
 func (d deployment) verifyCurrent(path string) error {
 	unlock, err := begin(path, false)
 	if err != nil {
@@ -119,5 +131,5 @@ func (d deployment) verifyCurrent(path string) error {
 	if err != nil {
 		return err
 	}
-	return d.verify(s.version(), n)
+	return d.verifyRoutes(s.version(), n)
 }

@@ -21,13 +21,14 @@ import (
 const help = "xrayctl v0.8 · RHEL 系 VLESS + REALITY + Vision\n" +
 	"  up --host 节点地址 --sni-file domains.txt     按需启动 firewalld，部署节点并生成链接\n" +
 	"  up --host 节点地址 --auto-sni                 从授权资产优选，提交前验证本机 REALITY 连接\n" +
-	"  up --tag 显示名                               设置 VLESS 链接的节点名称，传空字符串恢复默认\n" +
+	"  up --tag 标签                                 在默认节点名后用连字符追加标签，传空字符串清空标签\n" +
+	"  up --upstream-file [名称=]文件                设置中转，重复传入全部落地，--clear-upstream 恢复直连\n" +
 	"  sni list | best | check                       列出候选、推荐站点或检查当前 SNI\n" +
-	"  verify                                        经本机节点验证 REALITY 和目标 TLS 握手\n" +
+	"  verify                                        经本机节点逐条验证 REALITY 和目标 TLS 握手\n" +
 	"  plan [--json]                                 预览配置、服务与规则变更\n" +
 	"  up --upgrade-core                             迁移到内置核心版本\n" +
 	"  status [--json=false]                          检查服务、活动区域与防火墙规则\n" +
-	"  export [--format uri|json] [--out 文件]       导出当前客户端凭据\n" +
+	"  export [--format uri|json] [--upstream 名称]  导出入口凭据，可用 --out 文件 保存\n" +
 	"  rollback [--revision 修订号] [--dry-run]       回到指定修订，省略时切换到上一修订\n" +
 	"  recover [--apply]                              预览或恢复中断的变更\n" +
 	"  uninstall [--apply]                            预览或移除托管服务与规则，保留修订\n" +
@@ -43,7 +44,7 @@ func (r *request) setTag(tag string) error {
 	if utf8.RuneCountInString(tag) > 128 {
 		return errors.New("节点标签最多 128 个字符")
 	}
-	r.tag = &tag
+	r.tags = append(r.tags, tag)
 	return nil
 }
 
@@ -94,7 +95,7 @@ func Run(args []string, source core.Source) error {
 	fs := flag.NewFlagSet(action, flag.ContinueOnError)
 	var r request
 	var show, nonInteractive, jsonOutput, apply, all, removeCore bool
-	var format, out string
+	var format, out, route string
 	r.path = defaultState
 	switch action {
 	case "plan", "up", "select":
@@ -112,13 +113,18 @@ func Run(args []string, source core.Source) error {
 			fs.StringVar(&r.path, "state", defaultState, "由 root 管理的选参文件")
 		} else {
 			fs.StringVar(&r.host, "host", "", "客户端使用的服务器 IPv4 或域名，首次必填")
-			fs.Func("tag", "VLESS 链接的节点显示名，最多 128 个字符，省略则沿用，传空字符串恢复默认", r.setTag)
+			fs.Func("tag", "追加节点标签，可重复指定，按顺序去重并用连字符连接，每个最多 128 个字符，传空字符串清空标签", r.setTag)
+			fs.Func("upstream-file", "[名称=]上游链接文件，重复传入完整列表，省略名称使用 default 和原入口凭据", func(spec string) error {
+				r.upstreamFiles = append(r.upstreamFiles, spec)
+				return nil
+			})
+			fs.BoolVar(&r.clearUpstream, "clear-upstream", false, "移除全部上游，恢复直连")
 			fs.BoolVar(&r.autoSNI, "auto-sni", false, "从授权资产优选 SNI，正式部署时验证本机 REALITY 连接")
 			fs.StringVar(&r.sniDir, "sni-dir", "", "--auto-sni 的授权资产目录，默认 "+defaultSNIDir)
 		}
 	case "verify":
 		fs.Usage = func() {
-			fmt.Fprintln(fs.Output(), "xrayctl verify · 验证本机 REALITY 转发和目标 TLS 握手，不检查公网入口")
+			fmt.Fprintln(fs.Output(), "xrayctl verify · 逐条验证本机 REALITY 转发和目标 TLS 握手，不检查公网入口或出口 IP")
 		}
 	case "rollback":
 		r.rollback = true
@@ -144,6 +150,13 @@ func Run(args []string, source core.Source) error {
 			fs.StringVar(&r.path, "state", defaultState, "独立 select 使用的状态文件")
 		}
 	case "export":
+		fs.Func("upstream", "按名称导出单条线路，多落地导出 JSON 时必填", func(name string) error {
+			if route != "" || !routeName.MatchString(name) {
+				return errors.New("请指定一个有效的线路名称")
+			}
+			route = name
+			return nil
+		})
 		fs.StringVar(&format, "format", "uri", "uri 或 json")
 		fs.StringVar(&out, "out", "", "保存至新文件，默认输出至终端")
 	default:
@@ -168,6 +181,9 @@ func Run(args []string, source core.Source) error {
 	}
 	if fs.NArg() != 0 || r.path == "" {
 		return errors.New("参数无效，请使用子命令 -h 查看说明")
+	}
+	if len(r.upstreamFiles) != 0 && r.clearUpstream {
+		return errors.New("--upstream-file 与 --clear-upstream 互斥")
 	}
 	if r.autoSNI && r.target != "" {
 		return errors.New("--auto-sni 与 --target 互斥")
@@ -215,14 +231,15 @@ func Run(args []string, source core.Source) error {
 		}
 	}
 	d := deployment{
-		service:     systemService(),
-		fw:          firewallCLI,
-		probe:       probe.Check,
-		measure:     probe.Measure,
-		verify:      verifyReality,
-		install:     func(path string, before func() error) error { return ensureCore(path, source, before) },
-		discardCore: discardCore,
-		validate:    func(b bundle) error { return verifyConfigs(corePath, b) },
+		service:       systemService(),
+		fw:            firewallCLI,
+		probe:         probe.Check,
+		checkUpstream: probeUpstream,
+		measure:       probe.Measure,
+		verify:        verifyReality,
+		install:       func(path string, before func() error) error { return ensureCore(path, source, before) },
+		discardCore:   discardCore,
+		validate:      func(b bundle) error { return verifyConfigs(corePath, b) },
 	}
 	if path != defaultState {
 		d.service = service{}
@@ -232,7 +249,7 @@ func Run(args []string, source core.Source) error {
 		if e := d.verifyCurrent(path); e != nil {
 			return e
 		}
-		fmt.Println("本机 REALITY 转发和目标 TLS 1.3、HTTP/2 握手通过，公网入口未验证")
+		fmt.Println("全部线路的本机 REALITY 转发和目标 TLS 1.3、HTTP/2 握手通过，公网入口和出口 IP 未验证")
 		return nil
 	case "status":
 		return d.status(path, jsonOutput, os.Stdout)
@@ -243,7 +260,7 @@ func Run(args []string, source core.Source) error {
 	case "uninstall":
 		return d.uninstall(path, apply, removeCore)
 	case "export":
-		return export(path, format, out)
+		return export(path, format, out, route)
 	case "select":
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -270,10 +287,21 @@ func Run(args []string, source core.Source) error {
 	if r.autoSNI {
 		fmt.Println("SNI 三次握手及本机 REALITY 转发验证通过")
 	}
+	if len(n.Upstreams) > 0 {
+		fmt.Println(n.publicRoutes().description())
+		fmt.Printf("已验证 %d 条中转线路的本机转发，未核对出口 IP\n", len(n.Upstreams))
+	}
 	fmt.Printf("Xray %s · %s 已启动并启用开机启动\n入口 %s:%d/TCP · SNI %s · firewalld %s 运行时及永久规则已确认\n外网未验证，请确认云安全组和 NAT 允许该端口。\n", core.Version, unitName, n.Host, n.Port, n.SNI, n.Zone)
-	fmt.Printf("节点名称 %s\n客户端链接已保存至 %s，使用 export 查看。请勿公开分享。\n", n.displayName(), filepath.Join(filepath.Dir(path), "revisions", n.id(), "uri.txt"))
+	if len(n.Upstreams) == 0 {
+		fmt.Printf("节点名称 %s\n", n.displayName())
+	} else {
+		for _, route := range n.Upstreams {
+			fmt.Printf("线路 %s · 节点名称 %s\n", route.Name, n.entry(route.Name).displayName())
+		}
+	}
+	fmt.Printf("客户端链接已保存至 %s，使用 export 查看。请勿公开分享。\n", filepath.Join(filepath.Dir(path), "revisions", n.id(), "uri.txt"))
 	if show {
-		return export(path, "uri", "")
+		return export(path, "uri", "", "")
 	}
 	return nil
 }
