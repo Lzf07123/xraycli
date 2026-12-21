@@ -21,7 +21,7 @@ import (
 const help = "xrayctl v0.8 · RHEL 系 VLESS + REALITY + Vision\n" +
 	"  up --host 节点地址 --sni-file domains.txt     按需启动 firewalld，部署节点并生成链接\n" +
 	"  up --host 节点地址 --auto-sni                 从授权资产优选，提交前验证本机 REALITY 连接\n" +
-	"  up --tag 标签                                 在默认节点名后用连字符追加标签，传空字符串清空标签\n" +
+	"  up --tag 标签                                 追加入口 in 标签，传空字符串清空标签\n" +
 	"  up --upstream-file [名称=]文件                设置中转，重复传入全部落地，--clear-upstream 恢复直连\n" +
 	"  up --allow-direct | --no-direct               中转时启用或停用本机直出线路\n" +
 	"  sni list | best | check                       列出候选、推荐站点或检查当前 SNI\n" +
@@ -29,7 +29,7 @@ const help = "xrayctl v0.8 · RHEL 系 VLESS + REALITY + Vision\n" +
 	"  plan [--json]                                 预览配置、服务与规则变更\n" +
 	"  up --upgrade-core                             迁移到内置核心版本\n" +
 	"  status [--json=false]                          检查服务、活动区域与防火墙规则\n" +
-	"  export [--direct | --upstream 名称]           导出入口凭据，支持 --format uri|json 和 --out 文件\n" +
+	"  export [--direct | --upstream 名称]           导出入口凭据，支持 --format uri|stash|shadowrocket|substore|json 和 --out 文件\n" +
 	"  rollback [--revision 修订号] [--dry-run]       回到指定修订，省略时切换到上一修订\n" +
 	"  recover [--apply]                              预览或恢复中断的变更\n" +
 	"  uninstall [--apply]                            预览或移除托管服务与规则，保留修订\n" +
@@ -114,8 +114,8 @@ func Run(args []string, source core.Source) error {
 			fs.StringVar(&r.path, "state", defaultState, "由 root 管理的选参文件")
 		} else {
 			fs.StringVar(&r.host, "host", "", "客户端使用的服务器 IPv4 或域名，首次必填")
-			fs.Func("tag", "追加节点标签，可重复指定，按顺序去重并用连字符连接，每个最多 128 个字符，传空字符串清空标签", r.setTag)
-			fs.Func("upstream-file", "[名称=]上游链接文件，重复传入完整列表，省略名称使用 default 和原入口凭据，多线路显示 [中转·名称] 或 [直出]", func(spec string) error {
+			fs.Func("tag", "追加入口 in 标签，可重复指定，按顺序去重并用连字符连接，每个最多 128 个字符，传空字符串清空标签", r.setTag)
+			fs.Func("upstream-file", "[名称=]上游链接文件，名称用作出口 out 标签，重复传入完整列表，省略名称使用 default 和原入口凭据", func(spec string) error {
 				r.upstreamFiles = append(r.upstreamFiles, spec)
 				return nil
 			})
@@ -161,7 +161,7 @@ func Run(args []string, source core.Source) error {
 			route = name
 			return nil
 		})
-		fs.StringVar(&format, "format", "uri", "uri 或 json")
+		fs.StringVar(&format, "format", "uri", "uri 或 stash（带握手提示的链接）、shadowrocket（原始链接）、substore（两端共用源）、json（Xray 客户端）")
 		fs.StringVar(&out, "out", "", "保存至新文件，默认输出至终端")
 	default:
 		return errors.New(help)
@@ -304,10 +304,8 @@ func Run(args []string, source core.Source) error {
 		fmt.Println("SNI 三次握手及本机 REALITY 转发验证通过")
 	}
 	fmt.Printf("Xray %s · %s 已启动并启用开机启动\n入口 %s:%d/TCP · SNI %s · firewalld %s 运行时及永久规则已确认\n外网未验证，请确认云安全组和 NAT 允许该端口。\n", core.Version, unitName, n.Host, n.Port, n.SNI, n.Zone)
-	if len(n.Upstreams) == 0 {
-		fmt.Printf("节点名称 %s\n", n.displayName())
-	} else {
-		fmt.Println(n.routeSummary().description())
+	fmt.Println(n.routeSummary().description())
+	if len(n.Upstreams) != 0 {
 		fmt.Println("已逐条验证本机转发，未核对出口 IP")
 	}
 	fmt.Printf("客户端链接已保存至 %s，使用 export 查看。请勿公开分享。\n", filepath.Join(filepath.Dir(path), "revisions", n.id(), "uri.txt"))

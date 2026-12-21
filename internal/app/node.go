@@ -29,8 +29,8 @@ type node struct {
 	Host, UUID, Private, ShortID string
 	Port                         int
 	SNI, Zone                    string
-	// Older revisions used Tag as the entire name. Keep their JSON and URI
-	// byte-identical until the user explicitly edits the tags.
+	// Older revisions stored a complete name here. A selected entry also
+	// uses Tag to keep its resolved label after dropping the route list.
 	Tag string `json:",omitempty"`
 	// Each CLI tag is a single line and can contain spaces.
 	Tags        string     `json:",omitempty"`
@@ -42,15 +42,32 @@ type node struct {
 	// Older revisions must still reproduce their original uri.txt byte for byte.
 	RouteLabels bool `json:",omitempty"`
 	MLKEMHint   bool `json:",omitempty"`
+	InOutLabels bool `json:",omitempty"`
+}
+
+func (n *node) useCurrentLinkFormat() {
+	n.RouteLabels = false
+	n.InOutLabels = true
+	n.MLKEMHint = true
 }
 
 func (n node) displayName() string {
+	tags := strings.ReplaceAll(n.Tags, "\n", "-")
+	if n.InOutLabels {
+		if n.Tag != "" {
+			tags = n.Tag
+		}
+		if tags == "" {
+			tags = defaultRoute
+		}
+		return "xrayctl-in-" + tags
+	}
 	if n.Tag != "" {
 		return n.Tag
 	}
 	name := "xrayctl-" + n.Host
-	if n.Tags != "" {
-		name += "-" + strings.ReplaceAll(n.Tags, "\n", "-")
+	if tags != "" {
+		name += "-" + tags
 	}
 	return name
 }
@@ -136,16 +153,54 @@ func (n node) link(public string) string {
 	return u.String() + "\n"
 }
 
-func (n node) render() (bundle, error) {
+func (n node) publicKey() (string, error) {
 	raw, err := base64.RawURLEncoding.DecodeString(n.Private)
 	if err != nil {
-		return bundle{}, errors.New("密钥格式无效")
+		return "", errors.New("密钥格式无效")
 	}
 	key, err := ecdh.X25519().NewPrivateKey(raw)
 	if err != nil {
-		return bundle{}, errors.New("密钥长度无效")
+		return "", errors.New("密钥长度无效")
 	}
-	public := base64.RawURLEncoding.EncodeToString(key.PublicKey().Bytes())
+	return base64.RawURLEncoding.EncodeToString(key.PublicKey().Bytes()), nil
+}
+
+// Sub-Store filters supported[targetPlatform] before converting the proxy.
+// Include all accepted spellings of the two targets. Each pair uses one UUID.
+func (n node) subStoreSource() ([]byte, error) {
+	public, err := n.publicKey()
+	if err != nil {
+		return nil, err
+	}
+	var proxies []object
+	add := func(c node) {
+		appendProxy := func(reality, exclude object) {
+			proxies = append(proxies, object{
+				"name": c.displayName(), "type": "vless", "server": c.Host, "port": c.Port,
+				"uuid": c.UUID, "flow": flow, "network": "tcp", "udp": true, "packet-encoding": "xudp",
+				"tls": true, "sni": c.SNI, "client-fingerprint": "chrome", "skip-cert-verify": false,
+				"reality-opts": reality, "supported": exclude,
+			})
+		}
+		appendProxy(object{"public-key": public, "short-id": c.ShortID, mlkemParam: true},
+			object{"ShadowRocket": false, "Shadowrocket": false, "shadowrocket": false})
+		appendProxy(object{"public-key": public, "short-id": c.ShortID},
+			object{"Stash": false, "stash": false})
+	}
+	for _, up := range n.Upstreams {
+		add(n.entry(up.Name))
+	}
+	if len(n.Upstreams) == 0 || n.AllowDirect {
+		add(n.entry(directRoute))
+	}
+	return asJSON(object{"proxies": proxies}), nil
+}
+
+func (n node) render() (bundle, error) {
+	public, err := n.publicKey()
+	if err != nil {
+		return bundle{}, err
+	}
 	log := object{"loglevel": "warning", "access": "none"}
 	server := object{"log": log}
 	var users, outbounds []object
@@ -154,7 +209,7 @@ func (n node) render() (bundle, error) {
 	if len(n.Upstreams) == 0 {
 		users = []object{{"id": n.UUID, "flow": flow}}
 		outbounds = []object{{"protocol": "freedom"}}
-		links.WriteString(n.link(public))
+		links.WriteString(n.entry(directRoute).link(public))
 	} else {
 		if err := n.checkRoutes(); err != nil {
 			return bundle{}, err

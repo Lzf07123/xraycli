@@ -31,7 +31,7 @@ func (n node) routeSummary() routeSummary {
 	for _, up := range n.Upstreams {
 		routes.Upstreams = append(routes.Upstreams, routeEndpoint{up.Name, up.Host, up.Port, n.routeDisplayName(up.Name)})
 	}
-	if n.AllowDirect {
+	if n.AllowDirect || len(n.Upstreams) == 0 {
 		routes.DirectDisplayName = n.routeDisplayName(directRoute)
 	}
 	return routes
@@ -39,7 +39,7 @@ func (n node) routeSummary() routeSummary {
 
 func (routes routeSummary) description() string {
 	if len(routes.Upstreams) == 0 {
-		return "出站 · 直连"
+		return "出站 · 直连 · 节点名称 " + routes.DirectDisplayName
 	}
 	var lines []string
 	for _, route := range routes.Upstreams {

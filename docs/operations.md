@@ -43,7 +43,7 @@ sudo /usr/local/bin/xrayctl rollback --dry-run --json
 | `before`、`after` | 地址、端口、SNI、区域、核心版本和入口基础名称 `tag`。首次选参前 `before` 为 `null`。只有独立选参记录时，原值不含地址、版本和显示名 |
 | `before.upstreams`、`after.upstreams` | 每项含线路名称 `name`、客户端显示名 `display_name`、上游地址 `host` 和端口 `port`。空数组表示直连，仅选参时原值为 `null` |
 | `before.direct`、`after.direct` | `off` 表示仅中转，`original` 表示原入口链接直出，`separate` 表示使用独立直出链接。仅选参时省略 |
-| `before.direct_display_name`、`after.direct_display_name` | 中转与本机直出同时启用时的直出链接显示名 |
+| `before.direct_display_name`、`after.direct_display_name` | 启用本机直出时的直出链接显示名，含纯直连 |
 | `before.mlkem_hint`、`after.mlkem_hint` | 为 `true` 时，修订中的 `uri.txt` 包含 `support-x25519mlkem768=true`。旧修订省略此字段 |
 | `changed` | 是否计划更改修订、服务、开机自启或端口规则。已有部署时，`before.revision` 和 `after.revision` 给出当前与目标修订编号。首次部署前尚未生成身份，预览不提供目标编号 |
 | `service`、`enable` | `start` 表示启动，`restart` 表示重启，`keep` 表示保持运行。`enable` 表示是否需要启用开机启动 |
@@ -90,7 +90,15 @@ sudo /usr/local/bin/xrayctl export --format json --out ./client.json
 
 默认导出 `vless://` 链接，复制后在支持 VLESS、REALITY 和 Vision 的客户端中从剪贴板导入。客户端 JSON 为客户端本机提供 `127.0.0.1:10808` 的 SOCKS 入口。
 
-**Stash 与 Sub-Store**　新版 `export` 为每条链接添加 `support-x25519mlkem768=true`。已有部署可直接重新导出，替换 Sub-Store 中的源链接并刷新 Stash 订阅，无需运行 `up`。检查各节点的 `reality-opts` 下是否保留了 `support-x25519mlkem768: true`。旧修订的 `uri.txt` 保持原样，回滚后也请用 `export` 获取新链接。
+**小火箭和 Stash**　升级 xrayctl 后可直接重新导出，无需运行 `up`。以下格式只影响导出文件，保留入口凭据和路由。
+
+| 导出命令 | 用途 |
+| --- | --- |
+| `xrayctl export --format shadowrocket` | 小火箭直接导入。沿用旧版 VLESS 参数，省略 `support-x25519mlkem768` |
+| `xrayctl export --format stash` | 与默认 `uri` 相同，链接带 `support-x25519mlkem768=true` |
+| `xrayctl export --format substore --out ./nodes.json` | 供这两个客户端共用的 Sub-Store 本地订阅源。将文件全文替换到源内容中，保留原有的两个订阅地址并刷新，无需脚本 |
+
+共用源包含每条线路的两份同名配置。[Sub-Store 按目标过滤](https://github.com/sub-store-org/Sub-Store/blob/master/backend/src/core/proxy-utils/index.js)后，`target=Stash` 的 `reality-opts` 带握手提示，`target=ShadowRocket` 省略该字段。源预览可能提示重名，保留两份，避免在过滤前去重或启用 `includeUnsupportedProxy`。每个目标最终应只看到每条线路一次。如果转换器未按目标过滤，使用对应客户端的链接直接导入。
 
 - **链接和 JSON 都是访问凭据。** 避免写入日志、工单或公共终端。导出不包含服务器私钥。
 - `--out` 创建权限为 `0600` 的新文件，拒绝覆盖已有文件。自动化请使用该方式。
@@ -104,9 +112,9 @@ sudo /usr/local/bin/xrayctl export --format json --out ./client.json
 
 **同时保留入口直出**　首次添加上游时加 `--allow-direct`，已有中转可单独运行 `plan --allow-direct` 和 `up --allow-direct`。用 `up --no-direct` 仅停用直出，至少要保留一个上游。两个开关互斥，省略时保持原设置。直出与中转共用入口端口，只有选用直出链接的客户端才从本机出站。
 
-**客户端名称**　有两条及以上线路时，入口名称和标签后会加上 `[中转·线路名]` 或 `[直出]`。例如 `--tag 香港 --upstream-file 台湾=tw --allow-direct` 对应 `xrayctl-入口地址-香港 [中转·台湾]` 和 `xrayctl-入口地址-香港 [直出]`。只写 `--upstream-file tw` 时，`tw` 是文件路径，中转后缀为 `[中转·default]`。单线路沿用原命名规则。
+**客户端名称**　统一使用 `xrayctl-in-入口标签-out-出口名称`，显示名不自动包含入口地址。使用 `--tag 香港 --upstream-file 台湾=tw --allow-direct` 时，中转为 `xrayctl-in-香港-out-台湾`，直出为 `xrayctl-in-香港-out-直出`。未设入口标签或仅写 `--upstream-file tw` 时，相应位置使用 `default`。建议给不同入口设置不同标签。若上游恰好取名为“直出”，其中转出口显示为“中转·直出”。
 
-已有多线路节点升级后，用 `plan` 预览，再用 `up` 应用新名称，无需重新指定上游。仅更新显示名会保留原凭据，健康服务无需重启。重新导入 `export` 的链接即可在客户端看到新名称。回滚会恢复对应修订的命名方式。
+从旧修订执行 `export` 或 `--show-uri` 也使用新名称。历史修订的 `uri.txt` 和 `status` 仍反映该修订的原始名称。用 `plan` 预览、`up` 保存新名称，无需重新指定上游。仅改入口标签会保留原凭据，健康服务无需重启。更改上游名称会改变线路身份。
 
 - **替换与保留**　只要指定 `--upstream-file`，本次列表就替换整个上游集合。省略时沿用已保存的配置，重复导入和调换顺序不改变修订。名称区分大小写，支持中文、字母、数字和 `_.-`，须以字母或数字开头，最长 64 个字符。
 - **入口凭据**　仅添加命名上游时，开启直出可沿用原直连凭据。未命名的上游使用保留名 `default`，它会接管原入口凭据，直出改用独立凭据。移除 `default` 并保留其他上游时，继续使用独立直出身份。执行 `up --clear-upstream` 会清空中转并恢复原入口凭据的直连权限。
@@ -127,8 +135,8 @@ sudo /usr/local/bin/xrayctl up --host node.example.com
 sudo /usr/local/bin/xrayctl up --tag "香港" --tag "01"
 ```
 
-- **节点标签** 依次追加到默认名称后，用连字符 `-` 分隔。已有标签“香港”时，执行 `up --tag "01"` 后显示为 `xrayctl-服务器地址-香港-01`。一次指定 `--tag "香港" --tag "01"` 也能得到相同结果。每个参数是一个完整标签，支持中文和内部空格，最多 128 个字符。去除首尾空白后完全相同的标签只保留第一次出现的位置。
-- 用 `plan --tag "01"` 预览。省略 `--tag` 保留原名，`up --tag ""` 清空标签，标签随修订回滚。旧版自定义名称在首次追加时作为第一个标签保留。
+- **入口标签** 按顺序用连字符 `-` 分隔。已有标签“香港”时，执行 `up --tag "01"` 后直出显示为 `xrayctl-in-香港-01-out-直出`。一次指定 `--tag "香港" --tag "01"` 也能得到相同结果。每个参数是一个完整标签，支持中文和内部空格，最多 128 个字符。去除首尾空白后完全相同的标签只保留第一次出现的位置。
+- 用 `plan --tag "01"` 预览。省略 `--tag` 保留原标签，`up --tag ""` 清空标签，标签随修订回滚。旧版自定义名称在首次追加时作为第一个标签保留。
 - `export` 和 `--show-uri` 生成的 VLESS 链接会带上显示名。仅改名时无需重启健康服务，也不改变客户端 JSON。已导入的节点可在客户端改名或重新导入链接。
 - 重复执行 `up` 默认复用 UUID、密钥、short ID、端口、SNI、区域和地址。仅更新客户端连接地址时，健康服务不会重启。
 - 轮换端口时需再次指定范围。范围内没有其他可用端口就会失败。若旧 SNI 已从候选文件移除，需用 `--rotate-sni` 明确更换。

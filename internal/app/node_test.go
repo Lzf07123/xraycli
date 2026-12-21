@@ -36,7 +36,7 @@ func testNode(t *testing.T) node {
 	n.SNI = "test.example.com"
 	n.Zone = "public"
 	n.Port = 51983
-	n.MLKEMHint = true
+	n.useCurrentLinkFormat()
 	return n
 }
 func TestLinkAndRevision(t *testing.T) {
@@ -58,7 +58,7 @@ func TestLinkAndRevision(t *testing.T) {
 	if u.Scheme != "vless" || u.User.Username() != n.UUID || u.Hostname() != n.Host || u.Port() != "51983" {
 		t.Fatal("authority")
 	}
-	if u.Fragment != "xrayctl-"+n.Host || bytes.Contains(asJSON(n), []byte(`"Tag"`)) || bytes.Contains(asJSON(n), []byte(`"Tags"`)) {
+	if u.Fragment != "xrayctl-in-default-out-直出" || bytes.Contains(asJSON(n), []byte(`"Tag"`)) || bytes.Contains(asJSON(n), []byte(`"Tags"`)) {
 		t.Fatal("default link name or existing revision format changed")
 	}
 	for k, v := range map[string]string{"pbk": public, "sni": n.SNI, "sid": n.ShortID, "fp": "chrome", "type": "tcp", "flow": flow, "security": "reality", "encryption": "none", "support-x25519mlkem768": "true"} {
@@ -79,10 +79,11 @@ func TestLinkAndRevision(t *testing.T) {
 	}
 	legacy := n
 	legacy.Tag = "香港"
+	legacy.InOutLabels = false
 	legacy.MLKEMHint = false
 	previous, err := legacy.render()
 	if err != nil || legacy.displayName() != "香港" || bytes.Contains(asJSON(legacy), []byte(`"Tags"`)) ||
-		bytes.Contains(asJSON(legacy), []byte(`"MLKEMHint"`)) || bytes.Contains(previous.uri, []byte(mlkemParam)) {
+		bytes.Contains(asJSON(legacy), []byte(`"InOutLabels"`)) || bytes.Contains(asJSON(legacy), []byte(`"MLKEMHint"`)) || bytes.Contains(previous.uri, []byte(mlkemParam)) {
 		t.Fatal("legacy link or revision format changed", err)
 	}
 	if err = storeNode(dir, legacy, previous); err != nil {

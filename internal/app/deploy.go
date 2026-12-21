@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"xrayctl/internal/core"
@@ -124,8 +125,7 @@ func (d deployment) up(r request) (node, error) {
 	}
 	n.AllowDirect = len(n.Upstreams) > 0 && !r.noDirect && (n.AllowDirect || r.allowDirect)
 	if !r.rollback {
-		n.RouteLabels = len(n.Upstreams) > 1 || n.AllowDirect
-		n.MLKEMHint = true
+		n.useCurrentLinkFormat()
 	}
 	owned := 0
 	if prior.active && d.service.owns(prior.pid, old.Port) {
@@ -333,6 +333,17 @@ func export(path, format, out, route string) error {
 	if e != nil {
 		return e
 	}
+	// Select the link format before entry freezes the route's display name.
+	// The stored revision, including its original uri.txt, stays intact.
+	format = strings.ToLower(format)
+	switch format {
+	case "uri", "stash", "shadowrocket", "substore":
+		n.useCurrentLinkFormat()
+		n.MLKEMHint = format != "shadowrocket"
+	case "json":
+	default:
+		return errors.New("仅支持 uri、stash、shadowrocket、substore 或 json")
+	}
 	if route != "" {
 		if route == directRoute {
 			if n.directMode() == directOff {
@@ -345,21 +356,21 @@ func export(path, format, out, route string) error {
 	} else if format == "json" && (len(n.Upstreams) > 1 || n.AllowDirect) {
 		return errors.New("多条线路时，请用 --upstream 名称 或 --direct 选择要导出 JSON 的线路")
 	}
-	// Export current client hints even for an old revision, without rewriting it.
-	if format == "uri" {
-		n.MLKEMHint = true
-	}
-	b, e := n.render()
-	if e != nil {
-		return e
-	}
-	data := b.uri
-	switch format {
-	case "uri":
-	case "json":
-		data = b.client
-	default:
-		return errors.New("仅支持 uri 或 json")
+	var data []byte
+	if format == "substore" {
+		data, e = n.subStoreSource()
+		if e != nil {
+			return e
+		}
+	} else {
+		b, err := n.render()
+		if err != nil {
+			return err
+		}
+		data = b.uri
+		if format == "json" {
+			data = b.client
+		}
 	}
 	if out == "" {
 		_, e = os.Stdout.Write(data)

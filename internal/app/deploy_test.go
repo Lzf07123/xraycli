@@ -118,6 +118,7 @@ func TestDeploymentLifecycle(t *testing.T) {
 	out := filepath.Join(filepath.Dir(r.path), "user.uri")
 	// Roll back to a pre-hint revision and export a usable link without changing it.
 	legacy := first
+	legacy.InOutLabels = false
 	legacy.MLKEMHint = false
 	old, err := legacy.render()
 	if err != nil {
@@ -133,9 +134,14 @@ func TestDeploymentLifecycle(t *testing.T) {
 		t.Fatal(e)
 	}
 	link, _ := os.ReadFile(out)
+	original, err := url.Parse(strings.TrimSpace(string(old.uri)))
+	if err != nil || original.Fragment != "xrayctl-"+first.Host {
+		t.Fatal("legacy direct label changed")
+	}
+	original.Fragment = "xrayctl-in-default-out-直出"
 	const hint = "&support-x25519mlkem768=true"
 	if !bytes.HasPrefix(link, []byte("vless://")) || bytes.Contains(link, []byte(first.Private)) ||
-		bytes.Count(link, []byte(hint)) != 1 || !bytes.Equal(bytes.Replace(link, []byte(hint), nil, 1), old.uri) {
+		bytes.Count(link, []byte(hint)) != 1 || string(bytes.Replace(link, []byte(hint), nil, 1)) != original.String()+"\n" {
 		t.Fatal("export")
 	}
 	if err := verifyRevision(filepath.Dir(r.path), legacy.id(), false); err != nil {
@@ -205,7 +211,8 @@ func TestRelayLifecycle(t *testing.T) {
 	}
 	r.upstreamFiles = []string{a}
 	p := previewForTest(t, d, r, us)
-	if p.ClientChanged || p.Service != "restart" || len(p.After.Upstreams) != 1 || checked != 0 || len(verified) != 0 {
+	if !p.ClientChanged || p.Service != "restart" || len(p.After.Upstreams) != 1 || checked != 0 || len(verified) != 0 ||
+		p.Before.DirectDisplayName != "xrayctl-in-default-out-直出" || p.After.Upstreams[0].DisplayName != "xrayctl-in-default-out-default" {
 		t.Fatal("wrong single exit preview")
 	}
 	reachable := d.checkUpstream
@@ -262,7 +269,7 @@ func TestRelayLifecycle(t *testing.T) {
 				t.Fatal("incorrect client export")
 			}
 			if format == "uri" {
-				want := first.displayName() + " [中转·" + route.Name + "]"
+				want := "xrayctl-in-default-out-" + route.Name
 				u, err := url.Parse(strings.TrimSpace(data))
 				if err != nil || u.Query().Get(mlkemParam) != "true" || u.Fragment != want || p.After.Upstreams[i].DisplayName != want || !strings.Contains(status.String(), want) {
 					t.Fatal("relay name differs between preview, status and export")
@@ -321,6 +328,7 @@ func TestDirectAlongsideRelay(t *testing.T) {
 	for _, tt := range []struct{ name, spec, mode string }{
 		{"named", "direct=", directOriginal},
 		{"unnamed", "", directSeparate},
+		{"reserved display name", "直出=", directOriginal},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			d, r, m, fw := setup(t)
@@ -369,8 +377,11 @@ func TestDirectAlongsideRelay(t *testing.T) {
 			if mixed.id() != p.After.Revision || up.UUID == direct.UUID || !reflect.DeepEqual(checked, []string{up.UUID, direct.UUID}) {
 				t.Fatal("expected two independently verified entries")
 			}
-			relayName := "xrayctl-" + base.Host + "-香港-01 [中转·" + mixed.Upstreams[0].Name + "]"
-			directName := "xrayctl-" + base.Host + "-香港-01 [直出]"
+			relayName := "xrayctl-in-香港-01-out-" + mixed.Upstreams[0].Name
+			if tt.spec == "直出=" {
+				relayName = "xrayctl-in-香港-01-out-中转·直出"
+			}
+			directName := "xrayctl-in-香港-01-out-直出"
 			if p.After.Upstreams[0].DisplayName != relayName || p.After.DirectDisplayName != directName || direct.displayName() != directName {
 				t.Fatal("wrong mixed route labels")
 			}
@@ -397,7 +408,11 @@ func TestDirectAlongsideRelay(t *testing.T) {
 				!strings.Contains(status.String(), `"direct_display_name": "`+directName+`"`) || !strings.Contains(status.String(), relayName) {
 				t.Fatal("incorrect direct status", err)
 			}
-			for format, want := range map[string][]byte{"uri": directConfig.uri, "json": directConfig.client} {
+			for format, want := range map[string][]byte{
+				"uri":          directConfig.uri,
+				"json":         directConfig.client,
+				"shadowrocket": bytes.Replace(directConfig.uri, []byte("&support-x25519mlkem768=true"), nil, 1),
+			} {
 				path := filepath.Join(dir, "local."+format)
 				if err := export(r.path, format, path, directRoute); err != nil {
 					t.Fatal(err)
@@ -413,23 +428,87 @@ func TestDirectAlongsideRelay(t *testing.T) {
 			if got := deployForTest(t, d, r); got.id() != mixed.id() || m.starts != 3 || fw.writes != 2 {
 				t.Fatal("omitting flags changed the deployment")
 			}
-			// A pre-label revision must still verify and roll back with its exact original links.
+			// Both previous naming schemes must still reproduce their original links.
 			legacy := mixed
-			legacy.RouteLabels = false
-			old, err := legacy.render()
-			oldDirect := initial.uri
-			if tt.mode == directSeparate {
-				oldDirect = directConfig.uri
+			legacy.InOutLabels = false
+			oldBase := "xrayctl-" + base.Host + "-香港-01"
+			for _, labels := range []bool{false, true} {
+				legacy.RouteLabels = labels
+				oldRelay, oldDirect := oldBase, oldBase
+				if labels {
+					oldRelay += " [中转·" + mixed.Upstreams[0].Name + "]"
+				} else if tt.mode == directOriginal {
+					oldRelay += "-" + mixed.Upstreams[0].Name
+				}
+				if labels || tt.mode == directSeparate {
+					oldDirect += " [直出]"
+				}
+				old, err := legacy.render()
+				want := bytes.Join([][]byte{renamedURI(previous.uri, oldRelay), renamedURI(directConfig.uri, oldDirect)}, nil)
+				if err != nil || !bytes.Equal(old.uri, want) || !bytes.Equal(old.server, b.server) || !bytes.Equal(old.client, b.client) {
+					t.Fatal("incompatible legacy route revision", err)
+				}
+				if err := storeNode(dir, legacy, old); err != nil {
+					t.Fatal(err)
+				}
+				if got := deployForTest(t, d, request{options: r.options, rollback: true, revision: legacy.id()}); got.id() != legacy.id() {
+					t.Fatal("rollback rewrote the legacy names")
+				}
 			}
-			if err != nil || !bytes.Equal(old.uri, bytes.Join([][]byte{previous.uri, oldDirect}, nil)) ||
-				!bytes.Equal(old.server, b.server) || !bytes.Equal(old.client, b.client) {
-				t.Fatal("incompatible legacy route revision", err)
+			// Re-export a previous revision without changing its names on disk.
+			for format, want := range map[string][]byte{
+				"Stash":        b.uri,
+				"ShadowRocket": bytes.ReplaceAll(b.uri, []byte("&support-x25519mlkem768=true"), nil),
+			} {
+				path := filepath.Join(dir, format)
+				if err := export(r.path, format, path, ""); err != nil {
+					t.Fatal(err)
+				}
+				if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, want) {
+					t.Fatal("incorrect client-specific link", format, err)
+				}
 			}
-			if err := storeNode(dir, legacy, old); err != nil {
+			source := filepath.Join(dir, "substore")
+			if err := export(r.path, "substore", source, ""); err != nil {
 				t.Fatal(err)
 			}
-			if got := deployForTest(t, d, request{options: r.options, rollback: true, revision: legacy.id()}); got.id() != legacy.id() {
-				t.Fatal("rollback rewrote the legacy names")
+			data, err := os.ReadFile(source)
+			var sub struct {
+				Proxies []struct {
+					Name, UUID, Server, SNI, Flow string
+					Port                          int
+					Reality                       object `json:"reality-opts"`
+					Supported                     object
+				}
+			}
+			if err != nil || json.Unmarshal(data, &sub) != nil || len(sub.Proxies) != 4 ||
+				bytes.Contains(data, []byte(base.Private)) || bytes.Contains(data, []byte(exit.UUID)) {
+				t.Fatal("invalid Sub-Store source or leaked credential")
+			}
+			public, err := base.publicKey()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, target := range []string{"Stash", "stash", "ShadowRocket", "Shadowrocket", "shadowrocket"} {
+				var names, ids []string
+				for _, proxy := range sub.Proxies {
+					if proxy.Supported[target] == false {
+						continue
+					}
+					stash := strings.EqualFold(target, "stash")
+					hint, present := proxy.Reality[mlkemParam]
+					if present != stash || stash && hint != true || proxy.Reality["short-id"] != base.ShortID || proxy.Reality["public-key"] != public ||
+						proxy.Server != base.Host || proxy.Port != base.Port || proxy.SNI != base.SNI || proxy.Flow != flow {
+						t.Fatal("wrong REALITY parameters for", target)
+					}
+					names, ids = append(names, proxy.Name), append(ids, proxy.UUID)
+				}
+				if !reflect.DeepEqual(names, []string{relayName, directName}) || !reflect.DeepEqual(ids, []string{up.UUID, direct.UUID}) {
+					t.Fatal("target did not select exactly one entry per route", target)
+				}
+			}
+			if err := verifyRevision(dir, legacy.id(), false); err != nil {
+				t.Fatal("export modified historical revision", err)
 			}
 			p = previewForTest(t, d, r, exit)
 			if !p.Changed || !p.ClientChanged || p.Service != "keep" || p.After.Revision != mixed.id() || !strings.Contains(p.text(), "链接显示名变更") {
@@ -489,13 +568,13 @@ func TestNodeTagLifecycle(t *testing.T) {
 	d, r, m, f := setup(t)
 	first := deployForTest(t, d, r)
 	const tag = "香港 01 #A + 50% / 🚀"
-	base := "xrayctl-" + first.Host
+	const base = "xrayctl-in-"
 	r = request{options: options{path: r.path}}
 	if err := r.setTag("  " + tag + "  "); err != nil {
 		t.Fatal(err)
 	}
 	p := previewForTest(t, d, r, first)
-	if p.Before.Tag != base || p.After.Tag != base+"-"+tag || !p.ClientChanged || p.Service != "keep" || len(p.Firewall) != 0 {
+	if p.Before.Tag != base+"default" || p.After.Tag != base+tag || !p.ClientChanged || p.Service != "keep" || len(p.Firewall) != 0 {
 		t.Fatal("incorrect tag preview")
 	}
 	tagged := deployForTest(t, d, r)
@@ -513,9 +592,9 @@ func TestNodeTagLifecycle(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	fullName := base + "-" + tag + "-专线-01"
+	fullName := base + tag + "-专线-01"
 	p = previewForTest(t, d, r, tagged)
-	if p.Before.Tag != base+"-"+tag || p.After.Tag != fullName || p.Service != "keep" || !p.ClientChanged {
+	if p.Before.Tag != base+tag || p.After.Tag != fullName || p.After.DirectDisplayName != fullName+"-out-直出" || p.Service != "keep" || !p.ClientChanged {
 		t.Fatal("preview did not retain existing tags in order")
 	}
 	appended := deployForTest(t, d, r)
@@ -537,7 +616,7 @@ func TestNodeTagLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	u, err := url.Parse(strings.TrimSpace(link))
-	if err != nil || u.Fragment != fullName || u.Query().Get("sni") != first.SNI {
+	if err != nil || u.Fragment != fullName+"-out-直出" || u.Query().Get("sni") != first.SNI {
 		t.Fatal("exported name did not round-trip")
 	}
 	r.tags = nil

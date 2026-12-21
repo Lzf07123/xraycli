@@ -158,6 +158,16 @@ func (n node) directMode() string {
 
 func (n node) routeDisplayName(name string) string {
 	base := n.displayName()
+	if n.InOutLabels {
+		switch name {
+		case directRoute:
+			name = "直出"
+		case "直出":
+			// A user can also name a relay 直出.
+			name = "中转·直出"
+		}
+		return base + "-out-" + name
+	}
 	if name == directRoute {
 		if n.RouteLabels || n.directMode() == directSeparate {
 			return base + " [直出]"
@@ -180,7 +190,8 @@ func (n node) entry(name string) node {
 		name = defaultRoute
 	}
 	n.Upstreams = nil
-	n.AllowDirect, n.RetiredDefault, n.RouteLabels = false, false, false
+	n.AllowDirect, n.RetiredDefault = false, false
+	n.RouteLabels, n.InOutLabels = false, false
 	if name != defaultRoute {
 		mac := hmac.New(sha256.New, []byte(n.Private))
 		mac.Write([]byte("xrayctl/entry/" + name))
