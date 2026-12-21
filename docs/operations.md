@@ -40,9 +40,11 @@ sudo /usr/local/bin/xrayctl rollback --dry-run --json
 
 | JSON 字段 | 含义 |
 | --- | --- |
-| `before`、`after` | 地址、端口、SNI、区域、核心版本和链接显示名 `tag`。首次选参前 `before` 为 `null`。只有独立选参记录时，原值不含地址、版本和显示名 |
-| `before.upstreams`、`after.upstreams` | 已部署节点的出站列表。每项含线路名称 `name`、上游地址 `host` 和端口 `port`，空数组表示直连。仅选参时原值为 `null` |
+| `before`、`after` | 地址、端口、SNI、区域、核心版本和入口基础名称 `tag`。首次选参前 `before` 为 `null`。只有独立选参记录时，原值不含地址、版本和显示名 |
+| `before.upstreams`、`after.upstreams` | 每项含线路名称 `name`、客户端显示名 `display_name`、上游地址 `host` 和端口 `port`。空数组表示直连，仅选参时原值为 `null` |
 | `before.direct`、`after.direct` | `off` 表示仅中转，`original` 表示原入口链接直出，`separate` 表示使用独立直出链接。仅选参时省略 |
+| `before.direct_display_name`、`after.direct_display_name` | 中转与本机直出同时启用时的直出链接显示名 |
+| `before.mlkem_hint`、`after.mlkem_hint` | 为 `true` 时，修订中的 `uri.txt` 包含 `support-x25519mlkem768=true`。旧修订省略此字段 |
 | `changed` | 是否计划更改修订、服务、开机自启或端口规则。已有部署时，`before.revision` 和 `after.revision` 给出当前与目标修订编号。首次部署前尚未生成身份，预览不提供目标编号 |
 | `service`、`enable` | `start` 表示启动，`restart` 表示重启，`keep` 表示保持运行。`enable` 表示是否需要启用开机启动 |
 | `upgrade_core` | 是否需要显式[迁移核心](installation.md#迁移核心) |
@@ -71,7 +73,7 @@ sudo firewall-cmd --get-active-zones
 | `runtime`、`permanent` | 保存的区域内是否分别存在运行时规则和永久规则 |
 | `version`、`bundled_version` | 托管单元使用的核心版本及 CLI 随附的目标版本 |
 | `revision`、`previous_revision` | 当前和上一修订的完整编号。没有上一修订时后者为空字符串 |
-| `upstreams`、`direct` | 同预览中的上游列表和直出设置。只展示当前配置，使用 `verify` 检查实际连通性 |
+| `upstreams`、`direct`、`direct_display_name` | 同预览中的上游列表、直出设置和显示名。只展示当前配置，使用 `verify` 检查实际连通性 |
 | `external: unverified` | 未验证外部可达性。检查 DNS、云安全组、NAT 和客户端地址，再从其他设备连接 |
 | 目标站点检查失败 | 核对授权域名、IPv4、系统 CA、TLS 1.3 和 HTTP/2。目标不能指向本机 |
 | 状态与配置不一致 | 先核对服务单元和当前修订，避免覆盖手工修改。若存在 `.pending`，按下文恢复 |
@@ -88,20 +90,26 @@ sudo /usr/local/bin/xrayctl export --format json --out ./client.json
 
 默认导出 `vless://` 链接，复制后在支持 VLESS、REALITY 和 Vision 的客户端中从剪贴板导入。客户端 JSON 为客户端本机提供 `127.0.0.1:10808` 的 SOCKS 入口。
 
+**Stash 与 Sub-Store**　新版 `export` 为每条链接添加 `support-x25519mlkem768=true`。已有部署可直接重新导出，替换 Sub-Store 中的源链接并刷新 Stash 订阅，无需运行 `up`。检查各节点的 `reality-opts` 下是否保留了 `support-x25519mlkem768: true`。旧修订的 `uri.txt` 保持原样，回滚后也请用 `export` 获取新链接。
+
 - **链接和 JSON 都是访问凭据。** 避免写入日志、工单或公共终端。导出不包含服务器私钥。
 - `--out` 创建权限为 `0600` 的新文件，拒绝覆盖已有文件。自动化请使用该方式。
 - `up` 和 `rollback` 即使省略 `--show-uri` 也会生成链接。该选项只在正式执行时用于可信交互终端。
 
 ## 服务端中转
 
-入口服务器共用一个 TCP 端口，每条线路通过独立的入口 UUID 选择一个落地。先在各落地用 `export --out` 导出单条链接，安全传到入口服务器。文件必须是 root 所有的普通文件，建议权限 `0600`。仅支持 xrayctl 导出的 VLESS + REALITY + Vision TCP 链接。请确认落地允许来自入口的连接，避免相互转发。
+入口服务器共用一个 TCP 端口，每条线路通过独立的入口 UUID 选择一个落地。先在各落地用 `export --out` 导出单条链接，安全传到入口服务器。文件必须是 root 所有的普通文件，建议权限 `0600`。仅支持 xrayctl 导出的 VLESS + REALITY + Vision TCP 链接。新版入口兼容不带握手参数的旧链接，导入新链接前请先升级入口的 xrayctl。请确认落地允许来自入口的连接，避免相互转发。
 
 在已有入口上用 `plan --upstream-file 美国=/root/us.uri --upstream-file 日本=/root/jp.uri` 预览，确认后将 `plan` 换成 `up`。首次部署还需指定入口的 `--host` 和 SNI 来源。入口的 `--target` 仍用于自身的 REALITY 回落。
 
 **同时保留入口直出**　首次添加上游时加 `--allow-direct`，已有中转可单独运行 `plan --allow-direct` 和 `up --allow-direct`。用 `up --no-direct` 仅停用直出，至少要保留一个上游。两个开关互斥，省略时保持原设置。直出与中转共用入口端口，只有选用直出链接的客户端才从本机出站。
 
+**客户端名称**　有两条及以上线路时，入口名称和标签后会加上 `[中转·线路名]` 或 `[直出]`。例如 `--tag 香港 --upstream-file 台湾=tw --allow-direct` 对应 `xrayctl-入口地址-香港 [中转·台湾]` 和 `xrayctl-入口地址-香港 [直出]`。只写 `--upstream-file tw` 时，`tw` 是文件路径，中转后缀为 `[中转·default]`。单线路沿用原命名规则。
+
+已有多线路节点升级后，用 `plan` 预览，再用 `up` 应用新名称，无需重新指定上游。仅更新显示名会保留原凭据，健康服务无需重启。重新导入 `export` 的链接即可在客户端看到新名称。回滚会恢复对应修订的命名方式。
+
 - **替换与保留**　只要指定 `--upstream-file`，本次列表就替换整个上游集合。省略时沿用已保存的配置，重复导入和调换顺序不改变修订。名称区分大小写，支持中文、字母、数字和 `_.-`，须以字母或数字开头，最长 64 个字符。
-- **入口凭据**　建议给上游命名。仅添加命名上游时，开启直出可沿用原直连链接。未命名的上游使用保留名 `default`，它会接管原入口链接，直出改用带 `[直出]` 后缀的独立链接。移除 `default` 并保留其他上游时，继续使用独立直出身份。执行 `up --clear-upstream` 会清空中转并恢复原入口凭据的直连权限。
+- **入口凭据**　仅添加命名上游时，开启直出可沿用原直连凭据。未命名的上游使用保留名 `default`，它会接管原入口凭据，直出改用独立凭据。移除 `default` 并保留其他上游时，继续使用独立直出身份。执行 `up --clear-upstream` 会清空中转并恢复原入口凭据的直连权限。
 - **链接有效期**　同名更换落地保留入口链接，删除线路会停用它，重新使用该名称会恢复原链接的访问权。直出开关随修订回滚。
 - **导出**　`export` 与 `--show-uri` 每行输出一条入口链接，直出排在中转之后。用 `export --direct` 单独导出直出链接，或用 `export --upstream 日本` 选择中转。多条线路时导出 `--format json` 必须选择其一。修订内的 `client.json` 对应按名称排序的第一条中转线路。上游凭据只写入受保护的节点和服务端配置，历史修订也会保留它们。
 - **切换与故障**　预览不连接上游。正式部署先检查各落地 TCP 端口，更新服务后逐条通过本机入口访问目标站点。任一失败都会中止提交并尝试恢复原配置，原配置可能是直连。运行期间落地故障不会切换到其他出口或直连。更改出站会重启服务，已有连接可能中断。

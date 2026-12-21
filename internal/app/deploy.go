@@ -123,6 +123,10 @@ func (d deployment) up(r request) (node, error) {
 		return empty, errors.New("--no-direct 需要至少一个上游，不能关闭唯一出口")
 	}
 	n.AllowDirect = len(n.Upstreams) > 0 && !r.noDirect && (n.AllowDirect || r.allowDirect)
+	if !r.rollback {
+		n.RouteLabels = len(n.Upstreams) > 1 || n.AllowDirect
+		n.MLKEMHint = true
+	}
 	owned := 0
 	if prior.active && d.service.owns(prior.pid, old.Port) {
 		owned = old.Port
@@ -282,17 +286,21 @@ func (d deployment) status(path string, jsonOutput bool, out io.Writer) error {
 	if e != nil {
 		return e
 	}
-	routes := n.publicRoutes()
+	routes := n.routeSummary()
 	fw, e := d.fw.inspect(s.Zone, s.Port)
 	if e != nil {
 		return e
 	}
 	listening := state.active && d.service.owns(state.pid, s.Port)
 	if jsonOutput {
-		_, e = out.Write(asJSON(object{"version": s.version(), "bundled_version": core.Version, "revision": s.Revision, "previous_revision": s.Previous, "service": unitName,
+		status := object{"version": s.version(), "bundled_version": core.Version, "revision": s.Revision, "previous_revision": s.Previous, "service": unitName,
 			"active": state.active, "enabled": state.enabled, "listening": listening, "port": s.Port, "zone": s.Zone,
 			"zone_active": fw.zoneActive, "runtime": fw.runtime, "permanent": fw.permanent, "external": "unverified",
-			"upstreams": routes, "direct": n.directMode()}))
+			"upstreams": routes.Upstreams, "direct": routes.Direct}
+		if routes.DirectDisplayName != "" {
+			status["direct_display_name"] = routes.DirectDisplayName
+		}
+		_, e = out.Write(asJSON(status))
 	} else {
 		yes := func(v bool) string {
 			if v {
@@ -307,7 +315,7 @@ func (d deployment) status(path string, jsonOutput bool, out io.Writer) error {
 			_, e = fmt.Fprintf(out, "内置核心 %s 可用，先用 plan 预览，再用 up --upgrade-core 迁移\n", core.Version)
 		}
 		if e == nil {
-			_, e = fmt.Fprintln(out, routes.description(n.directMode()))
+			_, e = fmt.Fprintln(out, routes.description())
 		}
 	}
 	if e != nil {
@@ -336,6 +344,10 @@ func export(path, format, out, route string) error {
 		n = n.entry(route)
 	} else if format == "json" && (len(n.Upstreams) > 1 || n.AllowDirect) {
 		return errors.New("多条线路时，请用 --upstream 名称 或 --direct 选择要导出 JSON 的线路")
+	}
+	// Export current client hints even for an old revision, without rewriting it.
+	if format == "uri" {
+		n.MLKEMHint = true
 	}
 	b, e := n.render()
 	if e != nil {

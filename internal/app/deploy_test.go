@@ -116,12 +116,38 @@ func TestDeploymentLifecycle(t *testing.T) {
 		t.Fatal("select bypassed deployment")
 	}
 	out := filepath.Join(filepath.Dir(r.path), "user.uri")
+	// Roll back to a pre-hint revision and export a usable link without changing it.
+	legacy := first
+	legacy.MLKEMHint = false
+	old, err := legacy.render()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = storeNode(filepath.Dir(r.path), legacy, old); err != nil {
+		t.Fatal(err)
+	}
+	if got := deployForTest(t, d, request{options: r.options, rollback: true, revision: legacy.id()}); got.id() != legacy.id() {
+		t.Fatal("rollback changed the historical link format")
+	}
 	if e = export(r.path, "uri", out, ""); e != nil {
 		t.Fatal(e)
 	}
 	link, _ := os.ReadFile(out)
-	if !bytes.HasPrefix(link, []byte("vless://")) || bytes.Contains(link, []byte(first.Private)) {
+	const hint = "&support-x25519mlkem768=true"
+	if !bytes.HasPrefix(link, []byte("vless://")) || bytes.Contains(link, []byte(first.Private)) ||
+		bytes.Count(link, []byte(hint)) != 1 || !bytes.Equal(bytes.Replace(link, []byte(hint), nil, 1), old.uri) {
 		t.Fatal("export")
+	}
+	if err := verifyRevision(filepath.Dir(r.path), legacy.id(), false); err != nil {
+		t.Fatal("export changed the stored revision", err)
+	}
+	p := previewForTest(t, d, r, legacy)
+	if !p.ClientChanged || p.Service != "keep" || p.Before.Revision != legacy.id() || p.After.Revision != first.id() ||
+		!strings.Contains(p.text(), "REALITY 握手参数") {
+		t.Fatal("incorrect handshake hint migration preview")
+	}
+	if got := deployForTest(t, d, r); !reflect.DeepEqual(got, first) || m.starts != 1 || f.writes != 2 {
+		t.Fatal("adding the client hint changed the deployment")
 	}
 	if e = export(r.path, "json", out, ""); e == nil {
 		t.Fatal("overwrote existing export")
@@ -218,7 +244,7 @@ func TestRelayLifecycle(t *testing.T) {
 	if err := d.status(r.path, true, &status); err != nil || !strings.Contains(status.String(), jp.Host) {
 		t.Fatal("missing public exit information", err)
 	}
-	for _, route := range multi.Upstreams {
+	for i, route := range multi.Upstreams {
 		for _, secret := range []string{route.UUID, route.Public, route.ShortID} {
 			if strings.Contains(status.String(), secret) || strings.Contains(links, secret) {
 				t.Fatal("upstream credential disclosed")
@@ -234,6 +260,13 @@ func TestRelayLifecycle(t *testing.T) {
 			if err != nil || !strings.Contains(data, client.UUID) || strings.Contains(data, route.UUID) ||
 				(format == "uri" && !strings.Contains(links, data)) || (format == "json" && !json.Valid([]byte(data))) {
 				t.Fatal("incorrect client export")
+			}
+			if format == "uri" {
+				want := first.displayName() + " [中转·" + route.Name + "]"
+				u, err := url.Parse(strings.TrimSpace(data))
+				if err != nil || u.Query().Get(mlkemParam) != "true" || u.Fragment != want || p.After.Upstreams[i].DisplayName != want || !strings.Contains(status.String(), want) {
+					t.Fatal("relay name differs between preview, status and export")
+				}
 			}
 		}
 	}
@@ -291,6 +324,7 @@ func TestDirectAlongsideRelay(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			d, r, m, fw := setup(t)
+			r.tags = []string{"香港", "01"}
 			base := deployForTest(t, d, r)
 			initial, err := base.render()
 			if err != nil {
@@ -319,7 +353,8 @@ func TestDirectAlongsideRelay(t *testing.T) {
 			r = request{options: options{path: r.path}, upstreamFiles: []string{tt.spec + file}}
 			relay := deployForTest(t, d, r)
 			previous, err := relay.render()
-			if err != nil || bytes.Contains(asJSON(relay), []byte(`"AllowDirect"`)) || bytes.Contains(asJSON(relay), []byte(`"RetiredDefault"`)) {
+			stored := asJSON(relay)
+			if err != nil || bytes.Contains(stored, []byte(`"AllowDirect"`)) || bytes.Contains(stored, []byte(`"RetiredDefault"`)) || bytes.Contains(stored, []byte(`"RouteLabels"`)) {
 				t.Fatal("legacy relay revision changed", err)
 			}
 			r.upstreamFiles, r.allowDirect = nil, true
@@ -334,16 +369,32 @@ func TestDirectAlongsideRelay(t *testing.T) {
 			if mixed.id() != p.After.Revision || up.UUID == direct.UUID || !reflect.DeepEqual(checked, []string{up.UUID, direct.UUID}) {
 				t.Fatal("expected two independently verified entries")
 			}
+			relayName := "xrayctl-" + base.Host + "-香港-01 [中转·" + mixed.Upstreams[0].Name + "]"
+			directName := "xrayctl-" + base.Host + "-香港-01 [直出]"
+			if p.After.Upstreams[0].DisplayName != relayName || p.After.DirectDisplayName != directName || direct.displayName() != directName {
+				t.Fatal("wrong mixed route labels")
+			}
+			renamedURI := func(link []byte, name string) []byte {
+				t.Helper()
+				u, err := url.Parse(strings.TrimSpace(string(link)))
+				if err != nil {
+					t.Fatal("invalid original link")
+				}
+				u.Fragment = name
+				return []byte(u.String() + "\n")
+			}
 			directConfig, err := direct.render()
-			if err != nil || bytes.Equal(directConfig.uri, initial.uri) != (tt.mode == directOriginal) {
+			if err != nil || bytes.Equal(directConfig.uri, renamedURI(initial.uri, directName)) != (tt.mode == directOriginal) {
 				t.Fatal("wrong direct identity", err)
 			}
 			b, err := mixed.render()
-			if err != nil || !bytes.Equal(b.uri, bytes.Join([][]byte{previous.uri, directConfig.uri}, nil)) || !bytes.Equal(b.client, previous.client) {
-				t.Fatal("existing relay link or client changed", err)
+			if err != nil || bytes.Count(b.uri, []byte("support-x25519mlkem768=true")) != 2 ||
+				!bytes.Equal(b.uri, bytes.Join([][]byte{renamedURI(previous.uri, relayName), directConfig.uri}, nil)) || !bytes.Equal(b.client, previous.client) {
+				t.Fatal("existing relay connection changed", err)
 			}
 			var status bytes.Buffer
-			if err := d.status(r.path, true, &status); err != nil || !strings.Contains(status.String(), `"direct": "`+tt.mode+`"`) || strings.Contains(status.String(), direct.UUID) {
+			if err := d.status(r.path, true, &status); err != nil || !strings.Contains(status.String(), `"direct": "`+tt.mode+`"`) || strings.Contains(status.String(), direct.UUID) ||
+				!strings.Contains(status.String(), `"direct_display_name": "`+directName+`"`) || !strings.Contains(status.String(), relayName) {
 				t.Fatal("incorrect direct status", err)
 			}
 			for format, want := range map[string][]byte{"uri": directConfig.uri, "json": directConfig.client} {
@@ -361,6 +412,31 @@ func TestDirectAlongsideRelay(t *testing.T) {
 			r.allowDirect = false
 			if got := deployForTest(t, d, r); got.id() != mixed.id() || m.starts != 3 || fw.writes != 2 {
 				t.Fatal("omitting flags changed the deployment")
+			}
+			// A pre-label revision must still verify and roll back with its exact original links.
+			legacy := mixed
+			legacy.RouteLabels = false
+			old, err := legacy.render()
+			oldDirect := initial.uri
+			if tt.mode == directSeparate {
+				oldDirect = directConfig.uri
+			}
+			if err != nil || !bytes.Equal(old.uri, bytes.Join([][]byte{previous.uri, oldDirect}, nil)) ||
+				!bytes.Equal(old.server, b.server) || !bytes.Equal(old.client, b.client) {
+				t.Fatal("incompatible legacy route revision", err)
+			}
+			if err := storeNode(dir, legacy, old); err != nil {
+				t.Fatal(err)
+			}
+			if got := deployForTest(t, d, request{options: r.options, rollback: true, revision: legacy.id()}); got.id() != legacy.id() {
+				t.Fatal("rollback rewrote the legacy names")
+			}
+			p = previewForTest(t, d, r, exit)
+			if !p.Changed || !p.ClientChanged || p.Service != "keep" || p.After.Revision != mixed.id() || !strings.Contains(p.text(), "链接显示名变更") {
+				t.Fatal("incorrect route label migration preview")
+			}
+			if got := deployForTest(t, d, r); got.id() != mixed.id() || m.starts != 3 || fw.writes != 2 {
+				t.Fatal("route label migration changed the service or firewall")
 			}
 			r.noDirect = true
 			if got := deployForTest(t, d, r); got.id() != relay.id() || export(r.path, "uri", filepath.Join(dir, "off"), directRoute) == nil {

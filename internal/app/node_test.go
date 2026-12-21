@@ -36,6 +36,7 @@ func testNode(t *testing.T) node {
 	n.SNI = "test.example.com"
 	n.Zone = "public"
 	n.Port = 51983
+	n.MLKEMHint = true
 	return n
 }
 func TestLinkAndRevision(t *testing.T) {
@@ -60,7 +61,7 @@ func TestLinkAndRevision(t *testing.T) {
 	if u.Fragment != "xrayctl-"+n.Host || bytes.Contains(asJSON(n), []byte(`"Tag"`)) || bytes.Contains(asJSON(n), []byte(`"Tags"`)) {
 		t.Fatal("default link name or existing revision format changed")
 	}
-	for k, v := range map[string]string{"pbk": public, "sni": n.SNI, "sid": n.ShortID, "fp": "chrome", "type": "tcp", "flow": flow, "security": "reality", "encryption": "none"} {
+	for k, v := range map[string]string{"pbk": public, "sni": n.SNI, "sid": n.ShortID, "fp": "chrome", "type": "tcp", "flow": flow, "security": "reality", "encryption": "none", "support-x25519mlkem768": "true"} {
 		if u.Query().Get(k) != v {
 			t.Fatal(k)
 		}
@@ -78,8 +79,10 @@ func TestLinkAndRevision(t *testing.T) {
 	}
 	legacy := n
 	legacy.Tag = "香港"
+	legacy.MLKEMHint = false
 	previous, err := legacy.render()
-	if err != nil || legacy.displayName() != "香港" || bytes.Contains(asJSON(legacy), []byte(`"Tags"`)) {
+	if err != nil || legacy.displayName() != "香港" || bytes.Contains(asJSON(legacy), []byte(`"Tags"`)) ||
+		bytes.Contains(asJSON(legacy), []byte(`"MLKEMHint"`)) || bytes.Contains(previous.uri, []byte(mlkemParam)) {
 		t.Fatal("legacy link or revision format changed", err)
 	}
 	if err = storeNode(dir, legacy, previous); err != nil {
@@ -110,8 +113,17 @@ func TestUpstreamInput(t *testing.T) {
 	if err != nil || up.Host != n.Host || up.UUID != n.UUID || up.SNI != n.SNI || up.ShortID != n.ShortID {
 		t.Fatal("cannot import xrayctl link", err)
 	}
+	const hint = "support-x25519mlkem768=true"
+	legacy := strings.Replace(link, hint+"&", "", 1)
+	if old, err := parseUpstream(legacy); legacy == link || err != nil || old != up {
+		t.Fatal("old and new links must import as the same upstream", err)
+	}
 	for _, invalid := range []string{
-		link + "\n" + link, link + "%zz", strings.Replace(link, "tcp", "ws", 1),
+		link + "\n" + link, link + "%zz", strings.Replace(link, "type=tcp", "type=ws", 1),
+		strings.Replace(link, hint, hint+"&"+hint, 1),
+		strings.Replace(link, hint, mlkemParam+"=false", 1),
+		strings.Replace(link, hint, mlkemParam+"=", 1),
+		strings.Replace(link, hint, "unknown=true", 1),
 		strings.Replace(link, "sid=", "sid=00&sid=", 1), strings.Replace(link, "pbk=", "pbk=%0a", 1),
 		strings.Replace(link, n.UUID, "invalid", 1), strings.Replace(link, n.Host, "127.0.0.1", 1),
 	} {

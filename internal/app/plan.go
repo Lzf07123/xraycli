@@ -12,36 +12,46 @@ import (
 
 // Only project public connection settings. A node or bundle includes secrets.
 type routeEndpoint struct {
-	Name string `json:"name"`
-	Host string `json:"host"`
-	Port int    `json:"port"`
+	Name        string `json:"name"`
+	Host        string `json:"host"`
+	Port        int    `json:"port"`
+	DisplayName string `json:"display_name"`
 }
 
 type publicRoutes []routeEndpoint
 
-func (n node) publicRoutes() publicRoutes {
-	routes := make(publicRoutes, 0, len(n.Upstreams))
+type routeSummary struct {
+	Upstreams         publicRoutes `json:"upstreams"`
+	Direct            string       `json:"direct,omitempty"`
+	DirectDisplayName string       `json:"direct_display_name,omitempty"`
+}
+
+func (n node) routeSummary() routeSummary {
+	routes := routeSummary{Upstreams: make(publicRoutes, 0, len(n.Upstreams)), Direct: n.directMode()}
 	for _, up := range n.Upstreams {
-		routes = append(routes, routeEndpoint{up.Name, up.Host, up.Port})
+		routes.Upstreams = append(routes.Upstreams, routeEndpoint{up.Name, up.Host, up.Port, n.routeDisplayName(up.Name)})
+	}
+	if n.AllowDirect {
+		routes.DirectDisplayName = n.routeDisplayName(directRoute)
 	}
 	return routes
 }
 
-func (routes publicRoutes) description(direct string) string {
-	if len(routes) == 0 {
+func (routes routeSummary) description() string {
+	if len(routes.Upstreams) == 0 {
 		return "出站 · 直连"
 	}
 	var lines []string
-	for _, route := range routes {
-		lines = append(lines, fmt.Sprintf("%s → %s:%d", route.Name, route.Host, route.Port))
+	for _, route := range routes.Upstreams {
+		lines = append(lines, fmt.Sprintf("出站 · 中转 %s → %s:%d · 节点名称 %s", route.Name, route.Host, route.Port, route.DisplayName))
 	}
-	switch direct {
+	switch routes.Direct {
 	case directOriginal:
-		lines = append(lines, "本机直出（原入口链接）")
+		lines = append(lines, "出站 · 本机直出（原入口凭据） · 节点名称 "+routes.DirectDisplayName)
 	case directSeparate:
-		lines = append(lines, "本机直出（独立链接）")
+		lines = append(lines, "出站 · 本机直出（独立凭据） · 节点名称 "+routes.DirectDisplayName)
 	}
-	return "出站 · 中转 · " + strings.Join(lines, "，")
+	return strings.Join(lines, "\n")
 }
 
 func (routes publicRoutes) names() []string {
@@ -56,15 +66,15 @@ func (routes publicRoutes) names() []string {
 }
 
 type planEndpoint struct {
-	Upstreams publicRoutes `json:"upstreams"`
-	Direct    string       `json:"direct,omitempty"`
-	Host      string       `json:"host,omitempty"`
-	Port      int          `json:"port"`
-	SNI       string       `json:"sni"`
-	Zone      string       `json:"zone"`
-	Version   string       `json:"version,omitempty"`
-	Tag       string       `json:"tag,omitempty"`
-	Revision  string       `json:"revision,omitempty"`
+	routeSummary
+	Host      string `json:"host,omitempty"`
+	Port      int    `json:"port"`
+	SNI       string `json:"sni"`
+	Zone      string `json:"zone"`
+	Version   string `json:"version,omitempty"`
+	Tag       string `json:"tag,omitempty"`
+	MLKEMHint bool   `json:"mlkem_hint,omitempty"`
+	Revision  string `json:"revision,omitempty"`
 }
 
 type planRule struct {
@@ -89,7 +99,7 @@ type deploymentPlan struct {
 func writePlan(out io.Writer, jsonOutput bool, prior serviceState, old selection, current, next node, changes []change, auto *sniReport) error {
 	p := deploymentPlan{
 		AutoSNI: auto,
-		After:   planEndpoint{Host: next.Host, Port: next.Port, SNI: next.SNI, Zone: next.Zone, Version: core.Version, Tag: next.displayName(), Upstreams: next.publicRoutes(), Direct: next.directMode()},
+		After:   planEndpoint{Host: next.Host, Port: next.Port, SNI: next.SNI, Zone: next.Zone, Version: core.Version, Tag: next.displayName(), MLKEMHint: next.MLKEMHint, routeSummary: next.routeSummary()},
 		Service: "start", Enable: !prior.enabled, ClientChanged: true,
 		Firewall: make([]planRule, 0, len(changes)),
 	}
@@ -97,9 +107,9 @@ func writePlan(out io.Writer, jsonOutput bool, prior serviceState, old selection
 		p.Before = &planEndpoint{Host: current.Host, Port: old.Port, SNI: old.SNI, Zone: old.Zone, Version: old.version()}
 	}
 	if old.Revision != "" {
-		p.Before.Upstreams = current.publicRoutes()
-		p.Before.Direct = current.directMode()
+		p.Before.routeSummary = current.routeSummary()
 		p.Before.Tag = current.displayName()
+		p.Before.MLKEMHint = current.MLKEMHint
 		p.Before.Revision = old.Revision
 		p.After.Revision = next.id()
 		before, err := current.render()
@@ -146,8 +156,8 @@ func (p deploymentPlan) text() string {
 			fmt.Fprintf(&b, "%s · 已选参，尚未部署 · %d/TCP · SNI %s · 区域 %s\n", label, e.Port, e.SNI, e.Zone)
 			return
 		}
-		fmt.Fprintf(&b, "%s · %s:%d/TCP · SNI %s · 区域 %s · Xray %s · 节点名称 %s\n", label, e.Host, e.Port, e.SNI, e.Zone, e.Version, e.Tag)
-		fmt.Fprintln(&b, e.Upstreams.description(e.Direct))
+		fmt.Fprintf(&b, "%s · %s:%d/TCP · SNI %s · 区域 %s · Xray %s · 入口名称 %s\n", label, e.Host, e.Port, e.SNI, e.Zone, e.Version, e.Tag)
+		fmt.Fprintln(&b, e.description())
 	}
 	if p.Before == nil {
 		b.WriteString("当前 · 尚未部署\n")
@@ -174,6 +184,8 @@ func (p deploymentPlan) text() string {
 	if p.ClientChanged && p.Before != nil && p.Before.Version != "" &&
 		(p.Before.Direct != p.After.Direct || !slices.Equal(p.Before.Upstreams.names(), p.After.Upstreams.names())) {
 		b.WriteString(" · 线路列表变更，已移除线路的链接将失效，请更新客户端\n")
+	} else if p.ClientChanged && p.Before != nil && p.Before.Revision != "" && p.Before.MLKEMHint != p.After.MLKEMHint {
+		b.WriteString(" · 修订中的 REALITY 握手参数变更，请用 export 重新导出并更新客户端\n")
 	} else if p.ClientChanged && p.Before != nil && p.Before.Host == p.After.Host && p.Before.Port == p.After.Port && p.Before.SNI == p.After.SNI {
 		b.WriteString(" · 链接显示名变更，连接参数不变\n")
 	} else if p.ClientChanged {

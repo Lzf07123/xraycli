@@ -77,6 +77,13 @@ func parseUpstream(link string) (upstream, error) {
 		return empty, errors.New("上游用户标识无效")
 	}
 	q, err := url.ParseQuery(u.RawQuery)
+	// A client hint only. The bundled Xray already offers this key exchange.
+	if values, ok := q[mlkemParam]; ok {
+		if len(values) != 1 || values[0] != "true" {
+			return empty, errors.New("上游链接的 " + mlkemParam + " 只能指定一次且须为 true")
+		}
+		q.Del(mlkemParam)
+	}
 	if err != nil || len(q) != 8 || q.Get("security") != "reality" || q.Get("flow") != flow ||
 		q.Get("encryption") != "none" || q.Get("type") != "tcp" || q.Get("fp") != "chrome" {
 		return empty, errors.New("上游仅支持 xrayctl 的 VLESS + REALITY + Vision TCP 配置")
@@ -149,23 +156,35 @@ func (n node) directMode() string {
 	return directOriginal
 }
 
-// A route's entry credential is independent of the exit and argument order.
-// The default route keeps the pre-relay credential and display name.
+func (n node) routeDisplayName(name string) string {
+	base := n.displayName()
+	if name == directRoute {
+		if n.RouteLabels || n.directMode() == directSeparate {
+			return base + " [直出]"
+		}
+		return base
+	}
+	if n.RouteLabels {
+		return base + " [中转·" + name + "]"
+	}
+	if name == defaultRoute {
+		return base
+	}
+	return base + "-" + name
+}
+
+// Derive the credential from the route key, never from the client-facing label.
 func (n node) entry(name string) node {
+	n.Tag, n.Tags = n.routeDisplayName(name), ""
 	if name == directRoute && n.directMode() == directOriginal {
 		name = defaultRoute
 	}
 	n.Upstreams = nil
-	n.AllowDirect, n.RetiredDefault = false, false
+	n.AllowDirect, n.RetiredDefault, n.RouteLabels = false, false, false
 	if name != defaultRoute {
 		mac := hmac.New(sha256.New, []byte(n.Private))
 		mac.Write([]byte("xrayctl/entry/" + name))
 		n.UUID = formatUUID(mac.Sum(nil))
-		if name == directRoute {
-			n.Tag = n.displayName() + " [直出]"
-		} else {
-			n.Tag = n.displayName() + "-" + name
-		}
 	}
 	return n
 }

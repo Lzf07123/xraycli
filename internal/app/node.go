@@ -23,6 +23,7 @@ import (
 )
 
 const flow = "xtls-rprx-vision"
+const mlkemParam = "support-x25519mlkem768"
 
 type node struct {
 	Host, UUID, Private, ShortID string
@@ -38,6 +39,9 @@ type node struct {
 	// A removed default relay owned the original UUID. Do not grant it
 	// direct access when direct service is later toggled back on.
 	RetiredDefault bool `json:",omitempty"`
+	// Older revisions must still reproduce their original uri.txt byte for byte.
+	RouteLabels bool `json:",omitempty"`
+	MLKEMHint   bool `json:",omitempty"`
 }
 
 func (n node) displayName() string {
@@ -125,6 +129,9 @@ func (up upstream) outbound() object {
 
 func (n node) link(public string) string {
 	params := url.Values{"security": {"reality"}, "encryption": {"none"}, "type": {"tcp"}, "flow": {flow}, "sni": {n.SNI}, "fp": {"chrome"}, "pbk": {public}, "sid": {n.ShortID}}
+	if n.MLKEMHint {
+		params.Set(mlkemParam, "true")
+	}
 	u := url.URL{Scheme: "vless", User: url.User(n.UUID), Host: net.JoinHostPort(n.Host, strconv.Itoa(n.Port)), RawQuery: params.Encode(), Fragment: n.displayName()}
 	return u.String() + "\n"
 }

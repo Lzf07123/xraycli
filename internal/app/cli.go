@@ -115,7 +115,7 @@ func Run(args []string, source core.Source) error {
 		} else {
 			fs.StringVar(&r.host, "host", "", "客户端使用的服务器 IPv4 或域名，首次必填")
 			fs.Func("tag", "追加节点标签，可重复指定，按顺序去重并用连字符连接，每个最多 128 个字符，传空字符串清空标签", r.setTag)
-			fs.Func("upstream-file", "[名称=]上游链接文件，重复传入完整列表，省略名称使用 default 和原入口凭据", func(spec string) error {
+			fs.Func("upstream-file", "[名称=]上游链接文件，重复传入完整列表，省略名称使用 default 和原入口凭据，多线路显示 [中转·名称] 或 [直出]", func(spec string) error {
 				r.upstreamFiles = append(r.upstreamFiles, spec)
 				return nil
 			})
@@ -303,20 +303,12 @@ func Run(args []string, source core.Source) error {
 	if r.autoSNI {
 		fmt.Println("SNI 三次握手及本机 REALITY 转发验证通过")
 	}
-	if len(n.Upstreams) > 0 {
-		fmt.Println(n.publicRoutes().description(n.directMode()))
-		fmt.Println("已逐条验证本机转发，未核对出口 IP")
-	}
 	fmt.Printf("Xray %s · %s 已启动并启用开机启动\n入口 %s:%d/TCP · SNI %s · firewalld %s 运行时及永久规则已确认\n外网未验证，请确认云安全组和 NAT 允许该端口。\n", core.Version, unitName, n.Host, n.Port, n.SNI, n.Zone)
 	if len(n.Upstreams) == 0 {
 		fmt.Printf("节点名称 %s\n", n.displayName())
 	} else {
-		for _, route := range n.Upstreams {
-			fmt.Printf("线路 %s · 节点名称 %s\n", route.Name, n.entry(route.Name).displayName())
-		}
-		if n.AllowDirect {
-			fmt.Printf("本机直出 · 节点名称 %s\n", n.entry(directRoute).displayName())
-		}
+		fmt.Println(n.routeSummary().description())
+		fmt.Println("已逐条验证本机转发，未核对出口 IP")
 	}
 	fmt.Printf("客户端链接已保存至 %s，使用 export 查看。请勿公开分享。\n", filepath.Join(filepath.Dir(path), "revisions", n.id(), "uri.txt"))
 	if show {
