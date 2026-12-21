@@ -14,6 +14,7 @@
 | `sni check` | 复测当前 SNI 的目标 TLS 握手，显示成功次数、平均耗时和证书到期时间 |
 | `up --auto-sni` | 首次自动优选，已有节点默认保留当前 SNI。提交前验证本机 REALITY 转发 |
 | `up --upstream-file [名称=]路径` | [设置服务端中转](#服务端中转)，可重复指定多个落地，`--clear-upstream` 恢复直连 |
+| `up --allow-direct` / `up --no-direct` | 保留上游，开启或关闭入口服务器的本机直出线路 |
 | `verify` | 逐条验证本机 REALITY 和目标 TLS 握手，公网入口和出口 IP 仍需单独检查 |
 | `status` | 查询本机服务、监听、活动区域和规则，默认输出 JSON |
 | `export` | 导出当前修订的客户端凭据，默认在终端显示链接 |
@@ -41,6 +42,7 @@ sudo /usr/local/bin/xrayctl rollback --dry-run --json
 | --- | --- |
 | `before`、`after` | 地址、端口、SNI、区域、核心版本和链接显示名 `tag`。首次选参前 `before` 为 `null`。只有独立选参记录时，原值不含地址、版本和显示名 |
 | `before.upstreams`、`after.upstreams` | 已部署节点的出站列表。每项含线路名称 `name`、上游地址 `host` 和端口 `port`，空数组表示直连。仅选参时原值为 `null` |
+| `before.direct`、`after.direct` | `off` 表示仅中转，`original` 表示原入口链接直出，`separate` 表示使用独立直出链接。仅选参时省略 |
 | `changed` | 是否计划更改修订、服务、开机自启或端口规则。已有部署时，`before.revision` 和 `after.revision` 给出当前与目标修订编号。首次部署前尚未生成身份，预览不提供目标编号 |
 | `service`、`enable` | `start` 表示启动，`restart` 表示重启，`keep` 表示保持运行。`enable` 表示是否需要启用开机启动 |
 | `upgrade_core` | 是否需要显式[迁移核心](installation.md#迁移核心) |
@@ -69,7 +71,7 @@ sudo firewall-cmd --get-active-zones
 | `runtime`、`permanent` | 保存的区域内是否分别存在运行时规则和永久规则 |
 | `version`、`bundled_version` | 托管单元使用的核心版本及 CLI 随附的目标版本 |
 | `revision`、`previous_revision` | 当前和上一修订的完整编号。没有上一修订时后者为空字符串 |
-| `upstreams` | 同预览中的出站列表。只展示当前配置，使用 `verify` 检查实际连通性 |
+| `upstreams`、`direct` | 同预览中的上游列表和直出设置。只展示当前配置，使用 `verify` 检查实际连通性 |
 | `external: unverified` | 未验证外部可达性。检查 DNS、云安全组、NAT 和客户端地址，再从其他设备连接 |
 | 目标站点检查失败 | 核对授权域名、IPv4、系统 CA、TLS 1.3 和 HTTP/2。目标不能指向本机 |
 | 状态与配置不一致 | 先核对服务单元和当前修订，避免覆盖手工修改。若存在 `.pending`，按下文恢复 |
@@ -96,9 +98,12 @@ sudo /usr/local/bin/xrayctl export --format json --out ./client.json
 
 在已有入口上用 `plan --upstream-file 美国=/root/us.uri --upstream-file 日本=/root/jp.uri` 预览，确认后将 `plan` 换成 `up`。首次部署还需指定入口的 `--host` 和 SNI 来源。入口的 `--target` 仍用于自身的 REALITY 回落。
 
+**同时保留入口直出**　首次添加上游时加 `--allow-direct`，已有中转可单独运行 `plan --allow-direct` 和 `up --allow-direct`。用 `up --no-direct` 仅停用直出，至少要保留一个上游。两个开关互斥，省略时保持原设置。直出与中转共用入口端口，只有选用直出链接的客户端才从本机出站。
+
 - **替换与保留**　只要指定 `--upstream-file`，本次列表就替换整个上游集合。省略时沿用已保存的配置，重复导入和调换顺序不改变修订。名称区分大小写，支持中文、字母、数字和 `_.-`，须以字母或数字开头，最长 64 个字符。
-- **链接有效期**　不写名称的 `--upstream-file /root/us.uri` 使用保留名 `default`，原直连链接继续可用。只配置命名线路时原链接失效。同名更换落地保留入口链接，删除线路会停用它，重新使用该名称会恢复原链接的访问权。用 `up --clear-upstream` 恢复直连和原始入口凭据。
-- **导出**　`export` 与 `--show-uri` 每行输出一条入口链接。用 `export --upstream 日本` 选择线路，多落地导出 `--format json` 必须指定名称。修订内的 `client.json` 对应按名称排序的第一条线路。上游凭据只写入受保护的节点和服务端配置，历史修订也会保留它们。
+- **入口凭据**　建议给上游命名。仅添加命名上游时，开启直出可沿用原直连链接。未命名的上游使用保留名 `default`，它会接管原入口链接，直出改用带 `[直出]` 后缀的独立链接。移除 `default` 并保留其他上游时，继续使用独立直出身份。执行 `up --clear-upstream` 会清空中转并恢复原入口凭据的直连权限。
+- **链接有效期**　同名更换落地保留入口链接，删除线路会停用它，重新使用该名称会恢复原链接的访问权。直出开关随修订回滚。
+- **导出**　`export` 与 `--show-uri` 每行输出一条入口链接，直出排在中转之后。用 `export --direct` 单独导出直出链接，或用 `export --upstream 日本` 选择中转。多条线路时导出 `--format json` 必须选择其一。修订内的 `client.json` 对应按名称排序的第一条中转线路。上游凭据只写入受保护的节点和服务端配置，历史修订也会保留它们。
 - **切换与故障**　预览不连接上游。正式部署先检查各落地 TCP 端口，更新服务后逐条通过本机入口访问目标站点。任一失败都会中止提交并尝试恢复原配置，原配置可能是直连。运行期间落地故障不会切换到其他出口或直连。更改出站会重启服务，已有连接可能中断。
 
 ## 修改配置与回滚

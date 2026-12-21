@@ -32,8 +32,12 @@ type node struct {
 	// byte-identical until the user explicitly edits the tags.
 	Tag string `json:",omitempty"`
 	// Each CLI tag is a single line and can contain spaces.
-	Tags      string     `json:",omitempty"`
-	Upstreams []upstream `json:",omitempty"`
+	Tags        string     `json:",omitempty"`
+	Upstreams   []upstream `json:",omitempty"`
+	AllowDirect bool       `json:",omitempty"`
+	// A removed default relay owned the original UUID. Do not grant it
+	// direct access when direct service is later toggled back on.
+	RetiredDefault bool `json:",omitempty"`
 }
 
 func (n node) displayName() string {
@@ -152,6 +156,14 @@ func (n node) render() (bundle, error) {
 		// another user's exit or the local network.
 		outbounds = []object{{"protocol": "blackhole"}}
 		var rules []object
+		addRoute := func(c node, tag string, outbound object) {
+			email := tag + "@xrayctl.local"
+			users = append(users, object{"id": c.UUID, "flow": flow, "email": email})
+			outbound["tag"] = tag
+			outbounds = append(outbounds, outbound)
+			rules = append(rules, object{"user": []string{email}, "outboundTag": tag})
+			links.WriteString(c.link(public))
+		}
 		for i, up := range n.Upstreams {
 			if up.Public == public {
 				return bundle{}, errors.New("上游使用了当前入口的 REALITY 公钥")
@@ -160,14 +172,10 @@ func (n node) render() (bundle, error) {
 			if i == 0 {
 				entry = c
 			}
-			tag := "exit-" + strconv.Itoa(i+1)
-			email := tag + "@xrayctl.local"
-			users = append(users, object{"id": c.UUID, "flow": flow, "email": email})
-			outbound := up.outbound()
-			outbound["tag"] = tag
-			outbounds = append(outbounds, outbound)
-			rules = append(rules, object{"user": []string{email}, "outboundTag": tag})
-			links.WriteString(c.link(public))
+			addRoute(c, "exit-"+strconv.Itoa(i+1), up.outbound())
+		}
+		if n.AllowDirect {
+			addRoute(n.entry(directRoute), "direct", object{"protocol": "freedom"})
 		}
 		server["routing"] = object{"rules": rules}
 	}

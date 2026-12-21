@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"time"
 
 	"xrayctl/internal/core"
@@ -32,6 +31,8 @@ type request struct {
 	tags          []string
 	upstreamFiles []string
 	clearUpstream bool
+	allowDirect   bool
+	noDirect      bool
 	rollback      bool
 	revision      string
 	upgradeCore   bool
@@ -115,7 +116,13 @@ func (d deployment) up(r request) (node, error) {
 		if e != nil {
 			return empty, e
 		}
+		n.RetiredDefault = len(n.Upstreams) != 0 && !n.hasUpstream(defaultRoute) &&
+			(current.RetiredDefault || current.hasUpstream(defaultRoute))
 	}
+	if r.noDirect && len(n.Upstreams) == 0 {
+		return empty, errors.New("--no-direct 需要至少一个上游，不能关闭唯一出口")
+	}
+	n.AllowDirect = len(n.Upstreams) > 0 && !r.noDirect && (n.AllowDirect || r.allowDirect)
 	owned := 0
 	if prior.active && d.service.owns(prior.pid, old.Port) {
 		owned = old.Port
@@ -285,7 +292,7 @@ func (d deployment) status(path string, jsonOutput bool, out io.Writer) error {
 		_, e = out.Write(asJSON(object{"version": s.version(), "bundled_version": core.Version, "revision": s.Revision, "previous_revision": s.Previous, "service": unitName,
 			"active": state.active, "enabled": state.enabled, "listening": listening, "port": s.Port, "zone": s.Zone,
 			"zone_active": fw.zoneActive, "runtime": fw.runtime, "permanent": fw.permanent, "external": "unverified",
-			"upstreams": routes}))
+			"upstreams": routes, "direct": n.directMode()}))
 	} else {
 		yes := func(v bool) string {
 			if v {
@@ -300,7 +307,7 @@ func (d deployment) status(path string, jsonOutput bool, out io.Writer) error {
 			_, e = fmt.Fprintf(out, "内置核心 %s 可用，先用 plan 预览，再用 up --upgrade-core 迁移\n", core.Version)
 		}
 		if e == nil {
-			_, e = fmt.Fprintln(out, routes.description())
+			_, e = fmt.Fprintln(out, routes.description(n.directMode()))
 		}
 	}
 	if e != nil {
@@ -319,12 +326,16 @@ func export(path, format, out, route string) error {
 		return e
 	}
 	if route != "" {
-		if !slices.ContainsFunc(n.Upstreams, func(up upstream) bool { return up.Name == route }) {
+		if route == directRoute {
+			if n.directMode() == directOff {
+				return errors.New("当前修订未启用本机直出")
+			}
+		} else if !n.hasUpstream(route) {
 			return errors.New("当前修订没有该上游，请用 status 查看名称")
 		}
 		n = n.entry(route)
-	} else if format == "json" && len(n.Upstreams) > 1 {
-		return errors.New("多个落地时，请用 --upstream 名称 选择要导出 JSON 的线路")
+	} else if format == "json" && (len(n.Upstreams) > 1 || n.AllowDirect) {
+		return errors.New("多条线路时，请用 --upstream 名称 或 --direct 选择要导出 JSON 的线路")
 	}
 	b, e := n.render()
 	if e != nil {

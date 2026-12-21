@@ -284,6 +284,131 @@ func TestRelayLifecycle(t *testing.T) {
 	}
 }
 
+func TestDirectAlongsideRelay(t *testing.T) {
+	for _, tt := range []struct{ name, spec, mode string }{
+		{"named", "direct=", directOriginal},
+		{"unnamed", "", directSeparate},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			d, r, m, fw := setup(t)
+			base := deployForTest(t, d, r)
+			initial, err := base.render()
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.noDirect = true
+			if _, err := d.up(r); err == nil {
+				t.Fatal("disabled the only exit")
+			}
+			exit := testNode(t)
+			cfg, err := exit.render()
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := filepath.Dir(r.path)
+			file := filepath.Join(dir, "exit.uri")
+			if err := os.WriteFile(file, cfg.uri, 0600); err != nil {
+				t.Fatal(err)
+			}
+			d.checkUpstream = func(upstream) error { return nil }
+			var checked []string
+			d.verify = func(_ string, n node) error {
+				checked = append(checked, n.UUID)
+				return nil
+			}
+			r = request{options: options{path: r.path}, upstreamFiles: []string{tt.spec + file}}
+			relay := deployForTest(t, d, r)
+			previous, err := relay.render()
+			if err != nil || bytes.Contains(asJSON(relay), []byte(`"AllowDirect"`)) || bytes.Contains(asJSON(relay), []byte(`"RetiredDefault"`)) {
+				t.Fatal("legacy relay revision changed", err)
+			}
+			r.upstreamFiles, r.allowDirect = nil, true
+			p := previewForTest(t, d, r, exit)
+			if p.Before.Direct != "off" || p.After.Direct != tt.mode || !p.ClientChanged || p.Service != "restart" || len(p.Firewall) != 0 {
+				t.Fatal("incorrect direct plan")
+			}
+			checked = nil
+			mixed := deployForTest(t, d, r)
+			direct := mixed.entry(directRoute)
+			up := mixed.entry(mixed.Upstreams[0].Name)
+			if mixed.id() != p.After.Revision || up.UUID == direct.UUID || !reflect.DeepEqual(checked, []string{up.UUID, direct.UUID}) {
+				t.Fatal("expected two independently verified entries")
+			}
+			directConfig, err := direct.render()
+			if err != nil || bytes.Equal(directConfig.uri, initial.uri) != (tt.mode == directOriginal) {
+				t.Fatal("wrong direct identity", err)
+			}
+			b, err := mixed.render()
+			if err != nil || !bytes.Equal(b.uri, bytes.Join([][]byte{previous.uri, directConfig.uri}, nil)) || !bytes.Equal(b.client, previous.client) {
+				t.Fatal("existing relay link or client changed", err)
+			}
+			var status bytes.Buffer
+			if err := d.status(r.path, true, &status); err != nil || !strings.Contains(status.String(), `"direct": "`+tt.mode+`"`) || strings.Contains(status.String(), direct.UUID) {
+				t.Fatal("incorrect direct status", err)
+			}
+			for format, want := range map[string][]byte{"uri": directConfig.uri, "json": directConfig.client} {
+				path := filepath.Join(dir, "local."+format)
+				if err := export(r.path, format, path, directRoute); err != nil {
+					t.Fatal(err)
+				}
+				if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, want) {
+					t.Fatal("direct export", err)
+				}
+			}
+			if export(r.path, "json", filepath.Join(dir, "ambiguous"), "") == nil {
+				t.Fatal("ambiguous client JSON accepted")
+			}
+			r.allowDirect = false
+			if got := deployForTest(t, d, r); got.id() != mixed.id() || m.starts != 3 || fw.writes != 2 {
+				t.Fatal("omitting flags changed the deployment")
+			}
+			r.noDirect = true
+			if got := deployForTest(t, d, r); got.id() != relay.id() || export(r.path, "uri", filepath.Join(dir, "off"), directRoute) == nil {
+				t.Fatal("failed to disable only direct access")
+			}
+			verify := d.verify
+			d.verify = func(_ string, n node) error {
+				if n.UUID == direct.UUID {
+					return errors.New("direct unavailable")
+				}
+				return nil
+			}
+			r = request{options: options{path: r.path}, rollback: true, revision: mixed.id()}
+			if _, err := d.up(r); err == nil || !strings.Contains(err.Error(), "本机直出") {
+				t.Fatal("direct verification failure ignored")
+			}
+			if s, err := load(r.path); err != nil || s.Revision != relay.id() || checkPending(r.path) != nil {
+				t.Fatal("failed direct verification changed revision", err)
+			}
+			d.verify = verify
+			if got := deployForTest(t, d, r); got.id() != mixed.id() || fw.writes != 2 {
+				t.Fatal("rollback changed direct identity or firewall")
+			}
+			if tt.mode == directSeparate {
+				r = request{options: options{path: r.path}, upstreamFiles: []string{"named=" + file}}
+				renamed := deployForTest(t, d, r)
+				if !renamed.AllowDirect || renamed.entry(directRoute).UUID != direct.UUID {
+					t.Fatal("removing default repurposed its UUID for direct access")
+				}
+				r.upstreamFiles, r.noDirect = nil, true
+				deployForTest(t, d, r)
+				r.allowDirect, r.noDirect = true, false
+				if got := deployForTest(t, d, r); got.id() != renamed.id() {
+					t.Fatal("toggling direct access revived the removed default link")
+				}
+			}
+			r = request{options: options{path: r.path}, clearUpstream: true}
+			if got := deployForTest(t, d, r); got.id() != base.id() {
+				t.Fatal("clear did not restore original standalone node")
+			}
+			r = request{options: options{path: r.path}, upstreamFiles: []string{tt.spec + file}, allowDirect: true}
+			if got := deployForTest(t, d, r); got.id() != mixed.id() {
+				t.Fatal("setting both exits in one command changed identities")
+			}
+		})
+	}
+}
+
 func TestNodeTagLifecycle(t *testing.T) {
 	d, r, m, f := setup(t)
 	first := deployForTest(t, d, r)

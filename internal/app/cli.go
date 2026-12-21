@@ -23,12 +23,13 @@ const help = "xrayctl v0.8 · RHEL 系 VLESS + REALITY + Vision\n" +
 	"  up --host 节点地址 --auto-sni                 从授权资产优选，提交前验证本机 REALITY 连接\n" +
 	"  up --tag 标签                                 在默认节点名后用连字符追加标签，传空字符串清空标签\n" +
 	"  up --upstream-file [名称=]文件                设置中转，重复传入全部落地，--clear-upstream 恢复直连\n" +
+	"  up --allow-direct | --no-direct               中转时启用或停用本机直出线路\n" +
 	"  sni list | best | check                       列出候选、推荐站点或检查当前 SNI\n" +
 	"  verify                                        经本机节点逐条验证 REALITY 和目标 TLS 握手\n" +
 	"  plan [--json]                                 预览配置、服务与规则变更\n" +
 	"  up --upgrade-core                             迁移到内置核心版本\n" +
 	"  status [--json=false]                          检查服务、活动区域与防火墙规则\n" +
-	"  export [--format uri|json] [--upstream 名称]  导出入口凭据，可用 --out 文件 保存\n" +
+	"  export [--direct | --upstream 名称]           导出入口凭据，支持 --format uri|json 和 --out 文件\n" +
 	"  rollback [--revision 修订号] [--dry-run]       回到指定修订，省略时切换到上一修订\n" +
 	"  recover [--apply]                              预览或恢复中断的变更\n" +
 	"  uninstall [--apply]                            预览或移除托管服务与规则，保留修订\n" +
@@ -94,7 +95,7 @@ func Run(args []string, source core.Source) error {
 	}
 	fs := flag.NewFlagSet(action, flag.ContinueOnError)
 	var r request
-	var show, nonInteractive, jsonOutput, apply, all, removeCore bool
+	var show, nonInteractive, jsonOutput, apply, all, removeCore, direct bool
 	var format, out, route string
 	r.path = defaultState
 	switch action {
@@ -119,6 +120,8 @@ func Run(args []string, source core.Source) error {
 				return nil
 			})
 			fs.BoolVar(&r.clearUpstream, "clear-upstream", false, "移除全部上游，恢复直连")
+			fs.BoolVar(&r.allowDirect, "allow-direct", false, "中转时同时提供本机直出链接，省略时保留原设置")
+			fs.BoolVar(&r.noDirect, "no-direct", false, "停用本机直出，至少保留一个上游")
 			fs.BoolVar(&r.autoSNI, "auto-sni", false, "从授权资产优选 SNI，正式部署时验证本机 REALITY 连接")
 			fs.StringVar(&r.sniDir, "sni-dir", "", "--auto-sni 的授权资产目录，默认 "+defaultSNIDir)
 		}
@@ -150,7 +153,8 @@ func Run(args []string, source core.Source) error {
 			fs.StringVar(&r.path, "state", defaultState, "独立 select 使用的状态文件")
 		}
 	case "export":
-		fs.Func("upstream", "按名称导出单条线路，多落地导出 JSON 时必填", func(name string) error {
+		fs.BoolVar(&direct, "direct", false, "仅导出本机直出线路，与 --upstream 互斥")
+		fs.Func("upstream", "按名称导出单条中转线路", func(name string) error {
 			if route != "" || !routeName.MatchString(name) {
 				return errors.New("请指定一个有效的线路名称")
 			}
@@ -184,6 +188,18 @@ func Run(args []string, source core.Source) error {
 	}
 	if len(r.upstreamFiles) != 0 && r.clearUpstream {
 		return errors.New("--upstream-file 与 --clear-upstream 互斥")
+	}
+	if r.allowDirect && r.noDirect {
+		return errors.New("--allow-direct 与 --no-direct 互斥")
+	}
+	if r.clearUpstream && r.noDirect {
+		return errors.New("--clear-upstream 恢复直连，与 --no-direct 互斥")
+	}
+	if direct {
+		if route != "" {
+			return errors.New("--direct 与 --upstream 互斥")
+		}
+		route = directRoute
 	}
 	if r.autoSNI && r.target != "" {
 		return errors.New("--auto-sni 与 --target 互斥")
@@ -288,8 +304,8 @@ func Run(args []string, source core.Source) error {
 		fmt.Println("SNI 三次握手及本机 REALITY 转发验证通过")
 	}
 	if len(n.Upstreams) > 0 {
-		fmt.Println(n.publicRoutes().description())
-		fmt.Printf("已验证 %d 条中转线路的本机转发，未核对出口 IP\n", len(n.Upstreams))
+		fmt.Println(n.publicRoutes().description(n.directMode()))
+		fmt.Println("已逐条验证本机转发，未核对出口 IP")
 	}
 	fmt.Printf("Xray %s · %s 已启动并启用开机启动\n入口 %s:%d/TCP · SNI %s · firewalld %s 运行时及永久规则已确认\n外网未验证，请确认云安全组和 NAT 允许该端口。\n", core.Version, unitName, n.Host, n.Port, n.SNI, n.Zone)
 	if len(n.Upstreams) == 0 {
@@ -297,6 +313,9 @@ func Run(args []string, source core.Source) error {
 	} else {
 		for _, route := range n.Upstreams {
 			fmt.Printf("线路 %s · 节点名称 %s\n", route.Name, n.entry(route.Name).displayName())
+		}
+		if n.AllowDirect {
+			fmt.Printf("本机直出 · 节点名称 %s\n", n.entry(directRoute).displayName())
 		}
 	}
 	fmt.Printf("客户端链接已保存至 %s，使用 export 查看。请勿公开分享。\n", filepath.Join(filepath.Dir(path), "revisions", n.id(), "uri.txt"))

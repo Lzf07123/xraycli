@@ -146,6 +146,15 @@ func TestUpstreamInput(t *testing.T) {
 	if err := Run([]string{"up", "--clear-upstream", "--upstream-file", file}, nil); err == nil || !strings.Contains(err.Error(), "互斥") {
 		t.Fatal("conflicting options accepted")
 	}
+	for _, args := range [][]string{
+		{"up", "--allow-direct", "--no-direct"},
+		{"plan", "--clear-upstream", "--no-direct"},
+		{"export", "--direct", "--upstream", "direct"},
+	} {
+		if err := Run(args, nil); err == nil || !strings.Contains(err.Error(), "互斥") {
+			t.Fatal("conflicting direct options accepted", args)
+		}
+	}
 }
 func tcpPort(t *testing.T) int {
 	l, e := net.Listen("tcp4", "127.0.0.1:0")
@@ -186,9 +195,11 @@ func runLocalNode(t *testing.T, exe string, b bundle, port int, dst netip.AddrPo
 	in := server["inbounds"].([]any)[0].(object)
 	in["listen"] = "127.0.0.1"
 	in["streamSettings"].(object)["realitySettings"].(object)["target"] = dst.String()
-	out := server["outbounds"].([]any)[0].(object)
-	if out["protocol"] == "freedom" {
-		out["settings"] = object{"finalRules": []object{{"action": "allow", "ip": []string{"127.0.0.1/32"}, "port": dst.Port()}}}
+	for _, item := range server["outbounds"].([]any) {
+		out := item.(object)
+		if out["protocol"] == "freedom" {
+			out["settings"] = object{"finalRules": []object{{"action": "allow", "ip": []string{"127.0.0.1/32"}, "port": dst.Port()}}}
+		}
 	}
 	runTestCore(t, exe, server, port)
 }
@@ -322,6 +333,42 @@ func TestRealXray(t *testing.T) {
 					t.Fatalf("route %d reached the other exit's target", i)
 				}
 			}
+			t.Run("direct", func(t *testing.T) {
+				// Only the second exit can reach other. The direct route can
+				// reach dst, even while the first upstream is unavailable.
+				mixed := relay
+				mixed.Port = tcpPort(t)
+				mixed.AllowDirect = true
+				mixed.Upstreams = append([]upstream(nil), relay.Upstreams...)
+				mixed.Upstreams[0].Name = defaultRoute
+				mixed.Upstreams[0].Port = tcpPort(t)
+				b, err := mixed.render()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := verifyConfigs(exe, b); err != nil {
+					t.Fatal(err)
+				}
+				runLocalNode(t, exe, b, mixed.Port, dst)
+				for _, tc := range []struct {
+					route     string
+					target    netip.AddrPort
+					reachable bool
+				}{
+					{directRoute, dst, true},
+					{directRoute, targets[1], false},
+					{mixed.Upstreams[1].Name, targets[1], true},
+					{mixed.Upstreams[1].Name, dst, false},
+					{defaultRoute, dst, false},
+				} {
+					ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+					err := verifyTransport(ctx, exe, mixed.entry(tc.route), tc.target, roots)
+					cancel()
+					if (err == nil) != tc.reachable {
+						t.Fatalf("unexpected reachability for %s to %s: %v", tc.route, tc.target, err)
+					}
+				}
+			})
 		})
 	}
 }

@@ -103,6 +103,11 @@ func (d deployment) verifyRoutes(version string, n node) error {
 			return fmt.Errorf("上游 %s 验证失败，%w", up.Name, err)
 		}
 	}
+	if n.AllowDirect {
+		if err := d.verify(version, n.entry(directRoute)); err != nil {
+			return fmt.Errorf("本机直出验证失败，%w", err)
+		}
+	}
 	return nil
 }
 

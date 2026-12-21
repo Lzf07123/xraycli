@@ -27,13 +27,19 @@ func (n node) publicRoutes() publicRoutes {
 	return routes
 }
 
-func (routes publicRoutes) description() string {
+func (routes publicRoutes) description(direct string) string {
 	if len(routes) == 0 {
 		return "出站 · 直连"
 	}
 	var lines []string
 	for _, route := range routes {
 		lines = append(lines, fmt.Sprintf("%s → %s:%d", route.Name, route.Host, route.Port))
+	}
+	switch direct {
+	case directOriginal:
+		lines = append(lines, "本机直出（原入口链接）")
+	case directSeparate:
+		lines = append(lines, "本机直出（独立链接）")
 	}
 	return "出站 · 中转 · " + strings.Join(lines, "，")
 }
@@ -51,6 +57,7 @@ func (routes publicRoutes) names() []string {
 
 type planEndpoint struct {
 	Upstreams publicRoutes `json:"upstreams"`
+	Direct    string       `json:"direct,omitempty"`
 	Host      string       `json:"host,omitempty"`
 	Port      int          `json:"port"`
 	SNI       string       `json:"sni"`
@@ -82,7 +89,7 @@ type deploymentPlan struct {
 func writePlan(out io.Writer, jsonOutput bool, prior serviceState, old selection, current, next node, changes []change, auto *sniReport) error {
 	p := deploymentPlan{
 		AutoSNI: auto,
-		After:   planEndpoint{Host: next.Host, Port: next.Port, SNI: next.SNI, Zone: next.Zone, Version: core.Version, Tag: next.displayName(), Upstreams: next.publicRoutes()},
+		After:   planEndpoint{Host: next.Host, Port: next.Port, SNI: next.SNI, Zone: next.Zone, Version: core.Version, Tag: next.displayName(), Upstreams: next.publicRoutes(), Direct: next.directMode()},
 		Service: "start", Enable: !prior.enabled, ClientChanged: true,
 		Firewall: make([]planRule, 0, len(changes)),
 	}
@@ -91,6 +98,7 @@ func writePlan(out io.Writer, jsonOutput bool, prior serviceState, old selection
 	}
 	if old.Revision != "" {
 		p.Before.Upstreams = current.publicRoutes()
+		p.Before.Direct = current.directMode()
 		p.Before.Tag = current.displayName()
 		p.Before.Revision = old.Revision
 		p.After.Revision = next.id()
@@ -139,7 +147,7 @@ func (p deploymentPlan) text() string {
 			return
 		}
 		fmt.Fprintf(&b, "%s · %s:%d/TCP · SNI %s · 区域 %s · Xray %s · 节点名称 %s\n", label, e.Host, e.Port, e.SNI, e.Zone, e.Version, e.Tag)
-		fmt.Fprintln(&b, e.Upstreams.description())
+		fmt.Fprintln(&b, e.Upstreams.description(e.Direct))
 	}
 	if p.Before == nil {
 		b.WriteString("当前 · 尚未部署\n")
@@ -148,7 +156,7 @@ func (p deploymentPlan) text() string {
 	}
 	endpoint("计划", p.After)
 	if len(p.After.Upstreams) != 0 {
-		b.WriteString("正式部署时逐条验证中转线路，失败则不提交\n")
+		b.WriteString("正式部署时逐条验证全部线路，失败则不提交\n")
 	} else if p.Before != nil && len(p.Before.Upstreams) > 0 {
 		b.WriteString("恢复直连后，原入口凭据将生效，流量从本机出站\n")
 	}
@@ -163,7 +171,8 @@ func (p deploymentPlan) text() string {
 	if p.Enable {
 		b.WriteString("，启用开机启动")
 	}
-	if p.Before != nil && p.Before.Version != "" && !slices.Equal(p.Before.Upstreams.names(), p.After.Upstreams.names()) {
+	if p.ClientChanged && p.Before != nil && p.Before.Version != "" &&
+		(p.Before.Direct != p.After.Direct || !slices.Equal(p.Before.Upstreams.names(), p.After.Upstreams.names())) {
 		b.WriteString(" · 线路列表变更，已移除线路的链接将失效，请更新客户端\n")
 	} else if p.ClientChanged && p.Before != nil && p.Before.Host == p.After.Host && p.Before.Port == p.After.Port && p.Before.SNI == p.After.SNI {
 		b.WriteString(" · 链接显示名变更，连接参数不变\n")

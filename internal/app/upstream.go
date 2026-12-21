@@ -28,7 +28,13 @@ type upstream struct {
 	UUID, SNI, Public, ShortID string
 }
 
-const defaultRoute = "default"
+const (
+	defaultRoute   = "default"
+	directRoute    = "@direct" // Unreachable through a user-supplied upstream name.
+	directOff      = "off"
+	directOriginal = "original"
+	directSeparate = "separate"
+)
 
 var routeName = regexp.MustCompile(`^[\p{L}\p{N}][\p{L}\p{N}_.-]{0,63}$`)
 var uuidPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
@@ -126,15 +132,40 @@ func loadUpstreams(files []string) ([]upstream, error) {
 	return routes, nil
 }
 
+func (n node) hasUpstream(name string) bool {
+	return slices.ContainsFunc(n.Upstreams, func(up upstream) bool { return up.Name == name })
+}
+
+func (n node) directMode() string {
+	if len(n.Upstreams) == 0 {
+		return directOriginal
+	}
+	if !n.AllowDirect {
+		return directOff
+	}
+	if n.RetiredDefault || n.hasUpstream(defaultRoute) {
+		return directSeparate
+	}
+	return directOriginal
+}
+
 // A route's entry credential is independent of the exit and argument order.
 // The default route keeps the pre-relay credential and display name.
 func (n node) entry(name string) node {
+	if name == directRoute && n.directMode() == directOriginal {
+		name = defaultRoute
+	}
 	n.Upstreams = nil
+	n.AllowDirect, n.RetiredDefault = false, false
 	if name != defaultRoute {
 		mac := hmac.New(sha256.New, []byte(n.Private))
 		mac.Write([]byte("xrayctl/entry/" + name))
 		n.UUID = formatUUID(mac.Sum(nil))
-		n.Tag = n.displayName() + "-" + name
+		if name == directRoute {
+			n.Tag = n.displayName() + " [直出]"
+		} else {
+			n.Tag = n.displayName() + "-" + name
+		}
 	}
 	return n
 }
