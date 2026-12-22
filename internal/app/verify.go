@@ -55,6 +55,9 @@ func runChecks(ctx context.Context, count, limit int, failFast bool, check func(
 
 type routeVerifier func(context.Context, node) error
 
+// Cleanup distinguishes forwarding failures from local client setup errors.
+var errForwarding = errors.New("经本机 REALITY 节点访问目标站点失败")
+
 // The core version and target are common to a single batch, never cached
 // between commands or revisions.
 func prepareVerification(ctx context.Context, version, sni string) (routeVerifier, error) {
@@ -131,7 +134,12 @@ func verifyTransport(ctx context.Context, exe string, n node, dst netip.AddrPort
 				continue
 			}
 			if _, err := probe.Handshake(ctx, addr.String(), n.SNI, roots); err != nil {
-				return fmt.Errorf("经本机 REALITY 节点访问目标站点失败，%w", err)
+				var op *net.OpError
+				if errors.As(err, &op) && op.Op == "dial" {
+					// The dial destination is the temporary loopback client.
+					return fmt.Errorf("无法连接本机 Xray 验证客户端，%w", err)
+				}
+				return fmt.Errorf("%w，%w", errForwarding, err)
 			}
 			return nil
 		}
@@ -181,6 +189,10 @@ func (d deployment) verifyRoutes(version string, n node, failFast bool) ([]route
 			name = directRoute
 		}
 		if err := verify(attempt, n.entry(name)); err != nil {
+			if !failFast && ctx.Err() != nil {
+				// A batch deadline can also interrupt an attempt already in flight.
+				return ctx.Err()
+			}
 			return fmt.Errorf("%s 验证失败，%w", routes[i].label(), err)
 		}
 		return nil
@@ -217,7 +229,7 @@ func (d deployment) verifyCurrent(path string, report io.Writer) error {
 	for _, route := range result.Routes {
 		message := route.label() + " 验证通过"
 		if route.err == context.DeadlineExceeded {
-			message = route.label() + " 未执行，总验证时间已用尽"
+			message = route.label() + " 未完成，总验证时间已用尽"
 		} else if route.err != nil {
 			message = route.err.Error()
 		} else if route.Status == "skipped" {

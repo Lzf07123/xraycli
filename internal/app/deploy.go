@@ -78,7 +78,9 @@ func (d deployment) deploymentZone(want string) (string, error) {
 func (d deployment) up(r request) (node, error) {
 	var empty node
 	dir := filepath.Dir(r.path)
-	unlock, e := begin(r.path, r.dry)
+	prune := r.edit == "upstream prune"
+	// Even a cleanup preview probes the live service and needs a stable revision.
+	unlock, e := begin(r.path, r.dry && !prune)
 	if e != nil {
 		return empty, e
 	}
@@ -129,8 +131,28 @@ func (d deployment) up(r request) (node, error) {
 	if e != nil {
 		return empty, e
 	}
-	if r.clearUpstream || len(r.upstreamFiles) != 0 || r.upstreamName != "" {
-		if r.upstreamName != "" {
+	var removed []string
+	if prune {
+		if e = d.service.checkRunning(prior, old.Port); e != nil {
+			return empty, e
+		}
+		if e = verifyRevision(dir, old.Revision, false); e != nil {
+			return empty, e
+		}
+		removed, e = d.failedUpstreams(old.version(), current)
+		if e != nil {
+			return empty, e
+		}
+		if len(removed) == 0 {
+			return current, r.reportPrune(nil, len(current.Upstreams))
+		}
+	}
+	if prune || r.clearUpstream || len(r.upstreamFiles) != 0 || r.upstreamName != "" {
+		if prune {
+			n.Upstreams = slices.DeleteFunc(slices.Clone(current.Upstreams), func(up upstream) bool {
+				return slices.Contains(removed, up.Name)
+			})
+		} else if r.upstreamName != "" {
 			n.Upstreams, e = current.editUpstream(r.edit, r.upstreamName, r.upstreamFile)
 		} else {
 			n.Upstreams, e = loadUpstreams(r.upstreamFiles)
@@ -145,7 +167,7 @@ func (d deployment) up(r request) (node, error) {
 		return empty, errors.New("--no-direct 需要至少一个上游，不能关闭唯一出口")
 	}
 	n.AllowDirect = len(n.Upstreams) > 0 && !r.noDirect && (n.AllowDirect || r.allowDirect)
-	if !r.rollback {
+	if !r.rollback && !prune {
 		n.useCurrentLinkFormat()
 	}
 	owned, runningPID := 0, 0
@@ -160,7 +182,7 @@ func (d deployment) up(r request) (node, error) {
 	}
 	var report *sniReport
 	resolveZone := d.fw.zone
-	if !r.dry {
+	if !r.dry && !prune {
 		resolveZone = d.deploymentZone
 	}
 	s, e := choose(r.options, old, owned, func(names []string, exclude string) (string, error) {
@@ -193,7 +215,13 @@ func (d deployment) up(r request) (node, error) {
 	if e != nil {
 		return empty, e
 	}
+	if prune && len(changes) != 0 {
+		return empty, errors.New("防火墙规则缺失，未清理上游，请运行 doctor 检查")
+	}
 	if r.dry {
+		if prune {
+			return n, r.reportPrune(removed, len(n.Upstreams))
+		}
 		if r.preview != nil {
 			e = writePlan(r.preview, r.jsonPlan, prior, old, current, n, changes, report)
 		}
@@ -262,6 +290,9 @@ func (d deployment) up(r request) (node, error) {
 	}
 	if e = d.apply(r.path, old, s, prior, changes, prepare, update); e != nil {
 		return empty, e
+	}
+	if prune {
+		return n, r.reportPrune(removed, len(n.Upstreams))
 	}
 	return n, nil
 }

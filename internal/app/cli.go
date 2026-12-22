@@ -18,7 +18,7 @@ import (
 	"xrayctl/internal/probe"
 )
 
-const help = "xrayctl v1.1 · RHEL 系 VLESS + REALITY + Vision\n" +
+const help = "xrayctl v1.2 · RHEL 系 VLESS + REALITY + Vision\n" +
 	"  up --host 节点地址 --sni-file domains.txt     按需启动 firewalld，部署节点并生成链接\n" +
 	"  up --host 节点地址 --auto-sni                 从授权资产优选，提交前验证本机 REALITY 连接\n" +
 	"  up --tag 标签                                 追加入口标签，直出时出口沿用该标签，传空字符串清空\n" +
@@ -26,6 +26,7 @@ const help = "xrayctl v1.1 · RHEL 系 VLESS + REALITY + Vision\n" +
 	"  up --allow-direct | --no-direct               中转时启用或停用本机直出线路\n" +
 	"  list [--json]                                 列出本机入口的全部可导出线路，不显示凭据\n" +
 	"  upstream list | add | update | remove         按名称管理单个上游，用 upstream -h 查看参数\n" +
+	"  upstream prune [--apply]                      预览或一键清理连续两次转发失败的上游\n" +
 	"  tag list | add | remove | set                 管理入口标签，用 tag -h 查看参数\n" +
 	"  history [--json]                              列出本节点保留的完整修订，标出当前和上一修订\n" +
 	"  diff [--from 编号] [--to 编号] [--json]       比较本节点修订，默认从上一修订到当前修订\n" +
@@ -113,12 +114,13 @@ func Run(args []string, source core.Source) error {
 		if len(args) == 1 || args[1] == "-h" || args[1] == "--help" {
 			if action == "upstream" {
 				fmt.Println("xrayctl upstream list [--json]\n  upstream add --name 名称 --file 文件 [--allow-direct]\n  upstream update --name 名称 --file 文件\n  upstream remove --name 名称")
+				fmt.Println("  upstream prune [--apply]  清理连续两次转发失败的上游，默认仅预览，保留直出和至少一条上游")
 				fmt.Println("首次添加上游默认关闭本机直出，加 --allow-direct 同时保留直出")
 			} else {
 				fmt.Println("xrayctl tag list [--json]\n  tag add --tag 标签\n  tag remove --tag 标签\n  tag set --tag 标签")
 				fmt.Println("可重复指定 --tag，使用 tag set --tag \"\" 清空")
 			}
-			fmt.Println("添加 --dry-run 可预览变更，预览支持 --json")
+			fmt.Println("增删改命令添加 --dry-run 可预览变更，预览支持 --json")
 			return nil
 		}
 		action += " " + args[1]
@@ -195,6 +197,8 @@ func Run(args []string, source core.Source) error {
 		fs.BoolVar(&r.dry, "dry-run", false, "预览回滚，不写入文件、服务或防火墙")
 	case "status":
 		fs.BoolVar(&jsonOutput, "json", true, "以 JSON 显示服务检查结果，--json=false 显示文本")
+	case "upstream prune":
+		fs.BoolVar(&apply, "apply", false, "重新检测并清理连续两次转发失败的上游，默认仅预览。实际移除会重启 "+unitName)
 	case "prune", "uninstall", "recover":
 		fs.BoolVar(&apply, "apply", false, "执行变更，默认仅预览")
 		if action == "prune" {
@@ -267,7 +271,7 @@ func Run(args []string, source core.Source) error {
 	if r.sniDir != "" && (!r.autoSNI || r.pool != "") {
 		return errors.New("--sni-dir 需配合 --auto-sni 使用，且与 --sni-file 互斥")
 	}
-	if action == "plan" || (!apply && (action == "prune" || action == "recover" || action == "uninstall")) {
+	if action == "plan" || (!apply && (action == "prune" || action == "upstream prune" || action == "recover" || action == "uninstall")) {
 		r.dry = true
 	}
 	if r.jsonPlan && !r.dry {
@@ -351,6 +355,10 @@ func Run(args []string, source core.Source) error {
 		return d.recover(path, apply)
 	case "prune":
 		return d.prune(path, apply, all)
+	case "upstream prune":
+		r.edit, r.preview = action, os.Stdout
+		_, err := d.up(r)
+		return err
 	case "uninstall":
 		return d.uninstall(path, apply, removeCore)
 	case "export":

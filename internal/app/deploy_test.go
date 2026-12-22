@@ -497,6 +497,100 @@ func TestUpstreamEdits(t *testing.T) {
 	}
 }
 
+func TestPruneUpstreams(t *testing.T) {
+	d, r, m, fw := setup(t)
+	d.checkUpstream = func(context.Context, upstream) error { return nil }
+	d.prepareVerify = mockVerification(func(context.Context, node) error { return nil })
+	r.allowDirect = true
+	for _, name := range []string{"A", "B", "C", defaultRoute} {
+		file := writeTestLink(t, filepath.Dir(r.path), name+".uri", testNode(t))
+		r.upstreamFiles = append(r.upstreamFiles, name+"="+file)
+	}
+	current := deployForTest(t, d, r)
+	var out bytes.Buffer
+	r = request{options: options{path: r.path, dry: true}, edit: "upstream prune", preview: &out}
+	batch := 0
+	d.prepareVerify = func(context.Context, string, string) (routeVerifier, error) {
+		batch++
+		return func(_ context.Context, entry node) error {
+			switch entry.UUID {
+			case current.entry("B").UUID, current.entry(defaultRoute).UUID:
+				return errors.Join(errForwarding, errors.New("vless://"+current.UUID))
+			case current.entry("A").UUID:
+				if batch == 1 {
+					return errForwarding
+				}
+			}
+			return nil
+		}, nil
+	}
+	preview := deployForTest(t, d, r)
+	if s, err := load(r.path); err != nil || s.Revision != current.id() || m.starts != 1 || batch != 2 ||
+		!strings.Contains(out.String(), "B、default") || !strings.Contains(out.String(), "--apply") {
+		t.Fatal("cleanup preview changed the deployment or missed failed routes", err)
+	}
+	r.dry, batch = false, 0
+	next := deployForTest(t, d, r)
+	if batch != 3 || m.starts != 2 || fw.writes != 2 || next.id() != preview.id() || len(next.Upstreams) != 2 ||
+		next.Upstreams[0] != current.Upstreams[0] || next.Upstreams[1] != current.Upstreams[2] ||
+		next.directMode() != directSeparate || next.entry(directRoute).UUID != current.entry(directRoute).UUID {
+		t.Fatal("cleanup did not preserve recovered and healthy routes or the separate direct identity")
+	}
+	if strings.Contains(out.String(), current.UUID) || !strings.Contains(out.String(), "已清理 2 条") {
+		t.Fatal("unsafe or incomplete cleanup report")
+	}
+	if got := deployForTest(t, d, r); got.id() != next.id() || m.starts != 2 || batch != 4 {
+		t.Fatal("cleaning healthy routes caused a restart")
+	}
+	if s, err := load(r.path); err != nil || s.Revision != next.id() || s.Previous != current.id() {
+		t.Fatal("cleanup lost the prior revision", err)
+	}
+}
+
+func TestPruneRejectsUnsafeChanges(t *testing.T) {
+	d, r, m, fw := setup(t)
+	d.checkUpstream = func(context.Context, upstream) error { return nil }
+	d.prepareVerify = mockVerification(func(context.Context, node) error { return nil })
+	dir := filepath.Dir(r.path)
+	r.allowDirect = true
+	r.upstreamFiles = []string{"A=" + writeTestLink(t, dir, "a.uri", testNode(t)), "B=" + writeTestLink(t, dir, "b.uri", testNode(t))}
+	current := deployForTest(t, d, r)
+	r = request{options: options{path: r.path}, edit: "upstream prune", preview: io.Discard}
+	for _, failure := range []string{"all relays", "direct", "client", "preparation", "after restart"} {
+		batch, starts := 0, m.starts
+		d.prepareVerify = func(context.Context, string, string) (routeVerifier, error) {
+			batch++
+			if failure == "preparation" && batch == 2 {
+				return nil, errors.New(current.Private)
+			}
+			return func(_ context.Context, entry node) error {
+				if entry.UUID == current.entry("A").UUID {
+					return errForwarding
+				}
+				if failure == "client" && batch == 2 {
+					return context.DeadlineExceeded
+				}
+				if failure == "all relays" && entry.UUID == current.entry("B").UUID ||
+					failure == "direct" && entry.UUID == current.entry(directRoute).UUID ||
+					failure == "after restart" && batch == 3 {
+					return errForwarding
+				}
+				return nil
+			}, nil
+		}
+		if _, err := d.up(r); err == nil || strings.Contains(err.Error(), current.Private) {
+			t.Fatal("unsafe cleanup was accepted or exposed credentials", failure)
+		}
+		if failure == "after restart" {
+			starts += 2 // activation and restoration
+		}
+		s, err := load(r.path)
+		if err != nil || s.Revision != current.id() || m.starts != starts || fw.writes != 2 || checkPending(r.path) != nil {
+			t.Fatal("failed cleanup changed the active deployment", failure, err)
+		}
+	}
+}
+
 func TestDirectAlongsideRelay(t *testing.T) {
 	for _, tt := range []struct{ name, spec, mode string }{
 		{"named", "direct=", directOriginal},

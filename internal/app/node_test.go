@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -382,6 +383,9 @@ func TestRealXray(t *testing.T) {
 					cancel()
 					if (err == nil) != tc.reachable {
 						t.Fatalf("unexpected reachability for %s to %s: %v", tc.route, tc.target, err)
+					}
+					if tc.route == defaultRoute && !errors.Is(err, errForwarding) {
+						t.Fatal("unavailable relay was not recognized as a forwarding failure", err)
 					}
 				}
 			})

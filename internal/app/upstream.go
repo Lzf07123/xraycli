@@ -178,6 +178,64 @@ func (n node) editUpstream(action, name, path string) ([]upstream, error) {
 	return sortedUpstreams(routes)
 }
 
+// Verify the same live revision twice. Each round needs a working relay as
+// a control, even when the entry also provides a working direct route.
+func (d deployment) failedUpstreams(version string, n node) ([]string, error) {
+	if len(n.Upstreams) == 0 {
+		return nil, nil
+	}
+	failures := make(map[string]int)
+	for range 2 {
+		routes, err := d.verifyRoutes(version, n, false)
+		if err == nil {
+			return nil, nil
+		}
+		working := false
+		for _, route := range routes {
+			if route.Status == "pass" {
+				if route.Kind == "upstream" {
+					working = true
+				}
+				continue
+			}
+			if route.Status != "fail" || !errors.Is(route.err, errForwarding) {
+				return nil, fmt.Errorf("%s 检测未完成，未清理，请运行 doctor 检查", route.label())
+			}
+			if route.Kind == "direct" {
+				return nil, errors.New("本机直出验证失败，未清理上游")
+			}
+			failures[route.Name]++
+		}
+		if !working {
+			return nil, errors.New("所有上游均未通过转发验证，已保留全部线路")
+		}
+	}
+	var removed []string
+	for _, up := range n.Upstreams {
+		if failures[up.Name] == 2 {
+			removed = append(removed, up.Name)
+		}
+	}
+	return removed, nil
+}
+
+func (r request) reportPrune(removed []string, kept int) error {
+	if r.preview == nil {
+		return nil
+	}
+	if len(removed) == 0 {
+		_, err := fmt.Fprintln(r.preview, "没有需要清理的上游，配置未变")
+		return err
+	}
+	action, hint := "已清理", "剩余线路已通过转发验证，请更新客户端。"
+	if r.dry {
+		action, hint = "仅预览 · 待清理", "添加 --apply 重新检测并清理，变更会重启 "+unitName+"。"
+	}
+	_, err := fmt.Fprintf(r.preview, "%s %d 条连续两次转发失败的上游 · %s\n保留 %d 条上游，直出设置不变。%s\n",
+		action, len(removed), strings.Join(removed, "、"), kept, hint)
+	return err
+}
+
 func (n node) hasUpstream(name string) bool {
 	return slices.ContainsFunc(n.Upstreams, func(up upstream) bool { return up.Name == name })
 }
