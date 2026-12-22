@@ -59,6 +59,8 @@ sudo /usr/local/bin/xrayctl status --json=false
 | --- | --- |
 | 自动优选 SNI 并验证握手 | [授权目录、候选排名与部署](docs/installation.md#自动优选-sni) |
 | 单独验证当前节点 | `sudo /usr/local/bin/xrayctl verify`，通过本机节点完成目标站点 TLS 握手 |
+| 一次检查服务、防火墙、SNI 和各条线路 | [一键诊断](docs/operations.md#一键诊断)，使用 `doctor` 或 `doctor --json` |
+| 比较上一修订和当前修订 | [配置差异](docs/operations.md#比较修订)，使用 `diff` 或 `diff --json` |
 | 查看本机状态 | `sudo /usr/local/bin/xrayctl status`，默认输出 JSON |
 | 查看线路、管理单条上游和入口标签 | [节点管理](docs/operations.md#节点管理)，使用 `list`、`upstream` 和 `tag` |
 | 查看可回滚的修订编号 | `sudo /usr/local/bin/xrayctl history` |

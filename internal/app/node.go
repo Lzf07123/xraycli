@@ -295,6 +295,20 @@ func (n node) sameIdentity(other node) bool {
 	return n.UUID == other.UUID && n.Private == other.Private && n.ShortID == other.ShortID
 }
 
+func (n node) relatedRevision(dir, id string) (node, error) {
+	if err := verifyRevision(dir, id, false); err != nil {
+		return node{}, fmt.Errorf("无法验证目标修订 %s，%w", id, err)
+	}
+	other, err := readNode(dir, id)
+	if err != nil {
+		return node{}, err
+	}
+	if !n.sameIdentity(other) {
+		return node{}, errors.New("目标修订不属于当前节点")
+	}
+	return other, nil
+}
+
 func readNode(dir, id string) (node, error) {
 	var n node
 	if !revisionID.MatchString(id) {

@@ -4,14 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"xrayctl/internal/core"
+	"xrayctl/internal/probe"
 )
 
 func deployForTest(t *testing.T, d deployment, r request) node {
@@ -97,6 +100,107 @@ func TestInventoryAndRevisionHistory(t *testing.T) {
 	out.Reset()
 	if err := showInventory(r.path, "list", true, &out); err == nil || !strings.Contains(err.Error(), "recover") || out.Len() != 0 {
 		t.Fatal("query ignored an unfinished transaction")
+	}
+}
+
+func TestDoctorReportsIndependentChecks(t *testing.T) {
+	d, r, m, fw := setup(t)
+	n := deployForTest(t, d, r)
+	measured, verified := 0, 0
+	d.measure = func(_ context.Context, name string) probe.Result {
+		measured++
+		return probe.Result{Name: name, Passed: probe.Samples, Latency: time.Millisecond, Expiry: time.Now().Add(time.Hour)}
+	}
+	d.prepareVerify = mockVerification(func(context.Context, node) error { verified++; return nil })
+	check := func(ok bool, want map[string]string) {
+		t.Helper()
+		report, checkErr := d.inspectCurrent(r.path, true)
+		var out bytes.Buffer
+		if err := report.write(&out, true, checkErr); (err == nil) != ok || (checkErr == nil) != ok {
+			t.Fatal("incorrect diagnostic exit status", err)
+		}
+		var got diagnosis
+		if err := json.Unmarshal(out.Bytes(), &got); err != nil || got.OK != ok || got.External != "unverified" || got.Routes == nil {
+			t.Fatal("invalid diagnostic JSON", err)
+		}
+		for _, item := range got.Checks {
+			if want[item.ID] == item.Status {
+				delete(want, item.ID)
+			}
+		}
+		if len(want) != 0 {
+			t.Fatal("missing checks", want)
+		}
+		if ok && (got.SNI == nil || got.SNI.Passed != probe.Samples || got.SNI.MeanMS != 1 ||
+			len(got.Routes) != 1 || got.Routes[0].Kind != "direct" || got.Routes[0].Status != "pass") {
+			t.Fatal("missing SNI or direct route result")
+		}
+		out.Reset()
+		if err := report.write(&out, false, checkErr); (err == nil) != ok || !strings.Contains(out.String(), "公网入口和出口 IP 未验证") {
+			t.Fatal("incorrect text report", err)
+		}
+	}
+	check(true, map[string]string{"revision": "pass", "files": "pass", "routes": "pass", "listening": "pass", "sni": "pass"})
+	fw.zones = ""
+	clear(fw.rules)
+	m.active, m.enabled = false, false
+	check(false, map[string]string{"active": "fail", "enabled": "fail", "listening": "fail", "zone_active": "fail",
+		"runtime": "fail", "permanent": "fail", "sni": "pass", "routes": "skipped"})
+	m.active, m.enabled, fw.inactive = true, true, true
+	check(false, map[string]string{"firewall": "fail", "routes": "pass"})
+	if err := save(filepath.Join(filepath.Dir(r.path), "revisions", n.id(), "client.json"), []byte("changed")); err != nil {
+		t.Fatal(err)
+	}
+	check(false, map[string]string{"revision": "fail", "sni": "skipped", "routes": "skipped"})
+	if err := save(r.path+".pending", []byte("pending")); err != nil {
+		t.Fatal(err)
+	}
+	check(false, map[string]string{"state": "fail"})
+	if measured != 3 || verified != 2 || m.starts != 1 || fw.writes != 2 || !fw.inactive {
+		t.Fatal("doctor modified host state or attempted an unsafe probe")
+	}
+}
+
+func TestStructuredVerification(t *testing.T) {
+	d, r, _, _ := setup(t)
+	exit := testNode(t)
+	r.upstreamFiles = []string{"日本=" + writeTestLink(t, filepath.Dir(r.path), "exit.uri", exit)}
+	r.allowDirect = true
+	d.checkUpstream = func(context.Context, upstream) error { return nil }
+	d.prepareVerify = mockVerification(func(context.Context, node) error { return nil })
+	n := deployForTest(t, d, r)
+	d.prepareVerify = mockVerification(func(_ context.Context, entry node) error {
+		if entry.UUID == n.entry("日本").UUID {
+			return errors.Join(context.DeadlineExceeded, errors.New("vless://"+exit.UUID))
+		}
+		return nil
+	})
+	for _, setupFailure := range []bool{false, true} {
+		if setupFailure {
+			d.prepareVerify = func(context.Context, string, string) (routeVerifier, error) { return nil, errors.New(n.Private) }
+		}
+		report, err := d.inspectCurrent(r.path, false)
+		var out bytes.Buffer
+		writeErr := report.write(&out, true, err)
+		if err == nil || writeErr == nil || !json.Valid(out.Bytes()) || len(report.Routes) != 2 || report.SNI != nil {
+			t.Fatal("incomplete verification failure")
+		}
+		for _, secret := range []string{"vless://", exit.UUID, n.UUID, n.Private, n.ShortID, n.Upstreams[0].Public} {
+			if strings.Contains(out.String()+writeErr.Error(), secret) {
+				t.Fatal("structured verification exposed a credential")
+			}
+		}
+		first, last := report.Routes[0], report.Routes[1]
+		if first.Name != "日本" || last.Kind != "direct" {
+			t.Fatal("changed route order")
+		}
+		if setupFailure {
+			if first.Status != "skipped" || last.Status != "skipped" || first.Reason != "preparation_failed" {
+				t.Fatal("preparation failure was reported as an attempted check")
+			}
+		} else if first.Status != "fail" || first.Reason != "timeout" || last.Status != "pass" {
+			t.Fatal("lost partial results")
+		}
 	}
 }
 

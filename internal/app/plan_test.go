@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -89,5 +90,85 @@ func TestPreviewFlagsRejectWrites(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), args[len(args)-1]) {
 			t.Fatal(args, err)
 		}
+	}
+}
+
+func TestRevisionDiff(t *testing.T) {
+	d, r, m, fw := setup(t)
+	dir := filepath.Dir(r.path)
+	base := deployForTest(t, d, r)
+	var out bytes.Buffer
+	if err := showDiff(r.path, "", "", true, &out); err == nil || out.Len() != 0 {
+		t.Fatal("missing previous revision compared as an empty configuration")
+	}
+	r.tags = []string{"香港", "01"}
+	tagged := deployForTest(t, d, r)
+	d.checkUpstream = func(context.Context, upstream) error { return nil }
+	d.prepareVerify = mockVerification(func(context.Context, node) error { return nil })
+	a, b := testNode(t), testNode(t)
+	r.upstreamFiles = []string{"tw=" + writeTestLink(t, dir, "a.uri", a)}
+	first := deployForTest(t, d, r)
+	r.upstreamFiles = []string{"tw=" + writeTestLink(t, dir, "b.uri", b)}
+	next := deployForTest(t, d, r)
+	read := func(from, to string) revisionDiff {
+		t.Helper()
+		out.Reset()
+		if err := showDiff(r.path, from, to, true, &out); err != nil {
+			t.Fatal(err)
+		}
+		var diff revisionDiff
+		if err := json.Unmarshal(out.Bytes(), &diff); err != nil || diff.Changes == nil {
+			t.Fatal("invalid diff JSON", err)
+		}
+		return diff
+	}
+	diff := read("", "")
+	if diff.From != first.id() || diff.To != next.id() || !diff.Changed || !diff.ServerChanged || diff.ClientChanged ||
+		len(diff.Changes) != 1 || !diff.Changes[0].CredentialsChanged || diff.Changes[0].Name != "tw" {
+		t.Fatal("missed credential-only change")
+	}
+	if err := showDiff(r.path, first.id(), next.id(), false, &out); err != nil || !strings.Contains(out.String(), "上游凭据已变更") {
+		t.Fatal("missing change in text", err)
+	}
+	for _, secret := range []string{next.Private, next.UUID, next.ShortID, a.UUID, b.UUID, a.ShortID, b.ShortID, next.Upstreams[0].Public, "vless://"} {
+		if strings.Contains(out.String(), secret) {
+			t.Fatal("credential in revision diff")
+		}
+	}
+	diff = read(base.id(), tagged.id())
+	if diff.ServerChanged || !diff.ClientChanged || len(diff.Changes) != 1 || diff.Changes[0].Field != "tags" {
+		t.Fatal("incorrect tag-only change")
+	}
+	diff = read(next.id(), tagged.id())
+	if len(diff.Changes) != 2 || diff.Changes[0].Field != "direct" || diff.Changes[1].After != nil ||
+		diff.Changes[1].Name != "tw" || !diff.ClientChanged || !diff.ServerChanged {
+		t.Fatal("missing removed route or direct change")
+	}
+	diff = read(tagged.id(), first.id())
+	if len(diff.Changes) != 2 || diff.Changes[1].Before != nil || diff.Changes[1].After == nil {
+		t.Fatal("missing added route")
+	}
+	if same := read(next.id(), ""); same.Changed || same.ClientChanged || same.ServerChanged || len(same.Changes) != 0 {
+		t.Fatal("same revision reported as different")
+	}
+	foreign := testNode(t)
+	bundle, err := foreign.render()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := storeNode(dir, foreign, bundle); err != nil {
+		t.Fatal(err)
+	}
+	if err := save(filepath.Join(dir, "revisions", tagged.id(), "uri.txt"), []byte("corrupt")); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{tagged.id(), foreign.id(), "../invalid", strings.Repeat("a", 64)} {
+		out.Reset()
+		if err := showDiff(r.path, base.id(), id, true, &out); err == nil || out.Len() != 0 {
+			t.Fatal("invalid revision compared")
+		}
+	}
+	if s, err := load(r.path); err != nil || s.Revision != next.id() || s.Previous != first.id() || m.starts != 3 || fw.writes != 2 {
+		t.Fatal("diff changed deployment state", err)
 	}
 }

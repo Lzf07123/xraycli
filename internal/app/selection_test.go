@@ -6,13 +6,17 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"math/big"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"xrayctl/internal/probe"
 )
 
 func TestStateAndRotation(t *testing.T) {
@@ -105,5 +109,31 @@ func TestSNIInventory(t *testing.T) {
 		if err := Run(args, nil); err == nil {
 			t.Fatal("accepted conflicting flags", args)
 		}
+	}
+}
+
+func TestStructuredSNIResults(t *testing.T) {
+	results := []probe.Result{
+		{Name: "one.test", Passed: 3, Latency: 2500 * time.Microsecond, Expiry: time.Unix(1800000000, 0)},
+		{Name: "two.test", Err: errors.New("private transport details")},
+	}
+	var out bytes.Buffer
+	if err := writeSNIResults(&out, "best", results, nil); err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		OK      bool
+		Best    string
+		Results []sniResult
+	}
+	if err := json.Unmarshal(out.Bytes(), &got); err != nil || !got.OK || got.Best != "one.test" ||
+		len(got.Results) != 2 || got.Results[0].MeanMS != 2.5 || got.Results[0].ExpiresAt == "" || got.Results[1].OK ||
+		strings.Contains(out.String(), "private") || strings.Contains(out.String(), "0001-01-01") {
+		t.Fatal("inaccurate or sensitive SNI output", err)
+	}
+	out.Reset()
+	if err := runSNI([]string{"best", "--sni-file", filepath.Join(t.TempDir(), "missing"), "--json"}, &out); err == nil ||
+		!json.Valid(out.Bytes()) || !strings.Contains(out.String(), `"ok": false`) || !strings.Contains(out.String(), `"results": []`) {
+		t.Fatal("missing structured input failure")
 	}
 }

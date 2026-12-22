@@ -18,7 +18,7 @@ import (
 	"xrayctl/internal/probe"
 )
 
-const help = "xrayctl v1.0 · RHEL 系 VLESS + REALITY + Vision\n" +
+const help = "xrayctl v1.1 · RHEL 系 VLESS + REALITY + Vision\n" +
 	"  up --host 节点地址 --sni-file domains.txt     按需启动 firewalld，部署节点并生成链接\n" +
 	"  up --host 节点地址 --auto-sni                 从授权资产优选，提交前验证本机 REALITY 连接\n" +
 	"  up --tag 标签                                 追加入口标签，直出时出口沿用该标签，传空字符串清空\n" +
@@ -28,8 +28,10 @@ const help = "xrayctl v1.0 · RHEL 系 VLESS + REALITY + Vision\n" +
 	"  upstream list | add | update | remove         按名称管理单个上游，用 upstream -h 查看参数\n" +
 	"  tag list | add | remove | set                 管理入口标签，用 tag -h 查看参数\n" +
 	"  history [--json]                              列出本节点保留的完整修订，标出当前和上一修订\n" +
-	"  sni list | best | check                       列出候选、推荐站点或检查当前 SNI\n" +
-	"  verify                                        验证 REALITY 和目标 TLS 握手，汇总各条线路结果\n" +
+	"  diff [--from 编号] [--to 编号] [--json]       比较本节点修订，默认从上一修订到当前修订\n" +
+	"  doctor [--json]                               一次检查修订、服务、监听、防火墙、SNI 和各条线路\n" +
+	"  sni list | best | check                       列出候选、推荐站点或检查当前 SNI，后两项支持 --json\n" +
+	"  verify [--json]                               验证 REALITY 和目标 TLS 握手，汇总各条线路结果\n" +
 	"  plan [--json]                                 预览配置、服务与规则变更\n" +
 	"  up --upgrade-core                             迁移到内置核心版本\n" +
 	"  status [--json=false]                          检查服务、活动区域与防火墙规则\n" +
@@ -51,6 +53,16 @@ func (r *request) setTag(tag string) error {
 	}
 	r.tags = append(r.tags, tag)
 	return nil
+}
+
+func revisionFlag(target *string) func(string) error {
+	return func(id string) error {
+		if *target != "" || !revisionID.MatchString(id) {
+			return errors.New("请指定一个完整的 64 位小写十六进制修订号")
+		}
+		*target = id
+		return nil
+	}
 }
 
 func prompt(r *request) error {
@@ -115,7 +127,7 @@ func Run(args []string, source core.Source) error {
 	fs := flag.NewFlagSet(action, flag.ContinueOnError)
 	var r request
 	var show, nonInteractive, jsonOutput, apply, all, removeCore, direct, query bool
-	var format, out, route string
+	var format, out, route, from, to string
 	r.path = defaultState
 	switch action {
 	case "plan", "up", "select":
@@ -171,19 +183,15 @@ func Run(args []string, source core.Source) error {
 	case "tag add", "tag remove", "tag set":
 		r.edit = action
 		fs.Func("tag", "入口标签，可重复指定，set 传单个空字符串清空", r.setTag)
-	case "verify":
-		fs.Usage = func() {
-			fmt.Fprintln(fs.Output(), "xrayctl verify · 按线路汇总本机 REALITY 转发和目标 TLS 握手结果，不检查公网入口或出口 IP")
-		}
+	case "diff":
+		fs.Func("from", "起始修订号，默认上一修订", revisionFlag(&from))
+		fs.Func("to", "目标修订号，默认当前修订", revisionFlag(&to))
+		fs.BoolVar(&jsonOutput, "json", false, "以 JSON 显示修订差异，不输出凭据")
+	case "verify", "doctor":
+		fs.BoolVar(&jsonOutput, "json", false, "以 JSON 汇总本机检查与各条线路结果，公网入口和出口 IP 未验证")
 	case "rollback":
 		r.rollback = true
-		fs.Func("revision", "要恢复的完整修订号，自动化重试时固定使用同一编号", func(id string) error {
-			if !revisionID.MatchString(id) {
-				return errors.New("请指定完整的 64 位小写十六进制修订号")
-			}
-			r.revision = id
-			return nil
-		})
+		fs.Func("revision", "要恢复的完整修订号，自动化重试时固定使用同一编号", revisionFlag(&r.revision))
 		fs.BoolVar(&r.dry, "dry-run", false, "预览回滚，不写入文件、服务或防火墙")
 	case "status":
 		fs.BoolVar(&jsonOutput, "json", true, "以 JSON 显示服务检查结果，--json=false 显示文本")
@@ -271,15 +279,25 @@ func Run(args []string, source core.Source) error {
 			return errors.New("--show-uri 仅限正式部署的交互终端，自动化请使用 export --out")
 		}
 	}
+	diagnostic := action == "doctor" || action == "verify"
 	if e := checkPlatform(); e != nil {
+		if diagnostic && jsonOutput {
+			return diagnosticFailure(os.Stdout, "platform", e.Error())
+		}
 		return e
 	}
 	path, e := filepath.Abs(r.path)
 	if e != nil {
 		return e
 	}
-	if e = preparePath(path, query || r.dry || action == "status" || action == "export" || action == "verify"); e != nil {
+	if e = preparePath(path, query || r.dry || action == "status" || action == "export" || action == "diff" || diagnostic); e != nil {
+		if diagnostic && jsonOutput {
+			return diagnosticFailure(os.Stdout, "path", "请检查状态文件路径、所有者和权限")
+		}
 		return e
+	}
+	if action == "diff" {
+		return showDiff(path, from, to, jsonOutput, os.Stdout)
 	}
 	if query {
 		return showInventory(path, action, jsonOutput, os.Stdout)
@@ -315,13 +333,18 @@ func Run(args []string, source core.Source) error {
 	if path != defaultState {
 		d.service = service{}
 	}
-	switch action {
-	case "verify":
+	if diagnostic {
+		if action == "doctor" || jsonOutput {
+			result, checkErr := d.inspectCurrent(path, action == "doctor")
+			return result.write(os.Stdout, jsonOutput, checkErr)
+		}
 		if e := d.verifyCurrent(path, os.Stdout); e != nil {
 			return e
 		}
 		fmt.Println("全部线路的本机 REALITY 转发和目标 TLS 1.3、HTTP/2 握手通过，公网入口和出口 IP 未验证")
 		return nil
+	}
+	switch action {
 	case "status":
 		return d.status(path, jsonOutput, os.Stdout)
 	case "recover":

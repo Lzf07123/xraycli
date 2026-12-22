@@ -138,79 +138,94 @@ func verifyTransport(ctx context.Context, exe string, n node, dst netip.AddrPort
 	}
 }
 
-// Deployment stops on the first failure. Standalone verify prints every
-// result in route order, independent of the order in which clients finish.
-func (d deployment) verifyRoutes(version string, n node, report io.Writer) error {
+type routeResult struct {
+	Kind   string `json:"kind"`
+	Name   string `json:"name,omitempty"`
+	Status string `json:"status"`
+	Reason string `json:"reason,omitempty"`
+	// Keep raw errors out of machine-readable reports.
+	err error
+}
+
+func (r routeResult) label() string {
+	if r.Kind == "direct" {
+		return "本机直出"
+	}
+	return "上游 " + r.Name
+}
+
+// Deployment stops on the first failure. Diagnostics collect every result
+// in route order, independent of the order in which clients finish.
+func (d deployment) verifyRoutes(version string, n node, failFast bool) ([]routeResult, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	verify, err := d.prepareVerify(ctx, version, n.SNI)
-	if err != nil {
-		return fmt.Errorf("无法开始线路验证，%w", err)
-	}
-	type route struct{ name, label string }
-	routes := make([]route, 0, len(n.Upstreams)+1)
+	routes := make([]routeResult, 0, len(n.Upstreams)+1)
 	for _, up := range n.Upstreams {
-		routes = append(routes, route{up.Name, "上游 " + up.Name})
+		routes = append(routes, routeResult{Kind: "upstream", Name: up.Name, Status: "skipped"})
 	}
 	if len(n.Upstreams) == 0 || n.AllowDirect {
-		routes = append(routes, route{directRoute, "本机直出"})
+		routes = append(routes, routeResult{Kind: "direct", Status: "skipped"})
 	}
-	results, err := runChecks(ctx, len(routes), 2, report == nil, func(ctx context.Context, i int) error {
+	verify, err := d.prepareVerify(ctx, version, n.SNI)
+	if err != nil {
+		for i := range routes {
+			routes[i].Reason = "preparation_failed"
+		}
+		return routes, fmt.Errorf("无法开始线路验证，%w", err)
+	}
+	results, err := runChecks(ctx, len(routes), 2, failFast, func(ctx context.Context, i int) error {
 		attempt, stop := context.WithTimeout(ctx, 15*time.Second)
 		defer stop()
-		if err := verify(attempt, n.entry(routes[i].name)); err != nil {
-			return fmt.Errorf("%s 验证失败，%w", routes[i].label, err)
+		name := routes[i].Name
+		if routes[i].Kind == "direct" {
+			name = directRoute
+		}
+		if err := verify(attempt, n.entry(name)); err != nil {
+			return fmt.Errorf("%s 验证失败，%w", routes[i].label(), err)
 		}
 		return nil
 	})
-	if err != nil || report == nil {
-		return err
+	if failFast {
+		return nil, err
 	}
 	failed := 0
 	for i, result := range results {
-		message := routes[i].label + " 验证通过"
-		if result != nil {
+		routes[i].err = result
+		switch result {
+		case nil:
+			routes[i].Status = "pass"
+		case context.DeadlineExceeded:
+			routes[i].Reason = "batch_timeout"
 			failed++
-			if result == context.DeadlineExceeded {
-				message = routes[i].label + " 未执行，总验证时间已用尽"
-			} else {
-				message = result.Error()
+		default:
+			routes[i].Status = "fail"
+			routes[i].Reason = "verification_failed"
+			if errors.Is(result, context.DeadlineExceeded) {
+				routes[i].Reason = "timeout"
 			}
-		}
-		if _, err := fmt.Fprintln(report, message); err != nil {
-			return err
+			failed++
 		}
 	}
 	if failed != 0 {
-		return fmt.Errorf("%d 条线路中有 %d 条未通过验证", len(routes), failed)
+		return routes, fmt.Errorf("%d 条线路中有 %d 条未通过验证", len(routes), failed)
 	}
-	return nil
+	return routes, nil
 }
 
 func (d deployment) verifyCurrent(path string, report io.Writer) error {
-	unlock, err := begin(path, false)
-	if err != nil {
-		return err
+	result, err := d.inspectCurrent(path, false)
+	for _, route := range result.Routes {
+		message := route.label() + " 验证通过"
+		if route.err == context.DeadlineExceeded {
+			message = route.label() + " 未执行，总验证时间已用尽"
+		} else if route.err != nil {
+			message = route.err.Error()
+		} else if route.Status == "skipped" {
+			continue
+		}
+		if _, e := fmt.Fprintln(report, message); e != nil {
+			return e
+		}
 	}
-	defer unlock()
-	s, err := load(path)
-	if err != nil {
-		return err
-	}
-	if s.Revision == "" {
-		return errors.New("没有已部署的节点")
-	}
-	dir := filepath.Dir(path)
-	state, err := d.service.checkFiles(dir, s)
-	if err != nil {
-		return err
-	}
-	if err = d.service.checkRunning(state, s.Port); err != nil {
-		return err
-	}
-	n, err := readNode(dir, s.Revision)
-	if err != nil {
-		return err
-	}
-	return d.verifyRoutes(s.version(), n, report)
+	return err
 }

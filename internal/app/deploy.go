@@ -113,15 +113,9 @@ func (d deployment) up(r request) (node, error) {
 		if old.Revision == "" || r.revision == "" {
 			return empty, errors.New("没有可回滚的历史修订")
 		}
-		if e = verifyRevision(dir, r.revision, false); e != nil {
-			return empty, fmt.Errorf("无法验证目标修订 %s，%w", r.revision, e)
-		}
-		n, e = readNode(dir, r.revision)
+		n, e = current.relatedRevision(dir, r.revision)
 		if e != nil {
 			return empty, e
-		}
-		if !n.sameIdentity(current) {
-			return empty, errors.New("目标修订不属于当前节点，拒绝恢复其他节点的凭据")
 		}
 		r.target, r.port, r.zone, r.host = n.SNI, n.Port, n.Zone, n.Host
 	}
@@ -236,7 +230,7 @@ func (d deployment) up(r request) (node, error) {
 	}
 	verify := func() error {
 		if r.autoSNI || len(n.Upstreams) > 0 {
-			if err := d.verifyRoutes(core.Version, n, nil); err != nil {
+			if _, err := d.verifyRoutes(core.Version, n, true); err != nil {
 				return fmt.Errorf("本机 REALITY 验证失败，%w", err)
 			}
 		}

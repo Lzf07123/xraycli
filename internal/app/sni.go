@@ -94,11 +94,25 @@ type sniReport struct {
 	Passed    int     `json:"passed"`
 	Samples   int     `json:"samples"`
 	MeanMS    float64 `json:"mean_ms"`
-	ExpiresAt string  `json:"expires_at"`
+	ExpiresAt string  `json:"expires_at,omitempty"`
 }
 
 func summarize(r probe.Result) *sniReport {
-	return &sniReport{r.Passed, probe.Samples, float64(r.Latency.Microseconds()) / 1000, r.Expiry.UTC().Format(time.RFC3339)}
+	s := &sniReport{Passed: r.Passed, Samples: probe.Samples, MeanMS: float64(r.Latency.Microseconds()) / 1000}
+	if !r.Expiry.IsZero() {
+		s.ExpiresAt = r.Expiry.UTC().Format(time.RFC3339)
+	}
+	return s
+}
+
+type sniResult struct {
+	Name string `json:"name"`
+	OK   bool   `json:"ok"`
+	sniReport
+}
+
+func describeSNI(r probe.Result) *sniResult {
+	return &sniResult{Name: r.Name, OK: r.Ready(), sniReport: *summarize(r)}
 }
 
 func (s sniReport) String() string {
@@ -121,18 +135,22 @@ func (d deployment) recommend(ctx context.Context, names []string, host, exclude
 
 func runSNI(args []string, out io.Writer) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		_, err := fmt.Fprintln(out, "xrayctl sni list | best [--sni-dir 目录 | --sni-file 文件] 或 xrayctl sni check")
+		_, err := fmt.Fprintln(out, "xrayctl sni list | best [--sni-dir 目录 | --sni-file 文件] 或 xrayctl sni check，best 和 check 支持 --json")
 		return err
 	}
 	action := args[0]
 	fs := flag.NewFlagSet("sni "+action, flag.ContinueOnError)
 	var o options
+	var jsonOutput bool
+	if action == "check" || action == "best" {
+		fs.BoolVar(&jsonOutput, "json", false, "以 JSON 输出各站点握手次数、平均耗时和证书到期时间")
+	}
 	switch action {
 	case "list", "best":
 		fs.StringVar(&o.pool, "sni-file", "", "授权域名列表")
 		fs.StringVar(&o.sniDir, "sni-dir", "", "授权资产目录，默认 "+defaultSNIDir)
 	case "check":
-		fs.Usage = func() { fmt.Fprintln(fs.Output(), "xrayctl sni check · 只检查当前站点") }
+		fs.Usage = func() { fmt.Fprintln(fs.Output(), "xrayctl sni check [--json] · 只检查当前站点") }
 	default:
 		return errors.New("请使用 sni list、sni best 或 sni check")
 	}
@@ -145,39 +163,23 @@ func runSNI(args []string, out io.Writer) error {
 	if fs.NArg() != 0 {
 		return errors.New("不接受额外的位置参数")
 	}
-	var names []string
-	if action == "check" {
-		if err := checkPlatform(); err != nil {
-			return err
+	names, err := sniNames(action, o)
+	if err != nil {
+		if jsonOutput {
+			return writeSNIResults(out, action, nil, err)
 		}
-		if err := preparePath(defaultState, true); err != nil {
-			return err
-		}
-		if err := checkPending(defaultState); err != nil {
-			return err
-		}
-		s, err := load(defaultState)
-		if err != nil {
-			return err
-		}
-		if s.SNI == "" {
-			return errors.New("尚未选择 SNI")
-		}
-		names = []string{s.SNI}
-	} else {
-		var err error
-		names, err = candidates(o)
-		if err != nil {
-			return err
-		}
-		if action == "list" {
-			_, err = fmt.Fprintln(out, strings.Join(names, "\n"))
-			return err
-		}
+		return err
+	}
+	if action == "list" {
+		_, err = fmt.Fprintln(out, strings.Join(names, "\n"))
+		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	results, err := probe.Rank(ctx, names, probe.Measure)
+	if jsonOutput {
+		return writeSNIResults(out, action, results, err)
+	}
 	for _, r := range results {
 		var writeErr error
 		if r.Ready() {
@@ -193,4 +195,40 @@ func runSNI(args []string, out io.Writer) error {
 		_, err = fmt.Fprintln(out, "推荐 SNI", results[0].Name)
 	}
 	return err
+}
+
+func sniNames(action string, o options) ([]string, error) {
+	if action != "check" {
+		return candidates(o)
+	}
+	if err := checkPlatform(); err != nil {
+		return nil, err
+	}
+	if err := preparePath(defaultState, true); err != nil {
+		return nil, err
+	}
+	if err := checkPending(defaultState); err != nil {
+		return nil, err
+	}
+	s, err := load(defaultState)
+	if err != nil {
+		return nil, err
+	}
+	if s.SNI == "" {
+		return nil, errors.New("尚未选择 SNI")
+	}
+	return []string{s.SNI}, nil
+}
+
+func writeSNIResults(out io.Writer, action string, results []probe.Result, checkErr error) error {
+	rows := make([]sniResult, 0, len(results))
+	for _, result := range results {
+		rows = append(rows, *describeSNI(result))
+	}
+	report := object{"ok": checkErr == nil, "results": rows}
+	if action == "best" && checkErr == nil && len(rows) > 0 {
+		report["best"] = rows[0].Name
+	}
+	_, err := out.Write(asJSON(report))
+	return errors.Join(checkErr, err)
 }
