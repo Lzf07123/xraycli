@@ -10,6 +10,10 @@
 | --- | --- |
 | `plan` 或 `up --dry-run` | 预览参数差异、服务动作和防火墙变更，支持 `--json` |
 | `up` | 安装或更新节点，复用身份，补齐服务和防火墙状态 |
+| `list` | [列出当前入口和全部可导出线路](#节点管理)，不输出凭据 |
+| `upstream list` / `add` / `update` / `remove` | [查询上游或按名称增删改](#节点管理)，保留其他上游 |
+| `tag list` / `add` / `remove` / `set` | [查询、追加、删除或替换入口标签](#节点管理) |
+| `history` | [查看本节点保留的修订](#节点管理)，标出当前和上一修订 |
 | `sni list` / `sni best` | 离线列出授权候选，或实际检测并推荐站点。支持 [授权目录或清单](installation.md#自动优选-sni) |
 | `sni check` | 复测当前 SNI 的目标 TLS 握手，显示成功次数、平均耗时和证书到期时间 |
 | `up --auto-sni` | 首次自动优选，已有节点默认保留当前 SNI。提交前验证本机 REALITY 转发 |
@@ -24,7 +28,34 @@
 | `uninstall` | 预览卸载范围 |
 | `select` | 部署前独立选参并写入运行时和永久防火墙规则，不启动服务 |
 
-**`recover`、`prune` 和 `uninstall` 默认预览，添加 `--apply` 才执行。** `up`、`rollback` 和 `select` 需要加 `--dry-run` 才仅预览。
+**`recover`、`prune` 和 `uninstall` 默认预览，添加 `--apply` 才执行。** `up`、`rollback`、`select` 及上游和标签变更需要加 `--dry-run` 才仅预览。
+
+## 节点管理
+
+在已部署的服务器上执行。查询默认输出文本，加 `--json` 可供脚本读取。查询只读本机配置，不检查服务健康或联网。遇到未完成的变更请先执行 `recover`。
+
+| 查询 | 返回内容 |
+| --- | --- |
+| `xrayctl list` | 入口地址、端口、SNI 和各条线路。显示名与当前版本的 `export` 一致。JSON 还含修订号、标签和直出模式 |
+| `xrayctl upstream list` | 仅列中转线路，含名称、落地地址、端口和显示名 |
+| `xrayctl tag list` | 每行一个入口标签，保留顺序和内部空格。无标签时 JSON 返回空数组 |
+| `xrayctl history` | 按 `node.json` 修改时间从新到旧列出本节点的完整修订，含可用于 `rollback --revision` 的完整编号 |
+
+历史中的 `role` 分为 `current`（当前）、`previous`（上一份）和 `retained`（其他保留配置）。相同配置复用同一修订。准备完成但未成功启用的配置也可能保留，`modified_at` 仅代表文件修改时间。损坏的修订会被跳过并报错，其他完整记录仍可查看。
+
+**以下命令仅预览。** 确认后去掉 `--dry-run` 执行，预览也支持 `--json`。变更沿用 `up` 的检查和回退流程。上游文件要求见[服务端中转](#服务端中转)。
+
+| 操作 | 预览命令 |
+| --- | --- |
+| 添加上游并保留本机直出 | `xrayctl upstream add --name 台湾 --file /root/tw.uri --allow-direct --dry-run` |
+| 同名更换落地，保留入口链接 | `xrayctl upstream update --name 台湾 --file /root/new-tw.uri --dry-run` |
+| 删除指定上游 | `xrayctl upstream remove --name 台湾 --dry-run` |
+| 追加或删除指定标签 | `xrayctl tag add --tag 专线 --dry-run`、`xrayctl tag remove --tag 专线 --dry-run` |
+| 替换全部标签或清空 | `xrayctl tag set --tag 香港 --tag 01 --dry-run`、`xrayctl tag set --tag "" --dry-run` |
+
+首次添加上游默认关闭直出，已有上游时保留直出设置。原先未命名的上游使用 `--name default`。添加重名上游、更新或删除不存在的上游都会报错。如果删除最后一条上游会恢复原入口凭据的直出权限，请先用 `up --clear-upstream --dry-run` 确认影响，再显式恢复直连。
+
+标签操作可重复传入 `--tag`。删除时按完整标签匹配，任一标签不存在就取消整次变更。
 
 ## 预览变更
 

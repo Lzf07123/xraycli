@@ -254,25 +254,26 @@ func TestDeploymentLifecycle(t *testing.T) {
 	}
 }
 
+func writeTestLink(t *testing.T, dir, name string, n node) string {
+	t.Helper()
+	b, err := n.render()
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, name)
+	if err := os.WriteFile(file, b.uri, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return file
+}
+
 func TestRelayLifecycle(t *testing.T) {
 	d, r, m, fw := setup(t)
 	first := deployForTest(t, d, r)
 	dir := filepath.Dir(r.path)
 	us, jp := testNode(t), testNode(t)
 	jp.Host = "jp.example.com"
-	writeLink := func(name string, n node) string {
-		t.Helper()
-		b, err := n.render()
-		if err != nil {
-			t.Fatal(err)
-		}
-		file := filepath.Join(dir, name)
-		if err := os.WriteFile(file, b.uri, 0600); err != nil {
-			t.Fatal(err)
-		}
-		return file
-	}
-	a, b := writeLink("a.uri", us), writeLink("b.uri", jp)
+	a, b := writeTestLink(t, dir, "a.uri", us), writeTestLink(t, dir, "b.uri", jp)
 	var mu sync.Mutex
 	var verified []string
 	var checked int
@@ -372,7 +373,7 @@ func TestRelayLifecycle(t *testing.T) {
 		t.Fatal("reordering routes changed deployment")
 	}
 	jp.Port++
-	writeLink("b.uri", jp)
+	writeTestLink(t, dir, "b.uri", jp)
 	p = previewForTest(t, d, r, jp)
 	if !p.Changed || p.ClientChanged || p.Service != "restart" {
 		t.Fatal("replacing a named exit should keep its entry link")
@@ -412,6 +413,87 @@ func TestRelayLifecycle(t *testing.T) {
 	r = request{options: options{path: r.path}, rollback: true, revision: multi.id()}
 	if got := deployForTest(t, d, r); !reflect.DeepEqual(got, multi) || fw.writes != 2 {
 		t.Fatal("rollback did not restore all exits")
+	}
+}
+
+func TestUpstreamEdits(t *testing.T) {
+	d, r, m, fw := setup(t)
+	dir := filepath.Dir(r.path)
+	base := deployForTest(t, d, r)
+	d.checkUpstream = func(context.Context, upstream) error { return nil }
+	d.prepareVerify = mockVerification(func(context.Context, node) error { return nil })
+	a, b := testNode(t), testNode(t)
+	b.Host = "b.example.com"
+	fileA := writeTestLink(t, dir, "a.uri", a)
+	fileB := writeTestLink(t, dir, "b.uri", b)
+	r = request{options: options{path: r.path}, edit: "upstream add", upstreamName: "B", upstreamFile: fileB, allowDirect: true}
+	single := deployForTest(t, d, r)
+	if _, err := d.up(r); err == nil {
+		t.Fatal("add replaced an existing name")
+	}
+	r.allowDirect, r.upstreamName = false, "A"
+	if _, err := d.up(r); err == nil {
+		t.Fatal("add accepted a duplicate destination")
+	}
+	r.upstreamFile = fileA
+	multi := deployForTest(t, d, r)
+	if len(multi.Upstreams) != 2 || multi.Upstreams[0].Name != "A" || multi.Upstreams[1] != single.Upstreams[0] ||
+		multi.directMode() != directOriginal || multi.entry(directRoute).UUID != base.UUID {
+		t.Fatal("adding a route changed other routes")
+	}
+	r.edit, r.upstreamFile = "upstream update", fileB
+	if _, err := d.up(r); err == nil {
+		t.Fatal("update accepted a duplicate destination")
+	}
+	a.Port++
+	r.upstreamFile = writeTestLink(t, dir, "new.uri", a)
+	p := previewForTest(t, d, r, a)
+	if p.Before.Upstreams[0].Port != a.Port-1 || p.After.Upstreams[0].Port != a.Port || p.ClientChanged || p.Service != "restart" {
+		t.Fatal("single update changed the original plan or the entry link")
+	}
+	healthy := d.prepareVerify
+	d.prepareVerify = mockVerification(func(context.Context, node) error { return errors.New("failed") })
+	if _, err := d.up(r); err == nil {
+		t.Fatal("failed route check committed an update")
+	}
+	if s, err := load(r.path); err != nil || s.Revision != multi.id() || checkPending(r.path) != nil {
+		t.Fatal("failed edit did not restore the prior revision", err)
+	}
+	d.prepareVerify = healthy
+	next := deployForTest(t, d, r)
+	if next.id() != p.After.Revision || next.entry("A").UUID != multi.entry("A").UUID || next.Upstreams[1] != multi.Upstreams[1] {
+		t.Fatal("update changed an entry identity or unrelated route")
+	}
+	r.edit, r.upstreamFile = "upstream remove", ""
+	if got := deployForTest(t, d, r); got.id() != single.id() {
+		t.Fatal("removing A did not preserve B and direct")
+	}
+	starts := m.starts
+	for _, action := range []string{"upstream remove", "upstream update"} {
+		r.edit = action
+		if action == "upstream update" {
+			r.upstreamFile = fileA
+		}
+		if _, err := d.up(r); err == nil || m.starts != starts {
+			t.Fatal("missing route changed deployment", action)
+		}
+	}
+	r.edit, r.upstreamName, r.upstreamFile = "upstream remove", "B", ""
+	if got := deployForTest(t, d, r); got.id() != base.id() || fw.writes != 2 {
+		t.Fatal("last removal lost the already enabled original direct route")
+	}
+	r.edit, r.upstreamName, r.upstreamFile = "upstream add", defaultRoute, fileA
+	deployForTest(t, d, r)
+	r.upstreamName, r.upstreamFile, r.allowDirect = "B", fileB, true
+	mixed := deployForTest(t, d, r)
+	r.edit, r.upstreamName, r.upstreamFile, r.allowDirect = "upstream remove", defaultRoute, "", false
+	retired := deployForTest(t, d, r)
+	if retired.directMode() != directSeparate || retired.entry(directRoute).UUID != mixed.entry(directRoute).UUID {
+		t.Fatal("removing default restored its access")
+	}
+	r.upstreamName = "B"
+	if _, err := d.up(r); err == nil || !strings.Contains(err.Error(), "--clear-upstream") {
+		t.Fatal("removing last route silently reactivated retired credentials")
 	}
 }
 
@@ -732,6 +814,60 @@ func TestNodeTagLifecycle(t *testing.T) {
 	r = request{options: options{path: r.path}, rollback: true}
 	if restored := deployForTest(t, d, r); !reflect.DeepEqual(restored, appended) || m.starts != 1 || f.writes != 2 {
 		t.Fatal("tag change affected service or firewall, or rollback lost tag")
+	}
+}
+
+func TestTagEdits(t *testing.T) {
+	d, r, m, fw := setup(t)
+	edit := request{options: options{path: r.path}, edit: "tag add", tags: []string{"香港", "专线", "香港"}}
+	if _, err := d.up(edit); err == nil || m.starts != 0 || fw.writes != 0 {
+		t.Fatal("edit attempted to install a missing node")
+	}
+	base := deployForTest(t, d, r)
+	added := deployForTest(t, d, edit)
+	if added.Tags != "香港\n专线" {
+		t.Fatal("tags lost order or included duplicates")
+	}
+	edit.edit, edit.tags = "tag remove", []string{"专线", "不存在"}
+	if _, err := d.up(edit); err == nil {
+		t.Fatal("removed a partial set of tags")
+	}
+	edit.tags = []string{"专线"}
+	if got := deployForTest(t, d, edit); got.Tags != "香港" {
+		t.Fatal("removed the wrong tag")
+	}
+	edit.edit, edit.tags = "tag set", []string{"新 标签", "01", "01"}
+	if p := previewForTest(t, d, edit, base); !p.ClientChanged || p.Service != "keep" || p.After.Tag != "xrayctl-in-新 标签-01" {
+		t.Fatal("incorrect replacement preview")
+	}
+	set := deployForTest(t, d, edit)
+	edit.tags = []string{""}
+	if got := deployForTest(t, d, edit); got.id() != base.id() || m.starts != 1 || fw.writes != 2 {
+		t.Fatal("clearing tags changed connection settings or restarted the service")
+	}
+	if got := deployForTest(t, d, request{options: edit.options, rollback: true}); got.id() != set.id() {
+		t.Fatal("rollback lost replaced tags")
+	}
+}
+
+func TestInvalidEditFlags(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"tag", "remove"}, "--tag"},
+		{[]string{"tag", "add", "--tag", ""}, "--tag"},
+		{[]string{"tag", "set", "--tag", "", "--tag", "01"}, "--tag"},
+		{[]string{"tag", "set", "--tag", "01", "--json"}, "--dry-run"},
+		{[]string{"upstream", "add", "--name", "A"}, "--file"},
+		{[]string{"upstream", "update", "--file", "missing"}, "--name"},
+		{[]string{"upstream", "update", "--name", "A", "--file", "a", "--file", "b"}, "一个上游链接文件"},
+		{[]string{"upstream", "remove", "--name", "A", "--name", "B"}, "有效的上游名称"},
+		{[]string{"upstream", "remove", "--name", "@direct"}, "有效的上游名称"},
+	} {
+		if err := Run(tc.args, nil); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatal("invalid arguments did not fail during parsing", tc.args, err)
+		}
 	}
 }
 

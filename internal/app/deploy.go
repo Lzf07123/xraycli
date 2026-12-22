@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -30,6 +31,9 @@ type request struct {
 	options
 	host, archive string
 	tags          []string
+	edit          string
+	upstreamName  string
+	upstreamFile  string
 	upstreamFiles []string
 	clearUpstream bool
 	allowDirect   bool
@@ -39,6 +43,23 @@ type request struct {
 	upgradeCore   bool
 	preview       io.Writer
 	jsonPlan      bool
+}
+
+func (r request) validateEdit() error {
+	switch r.edit {
+	case "upstream add", "upstream update", "upstream remove":
+		if r.upstreamName == "" {
+			return errors.New("请用 --name 指定上游名称")
+		}
+		if r.edit != "upstream remove" && r.upstreamFile == "" {
+			return errors.New("请用 --file 指定上游链接文件")
+		}
+	case "tag add", "tag remove", "tag set":
+		if len(r.tags) == 0 || (slices.Contains(r.tags, "") && (r.edit != "tag set" || len(r.tags) != 1)) {
+			return errors.New("请用 --tag 指定非空标签，清空请用 tag set --tag \"\"")
+		}
+	}
+	return nil
 }
 
 // Starting the host firewall is a deployment prerequisite. Never stop it on rollback.
@@ -65,6 +86,9 @@ func (d deployment) up(r request) (node, error) {
 	old, e := load(r.path)
 	if e != nil {
 		return empty, e
+	}
+	if r.edit != "" && old.Revision == "" {
+		return empty, errors.New("没有已部署的节点，请先用 up 部署")
 	}
 	prior, e := d.service.checkFiles(dir, old)
 	if e != nil {
@@ -96,7 +120,7 @@ func (d deployment) up(r request) (node, error) {
 		if e != nil {
 			return empty, e
 		}
-		if n.UUID != current.UUID || n.Private != current.Private || n.ShortID != current.ShortID {
+		if !n.sameIdentity(current) {
 			return empty, errors.New("目标修订不属于当前节点，拒绝恢复其他节点的凭据")
 		}
 		r.target, r.port, r.zone, r.host = n.SNI, n.Port, n.Zone, n.Host
@@ -104,13 +128,19 @@ func (d deployment) up(r request) (node, error) {
 	if r.host != "" {
 		n.Host = r.host
 	}
-	n.appendTags(r.tags)
+	if e = n.editTags(r.edit, r.tags); e != nil {
+		return empty, e
+	}
 	n.Host, e = address(n.Host)
 	if e != nil {
 		return empty, e
 	}
-	if r.clearUpstream || len(r.upstreamFiles) != 0 {
-		n.Upstreams, e = loadUpstreams(r.upstreamFiles)
+	if r.clearUpstream || len(r.upstreamFiles) != 0 || r.upstreamName != "" {
+		if r.upstreamName != "" {
+			n.Upstreams, e = current.editUpstream(r.edit, r.upstreamName, r.upstreamFile)
+		} else {
+			n.Upstreams, e = loadUpstreams(r.upstreamFiles)
+		}
 		if e != nil {
 			return empty, e
 		}

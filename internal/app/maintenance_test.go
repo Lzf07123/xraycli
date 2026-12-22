@@ -23,6 +23,83 @@ func deployForTest(t *testing.T, d deployment, r request) node {
 	return n
 }
 
+func TestInventoryAndRevisionHistory(t *testing.T) {
+	d, r, m, fw := setup(t)
+	dir := filepath.Dir(r.path)
+	base := deployForTest(t, d, r)
+	var out bytes.Buffer
+	for _, action := range []string{"tag list", "upstream list"} {
+		out.Reset()
+		if err := showInventory(r.path, action, true, &out); err != nil || out.String() != "[]\n" {
+			t.Fatal("empty inventory is not an array", action, err)
+		}
+	}
+	d.checkUpstream = func(context.Context, upstream) error { return nil }
+	d.prepareVerify = mockVerification(func(context.Context, node) error { return nil })
+	exit := testNode(t)
+	r.tags, r.allowDirect = []string{"香港", "01"}, true
+	r.upstreamFiles = []string{"台湾=" + writeTestLink(t, dir, "tw.uri", exit)}
+	previous := deployForTest(t, d, r)
+	r.tags = []string{"专线"}
+	current := deployForTest(t, d, r)
+	foreign := testNode(t)
+	b, err := foreign.render()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := storeNode(dir, foreign, b); err != nil {
+		t.Fatal(err)
+	}
+	m.active, fw.zones = false, ""
+	for _, action := range []string{"list", "upstream list", "tag list", "history"} {
+		for _, jsonOutput := range []bool{false, true} {
+			out.Reset()
+			if err := showInventory(r.path, action, jsonOutput, &out); err != nil || json.Valid(out.Bytes()) != jsonOutput {
+				t.Fatal("inventory depended on the running service or had wrong format", action, err)
+			}
+			for _, secret := range []string{base.UUID, base.Private, base.ShortID, current.entry("台湾").UUID, exit.UUID, exit.ShortID, current.Upstreams[0].Public, "vless://", foreign.id()} {
+				if strings.Contains(out.String(), secret) {
+					t.Fatal("inventory disclosed credentials or another node", action)
+				}
+			}
+			if action == "tag list" {
+				if !jsonOutput && out.String() != "香港\n01\n专线\n" {
+					t.Fatal("wrong tag order")
+				}
+			} else if !strings.Contains(out.String(), current.routeDisplayName("台湾")) ||
+				strings.Contains(out.String(), current.routeDisplayName(directRoute)) != (action != "upstream list") {
+				t.Fatal("wrong route selection or display name", action)
+			}
+		}
+	}
+	var rows []revisionInfo
+	if err := json.Unmarshal(out.Bytes(), &rows); err != nil || len(rows) != 3 {
+		t.Fatal("incomplete revision history", err)
+	}
+	roles := map[string]string{current.id(): "current", previous.id(): "previous", base.id(): "retained"}
+	for i, row := range rows {
+		if roles[row.Revision] != row.Role || row.ModifiedAt.IsZero() || i > 0 && row.ModifiedAt.After(rows[i-1].ModifiedAt) {
+			t.Fatal("incorrect revision role or order")
+		}
+		delete(roles, row.Revision)
+	}
+	if err := save(filepath.Join(dir, "revisions", previous.id(), "uri.txt"), []byte("edited")); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := showInventory(r.path, "history", true, &out); err == nil || !json.Valid(out.Bytes()) ||
+		strings.Contains(out.String(), previous.id()) || !strings.Contains(out.String(), current.id()) {
+		t.Fatal("corrupt revision advertised or healthy history discarded")
+	}
+	if err := save(r.path+".pending", []byte("pending")); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := showInventory(r.path, "list", true, &out); err == nil || !strings.Contains(err.Error(), "recover") || out.Len() != 0 {
+		t.Fatal("query ignored an unfinished transaction")
+	}
+}
+
 func TestStatusAndActivePortExclusion(t *testing.T) {
 	d, r, m, f := setup(t)
 	n := deployForTest(t, d, r)

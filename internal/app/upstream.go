@@ -116,27 +116,66 @@ func loadUpstreams(files []string) ([]upstream, error) {
 		if !routeName.MatchString(name) || path == "" {
 			return nil, errors.New("--upstream-file 使用 [名称=]路径，名称限 1–64 个字母、数字、点、下划线或连字符，以字母或数字开头")
 		}
-		link, err := readUpstream(path)
+		up, err := loadUpstream(name, path)
 		if err != nil {
 			return nil, fmt.Errorf("第 %d 个上游，%w", i+1, err)
 		}
-		up, err := parseUpstream(link)
-		if err != nil {
-			return nil, fmt.Errorf("第 %d 个上游，%w", i+1, err)
-		}
-		up.Name = name
-		for _, prev := range routes {
-			if prev.Name == name {
+		routes = append(routes, up)
+	}
+	return sortedUpstreams(routes)
+}
+
+func loadUpstream(name, path string) (upstream, error) {
+	link, err := readUpstream(path)
+	if err != nil {
+		return upstream{}, err
+	}
+	up, err := parseUpstream(link)
+	up.Name = name
+	return up, err
+}
+
+func sortedUpstreams(routes []upstream) ([]upstream, error) {
+	for i, up := range routes {
+		for _, prev := range routes[:i] {
+			if prev.Name == up.Name {
 				return nil, errors.New("上游名称重复，多个落地请用不同的 名称=路径")
 			}
 			if prev.Host == up.Host && prev.Port == up.Port && prev.UUID == up.UUID {
 				return nil, errors.New("重复的上游节点")
 			}
 		}
-		routes = append(routes, up)
 	}
 	slices.SortFunc(routes, func(a, b upstream) int { return strings.Compare(a.Name, b.Name) })
 	return routes, nil
+}
+
+func (n node) editUpstream(action, name, path string) ([]upstream, error) {
+	index := slices.IndexFunc(n.Upstreams, func(up upstream) bool { return up.Name == name })
+	if action == "upstream add" && index >= 0 {
+		return nil, errors.New("上游名称已存在，更换落地请用 upstream update")
+	}
+	if action != "upstream add" && index < 0 {
+		return nil, errors.New("没有该上游，请用 upstream list 查看名称")
+	}
+	// The plan and rollback still need the unmodified current revision.
+	routes := slices.Clone(n.Upstreams)
+	if action == "upstream remove" {
+		if len(routes) == 1 && n.directMode() != directOriginal {
+			return nil, errors.New("删除最后一条上游会恢复原入口凭据的直出权限，请确认后用 up --clear-upstream")
+		}
+		return slices.Delete(routes, index, index+1), nil
+	}
+	up, err := loadUpstream(name, path)
+	if err != nil {
+		return nil, err
+	}
+	if index < 0 {
+		routes = append(routes, up)
+	} else {
+		routes[index] = up
+	}
+	return sortedUpstreams(routes)
 }
 
 func (n node) hasUpstream(name string) bool {

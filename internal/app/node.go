@@ -77,17 +77,41 @@ func (n node) displayName() string {
 	return name
 }
 
+func (n node) tagList() []string {
+	if n.Tag != "" {
+		return []string{n.Tag}
+	}
+	if n.Tags == "" {
+		return []string{}
+	}
+	return strings.Split(n.Tags, "\n")
+}
+
+func (n *node) editTags(action string, values []string) error {
+	switch action {
+	case "tag set":
+		n.Tag, n.Tags = "", ""
+	case "tag remove":
+		tags := n.tagList()
+		for _, value := range values {
+			if !slices.Contains(tags, value) {
+				return fmt.Errorf("没有入口标签 %q", value)
+			}
+		}
+		tags = slices.DeleteFunc(tags, func(tag string) bool { return slices.Contains(values, tag) })
+		n.Tag, n.Tags = "", strings.Join(tags, "\n")
+		return nil
+	}
+	n.appendTags(values)
+	return nil
+}
+
 func (n *node) appendTags(values []string) {
 	if len(values) == 0 {
 		return
 	}
-	var tags []string
-	if n.Tag != "" {
-		tags = []string{n.Tag}
-		n.Tag = ""
-	} else if n.Tags != "" {
-		tags = strings.Split(n.Tags, "\n")
-	}
+	tags := n.tagList()
+	n.Tag = ""
 	for _, tag := range values {
 		if tag == "" {
 			tags = nil
@@ -266,6 +290,10 @@ func (n node) render() (bundle, error) {
 var revisionID = regexp.MustCompile("^[0-9a-f]{64}$")
 
 func (n node) id() string { return fmt.Sprintf("%x", sha256.Sum256(asJSON(n))) }
+
+func (n node) sameIdentity(other node) bool {
+	return n.UUID == other.UUID && n.Private == other.Private && n.ShortID == other.ShortID
+}
 
 func readNode(dir, id string) (node, error) {
 	var n node

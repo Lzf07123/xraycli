@@ -2,7 +2,7 @@
 
 [首页](../README.md) · [运维手册](operations.md) · [源码与测试](development.md)
 
-xrayctl v0.9 在每台服务器管理一个节点。默认单用户直连，启用[服务端中转](operations.md#服务端中转)后，同一入口按用户将连接分发到不同落地。管理程序按需运行，systemd 负责长期运行 Xray-core。节点使用 VLESS、REALITY 和 Vision，传输为 RAW/TCP。管理程序不接管系统中的其他 Xray 实例。
+xrayctl v1.0 在每台服务器管理一个节点。默认单用户直连，启用[服务端中转](operations.md#服务端中转)后，同一入口按用户将连接分发到不同落地。管理程序按需运行，systemd 负责长期运行 Xray-core。节点使用 VLESS、REALITY 和 Vision，传输为 RAW/TCP。管理程序不接管系统中的其他 Xray 实例。
 
 ## 包的职责
 
@@ -23,6 +23,8 @@ flowchart TD
 - [internal/core](../internal/core/) 保存固定版本和两种架构的预期摘要，校验压缩包及其中的可执行文件。落盘权限、SELinux 标签和核心进程验证由 [install.go](../internal/app/install.go) 处理。
 
 ## 一次部署的顺序
+
+`upstream` 和 `tag` 的写操作在获取状态锁后读取当前修订，只更改指定的上游或入口标签，再走同一部署流程。查询命令仅读取已保留的配置，`history` 按回滚时的节点身份和文件完整性要求筛选修订。
 
 1. **预检。** 校验平台、权限、路径和未完成记录。写操作获取状态锁，读取已有修订，检查服务单元、服务端配置及状态是否一致。发现同名服务或未知改动时停止。
 2. **选择参数。** 确认 firewalld 活动区域，检查授权站点、本机端口和已有规则。已运行节点通过 systemd 的主进程与监听套接字归属判断端口能否复用。`plan`、`up --dry-run` 和 `rollback --dry-run` 在此输出变更预览。预览只列出公开的连接参数、服务动作及防火墙规则。

@@ -18,12 +18,16 @@ import (
 	"xrayctl/internal/probe"
 )
 
-const help = "xrayctl v0.9 · RHEL 系 VLESS + REALITY + Vision\n" +
+const help = "xrayctl v1.0 · RHEL 系 VLESS + REALITY + Vision\n" +
 	"  up --host 节点地址 --sni-file domains.txt     按需启动 firewalld，部署节点并生成链接\n" +
 	"  up --host 节点地址 --auto-sni                 从授权资产优选，提交前验证本机 REALITY 连接\n" +
 	"  up --tag 标签                                 追加入口标签，直出时出口沿用该标签，传空字符串清空\n" +
 	"  up --upstream-file [名称=]文件                设置中转，重复传入全部落地，--clear-upstream 恢复直连\n" +
 	"  up --allow-direct | --no-direct               中转时启用或停用本机直出线路\n" +
+	"  list [--json]                                 列出本机入口的全部可导出线路，不显示凭据\n" +
+	"  upstream list | add | update | remove         按名称管理单个上游，用 upstream -h 查看参数\n" +
+	"  tag list | add | remove | set                 管理入口标签，用 tag -h 查看参数\n" +
+	"  history [--json]                              列出本节点保留的完整修订，标出当前和上一修订\n" +
 	"  sni list | best | check                       列出候选、推荐站点或检查当前 SNI\n" +
 	"  verify                                        验证 REALITY 和目标 TLS 握手，汇总各条线路结果\n" +
 	"  plan [--json]                                 预览配置、服务与规则变更\n" +
@@ -93,9 +97,24 @@ func Run(args []string, source core.Source) error {
 	if action == "sni" {
 		return runSNI(args[1:], os.Stdout)
 	}
+	if action == "upstream" || action == "tag" {
+		if len(args) == 1 || args[1] == "-h" || args[1] == "--help" {
+			if action == "upstream" {
+				fmt.Println("xrayctl upstream list [--json]\n  upstream add --name 名称 --file 文件 [--allow-direct]\n  upstream update --name 名称 --file 文件\n  upstream remove --name 名称")
+				fmt.Println("首次添加上游默认关闭本机直出，加 --allow-direct 同时保留直出")
+			} else {
+				fmt.Println("xrayctl tag list [--json]\n  tag add --tag 标签\n  tag remove --tag 标签\n  tag set --tag 标签")
+				fmt.Println("可重复指定 --tag，使用 tag set --tag \"\" 清空")
+			}
+			fmt.Println("添加 --dry-run 可预览变更，预览支持 --json")
+			return nil
+		}
+		action += " " + args[1]
+		args = args[1:]
+	}
 	fs := flag.NewFlagSet(action, flag.ContinueOnError)
 	var r request
-	var show, nonInteractive, jsonOutput, apply, all, removeCore, direct bool
+	var show, nonInteractive, jsonOutput, apply, all, removeCore, direct, query bool
 	var format, out, route string
 	r.path = defaultState
 	switch action {
@@ -125,6 +144,33 @@ func Run(args []string, source core.Source) error {
 			fs.BoolVar(&r.autoSNI, "auto-sni", false, "从授权资产优选 SNI，正式部署时验证本机 REALITY 连接")
 			fs.StringVar(&r.sniDir, "sni-dir", "", "--auto-sni 的授权资产目录，默认 "+defaultSNIDir)
 		}
+	case "list", "upstream list", "tag list", "history":
+		query = true
+		fs.BoolVar(&jsonOutput, "json", false, "以 JSON 列出配置，不输出凭据")
+	case "upstream add", "upstream update", "upstream remove":
+		r.edit = action
+		fs.Func("name", "上游名称，区分大小写，未命名上游使用 default", func(name string) error {
+			if r.upstreamName != "" || !routeName.MatchString(name) {
+				return errors.New("请指定一个有效的上游名称")
+			}
+			r.upstreamName = name
+			return nil
+		})
+		if action != "upstream remove" {
+			fs.Func("file", "只含一条上游链接的私有文件", func(path string) error {
+				if r.upstreamFile != "" || path == "" {
+					return errors.New("请指定一个上游链接文件")
+				}
+				r.upstreamFile = path
+				return nil
+			})
+		}
+		if action == "upstream add" {
+			fs.BoolVar(&r.allowDirect, "allow-direct", false, "同时启用本机直出，首次添加上游默认关闭直出，已有上游时默认保留原设置")
+		}
+	case "tag add", "tag remove", "tag set":
+		r.edit = action
+		fs.Func("tag", "入口标签，可重复指定，set 传单个空字符串清空", r.setTag)
 	case "verify":
 		fs.Usage = func() {
 			fmt.Fprintln(fs.Output(), "xrayctl verify · 按线路汇总本机 REALITY 转发和目标 TLS 握手结果，不检查公网入口或出口 IP")
@@ -166,8 +212,11 @@ func Run(args []string, source core.Source) error {
 	default:
 		return errors.New(help)
 	}
-	if action == "plan" || action == "up" || action == "rollback" {
-		fs.BoolVar(&r.jsonPlan, "json", false, "以 JSON 输出预览，up 和 rollback 需同时指定 --dry-run")
+	if r.edit != "" {
+		fs.BoolVar(&r.dry, "dry-run", false, "预览变更，不写入文件、服务或防火墙")
+	}
+	if action == "plan" || action == "up" || action == "rollback" || r.edit != "" {
+		fs.BoolVar(&r.jsonPlan, "json", false, "以 JSON 输出预览，除 plan 外需同时指定 --dry-run")
 	}
 	if action == "up" || action == "rollback" {
 		fs.BoolVar(&show, "show-uri", false, "成功后在交互终端显示敏感的客户端链接")
@@ -185,6 +234,9 @@ func Run(args []string, source core.Source) error {
 	}
 	if fs.NArg() != 0 || r.path == "" {
 		return errors.New("参数无效，请使用子命令 -h 查看说明")
+	}
+	if err := r.validateEdit(); err != nil {
+		return err
 	}
 	if len(r.upstreamFiles) != 0 && r.clearUpstream {
 		return errors.New("--upstream-file 与 --clear-upstream 互斥")
@@ -226,8 +278,11 @@ func Run(args []string, source core.Source) error {
 	if e != nil {
 		return e
 	}
-	if e = preparePath(path, r.dry || action == "status" || action == "export" || action == "verify"); e != nil {
+	if e = preparePath(path, query || r.dry || action == "status" || action == "export" || action == "verify"); e != nil {
 		return e
+	}
+	if query {
+		return showInventory(path, action, jsonOutput, os.Stdout)
 	}
 	r.path = path
 	if action == "recover" {
