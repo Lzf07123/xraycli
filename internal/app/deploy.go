@@ -18,12 +18,12 @@ type deployment struct {
 	service       service
 	fw            firewallCmd
 	probe         probe.CheckFunc
-	checkUpstream func(upstream) error
+	checkUpstream func(context.Context, upstream) error
 	install       func(string, func() error) error
 	discardCore   func(string) error
 	validate      func(bundle) error
 	measure       func(context.Context, string) probe.Result
-	verify        func(string, node) error
+	prepareVerify func(context.Context, string, string) (routeVerifier, error)
 }
 
 type request struct {
@@ -83,19 +83,16 @@ func (d deployment) up(r request) (node, error) {
 	}
 	n := current
 	if r.rollback {
-		target := r.revision
-		if target == "" {
-			target = old.Previous
+		if r.revision == "" {
+			r.revision = old.Previous
 		}
-		if old.Revision == "" || target == "" {
+		if old.Revision == "" || r.revision == "" {
 			return empty, errors.New("没有可回滚的历史修订")
 		}
-		if r.revision != "" {
-			if e = verifyRevision(dir, target, false); e != nil {
-				return empty, fmt.Errorf("无法验证目标修订 %s，%w", target, e)
-			}
+		if e = verifyRevision(dir, r.revision, false); e != nil {
+			return empty, fmt.Errorf("无法验证目标修订 %s，%w", r.revision, e)
 		}
-		n, e = readNode(dir, target)
+		n, e = readNode(dir, r.revision)
 		if e != nil {
 			return empty, e
 		}
@@ -127,9 +124,9 @@ func (d deployment) up(r request) (node, error) {
 	if !r.rollback {
 		n.useCurrentLinkFormat()
 	}
-	owned := 0
+	owned, runningPID := 0, 0
 	if prior.active && d.service.owns(prior.pid, old.Port) {
-		owned = old.Port
+		owned, runningPID = old.Port, prior.pid
 	}
 	check := func(ctx context.Context, name string) error {
 		if name == n.Host {
@@ -165,7 +162,7 @@ func (d deployment) up(r request) (node, error) {
 	if e = n.checkRoutes(); e != nil {
 		return empty, e
 	}
-	if r.rollback && r.revision != "" && n.id() != r.revision {
+	if r.rollback && n.id() != r.revision {
 		return empty, errors.New("实际选参与目标修订不一致")
 	}
 	s, changes, e := d.fw.plan(old, s)
@@ -189,9 +186,14 @@ func (d deployment) up(r request) (node, error) {
 	if e != nil {
 		return empty, e
 	}
-	for _, up := range n.Upstreams {
-		if e = d.checkUpstream(up); e != nil {
-			return empty, e
+	if len(n.Upstreams) != 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_, err := runChecks(ctx, len(n.Upstreams), 4, true, func(ctx context.Context, i int) error {
+			return d.checkUpstream(ctx, n.Upstreams[i])
+		})
+		cancel()
+		if err != nil {
+			return empty, fmt.Errorf("上游预检失败，%w", err)
 		}
 	}
 	s.Revision, s.Previous = n.id(), old.Previous
@@ -204,7 +206,7 @@ func (d deployment) up(r request) (node, error) {
 	}
 	verify := func() error {
 		if r.autoSNI || len(n.Upstreams) > 0 {
-			if err := d.verifyRoutes(core.Version, n); err != nil {
+			if err := d.verifyRoutes(core.Version, n, nil); err != nil {
 				return fmt.Errorf("本机 REALITY 验证失败，%w", err)
 			}
 		}
@@ -213,7 +215,7 @@ func (d deployment) up(r request) (node, error) {
 	var update func() error
 	if old != s || len(changes) != 0 || !prior.active || !prior.enabled {
 		update = func() error {
-			if err := d.service.activate(dir, prior, s, b, upgrade); err != nil {
+			if err := d.service.activate(dir, prior, s, b, upgrade, runningPID); err != nil {
 				return err
 			}
 			return verify()
@@ -227,7 +229,7 @@ func (d deployment) up(r request) (node, error) {
 			return err
 		}
 		if update == nil {
-			if err := d.service.healthy(s.Port); err != nil {
+			if err := d.service.healthy(s.Port, runningPID); err != nil {
 				return err
 			}
 			return verify()
@@ -376,14 +378,5 @@ func export(path, format, out, route string) error {
 		_, e = os.Stdout.Write(data)
 		return e
 	}
-	f, e := os.OpenFile(out, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if e != nil {
-		return e
-	}
-	_, e = f.Write(data)
-	e = errors.Join(e, f.Close())
-	if e != nil {
-		os.Remove(out)
-	}
-	return e
+	return writeAtomic(out, data, 0600, false)
 }

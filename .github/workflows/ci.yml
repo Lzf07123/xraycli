@@ -27,9 +27,13 @@ jobs:
           unzip -p bin/Xray-linux-64.zip xray > "$RUNNER_TEMP/xray"
           chmod 755 "$RUNNER_TEMP/xray"
           XRAY_TEST_EXE="$RUNNER_TEMP/xray" XRAY_ARCHIVES="$PWD/bin" go test -race -count=1 -cover ./...
-      - name: Build and verify both architectures
+      - name: Install RPM packaging tools
         run: |
-          bash scripts/release.sh
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rpm rpm2cpio cpio
+      - name: Build and verify both architectures and RPMs
+        run: |
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" bash scripts/release.sh --rpm
           cd dist
           sha256sum -c *.sha256
           ./xrayctl-linux-amd64 help
@@ -48,6 +52,8 @@ jobs:
           path: |
             dist/*.tar.gz
             dist/*.tar.gz.sha256
+            dist/*.rpm
+            dist/*.rpm.sha256
             dist/xrayctl-linux-amd64
             dist/xrayctl-linux-amd64.sha256
             dist/xrayctl-linux-arm64
@@ -66,7 +72,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: xrayctl-rhel
-      - name: Publish the verified binaries, archive and checksums
+      - name: Publish the verified binaries, archive, RPMs and checksums
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -77,8 +83,10 @@ jobs:
           package=${archives[0]}
           [[ ${#archives[@]} == 1 && $package =~ ^xrayctl-rhel-(v[0-9]+\.[0-9]+(\.[0-9]+)?)\.tar\.gz$ ]]
           version=${BASH_REMATCH[1]}
+          rpm_prefix="xrayctl-${version#v}-$GITHUB_RUN_NUMBER"
           files=()
-          for file in "$package" xrayctl-linux-amd64 xrayctl-linux-arm64; do
+          for file in "$package" xrayctl-linux-amd64 xrayctl-linux-arm64 \
+              "$rpm_prefix.x86_64.rpm" "$rpm_prefix.aarch64.rpm"; do
             sha256sum -b "$file" | cmp - "$file.sha256"
             files+=("$file" "$file.sha256")
           done

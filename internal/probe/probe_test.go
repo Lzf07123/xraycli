@@ -32,6 +32,15 @@ func TestPorts(t *testing.T) {
 	if _, e := PickPort(p, p, p); e == nil {
 		t.Fatal("selected excluded port")
 	}
+	if _, e := PickPort(p-1, p, p-1); e == nil {
+		t.Fatal("selected an excluded or occupied port")
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := PickPort(p-1, p, p-1); err != nil || got != p {
+		t.Fatal("missed the only eligible port", got, err)
+	}
 }
 
 func TestCandidates(t *testing.T) {

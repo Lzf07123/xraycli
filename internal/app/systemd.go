@@ -131,7 +131,9 @@ func ownsSocket(pid, port int) bool {
 	return false
 }
 
-func (m service) healthy(port int) error {
+// Only an uninterrupted listener already checked before deployment can skip
+// the startup window. A new PID or a missed observation requires the full wait.
+func (m service) healthy(port, runningPID int) error {
 	var pid int
 	var since time.Time
 	deadline := time.Now().Add(m.stable + 5*time.Second)
@@ -141,6 +143,9 @@ func (m service) healthy(port int) error {
 			return err
 		}
 		if s.active && m.owns(s.pid, port) {
+			if runningPID > 1 && s.pid == runningPID {
+				return nil
+			}
 			if s.pid != pid {
 				pid = s.pid
 				since = time.Now()
@@ -151,6 +156,7 @@ func (m service) healthy(port int) error {
 		} else {
 			pid = 0
 		}
+		runningPID = 0
 		if time.Now().After(deadline) {
 			return fmt.Errorf("主进程未稳定监听 %d/TCP，请查看 journalctl -u %s", port, unitName)
 		}
@@ -194,7 +200,7 @@ func (m service) checkFiles(dir string, old selection) (serviceState, error) {
 	return s, nil
 }
 
-func (m service) activate(dir string, prior serviceState, next selection, b bundle, upgrade bool) (err error) {
+func (m service) activate(dir string, prior serviceState, next selection, b bundle, upgrade bool, runningPID int) (err error) {
 	server := filepath.Join(dir, "server.json")
 	var original string
 	if prior.loaded {
@@ -231,8 +237,9 @@ func (m service) activate(dir string, prior serviceState, next selection, b bund
 		if err = m.run("restart"); err != nil {
 			return err
 		}
+		runningPID = 0
 	}
-	if err = m.healthy(next.Port); err != nil {
+	if err = m.healthy(next.Port, runningPID); err != nil {
 		return err
 	}
 	if !prior.enabled {
@@ -385,7 +392,7 @@ func (m service) restore(dir string, t transaction) error {
 				return err
 			}
 		}
-		if err = m.healthy(t.Old.Port); err != nil {
+		if err = m.healthy(t.Old.Port, 0); err != nil {
 			return err
 		}
 	}

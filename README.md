@@ -19,7 +19,7 @@
 | `x86_64` | [xrayctl-linux-amd64](https://github.com/Lzf07123/xraycli/releases/latest/download/xrayctl-linux-amd64) | [校验文件](https://github.com/Lzf07123/xraycli/releases/latest/download/xrayctl-linux-amd64.sha256) |
 | `aarch64` | [xrayctl-linux-arm64](https://github.com/Lzf07123/xraycli/releases/latest/download/xrayctl-linux-arm64) | [校验文件](https://github.com/Lzf07123/xraycli/releases/latest/download/xrayctl-linux-arm64.sha256) |
 
-需要源码、两种架构或示例域名列表时，可使用[完整包](docs/installation.md#完整包)。已有节点请先看[升级说明](docs/installation.md#升级已有节点)。
+使用 DNF 管理安装和升级时，可下载 [RPM 安装包](docs/installation.md#rpm-安装包)和对应校验文件。需要源码、两种架构或示例域名列表时，可使用[完整包](docs/installation.md#完整包)。已有节点请先看[升级说明](docs/installation.md#升级已有节点)。
 
 ## 2. 校验并安装
 

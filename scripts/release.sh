@@ -5,7 +5,7 @@ export LC_ALL=C
 shopt -s globstar
 assets=(bin/Xray-linux-64.zip bin/Xray-linux-arm64-v8a.zip)
 # One manifest drives verification, staging and packaging, including nested Go packages.
-sources=(README.md docs/*.md go.mod domains.example.txt *.go internal/**/*.go scripts/release.sh)
+sources=(README.md docs/*.md go.mod domains.example.txt *.go internal/**/*.go scripts/release.sh scripts/xrayctl.spec)
 manifest=(xrayctl "${assets[@]}" "${sources[@]}")
 if [[ ${1:-} == --update-checksums ]]; then
   sha256sum -b "${manifest[@]}" > SHA256SUMS
@@ -35,7 +35,7 @@ root=$stage/xrayctl
 mkdir -p "$root"
 cp --parents "${manifest[@]}" "$root/"
 programs=(xrayctl)
-standalone=()
+downloads=()
 for arch in amd64 arm64; do
   exe=xrayctl-linux-$arch
   (
@@ -45,10 +45,37 @@ for arch in amd64 arm64; do
     go build "${flags[@]}" -tags externalcore -o "$root/bin/$exe" .
   )
   programs+=("bin/$exe")
-  standalone+=("$exe" "$exe.sha256")
+  downloads+=("$exe" "$exe.sha256")
   (cd "$stage" && sha256sum -b "$exe" > "$exe.sha256")
 done
 XRAY_BINARIES="$stage" go test -count=1 -run '^TestStandaloneBinaries$' .
+if [[ ${1:-} == --rpm ]]; then
+  rpm_version=${version#v}
+  release=${GITHUB_RUN_NUMBER:-1}
+  [[ $release =~ ^[1-9][0-9]*$ ]]
+  # Keep RPM build and file timestamps stable on retries of the same run.
+  export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(stat -c %Y SHA256SUMS)}"
+  unzip -p "${assets[0]}" LICENSE > "$stage/Xray-core-LICENSE"
+  unzip -p "${assets[1]}" LICENSE | cmp - "$stage/Xray-core-LICENSE"
+  for cpu in x86_64 aarch64; do
+    arch=amd64
+    if [[ $cpu == aarch64 ]]; then arch=arm64; fi
+    rpm="xrayctl-$rpm_version-$release.$cpu.rpm"
+    rpmbuild -bb --quiet --target "$cpu" \
+      --define "_topdir $stage/rpmbuild" --define "_sourcedir $stage" \
+      --define "cli_version $rpm_version" --define "cli_release $release" \
+      scripts/xrayctl.spec
+    mv "$stage/rpmbuild/RPMS/$cpu/$rpm" "$stage/$rpm"
+    (
+      cd "$stage"
+      rpmkeys --checksig "$rpm"
+      [[ $(rpm -qp --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}.rpm' "$rpm") == "$rpm" ]]
+      rpm2cpio "$rpm" | cpio --quiet -i --to-stdout ./usr/local/bin/xrayctl | cmp - "xrayctl-linux-$arch"
+      sha256sum -b "$rpm" > "$rpm.sha256"
+    )
+    downloads+=("$rpm" "$rpm.sha256")
+  done
+fi
 (
   cd "$root"
   source_list "$OLDPWD/SHA256SUMS" > SHA256SUMS
@@ -66,6 +93,6 @@ XRAY_BINARIES="$stage" go test -count=1 -run '^TestStandaloneBinaries$' .
   mkdir check
   tar -xzf "$package" -C check
   (cd check/xrayctl && sha256sum --quiet -c SHA256SUMS)
-  mv "$package" "$package.sha256" "${standalone[@]}" "$out/"
+  mv "$package" "$package.sha256" "${downloads[@]}" "$out/"
 )
-printf 'dist/%s\n' "$package" "${standalone[@]}"
+printf 'dist/%s\n' "$package" "${downloads[@]}"

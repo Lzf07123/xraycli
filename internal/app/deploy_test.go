@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -90,6 +92,68 @@ func setup(t *testing.T) (deployment, request, *testManager, *fake) {
 	return d, r, m, fw
 }
 
+func mockVerification(check routeVerifier) func(context.Context, string, string) (routeVerifier, error) {
+	return func(context.Context, string, string) (routeVerifier, error) { return check, nil }
+}
+
+func TestRouteChecksCancelBeforeRollback(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	started := make(chan struct{})
+	stopped := make(chan struct{})
+	failure := errors.New("unreachable")
+	_, err := runChecks(ctx, 4, 2, true, func(ctx context.Context, i int) error {
+		switch i {
+		case 0:
+			close(started)
+			<-ctx.Done()
+			close(stopped)
+			return ctx.Err()
+		case 1:
+			select {
+			case <-started:
+				return failure
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		default:
+			t.Error("started queued route after failure")
+			return nil
+		}
+	})
+	if !errors.Is(err, failure) {
+		t.Fatal("lost the first verification failure", err)
+	}
+	select {
+	case <-stopped:
+	default:
+		t.Fatal("returned before the other verification client exited")
+	}
+}
+
+func TestHealthyRechecksListener(t *testing.T) {
+	d, _, m, _ := setup(t)
+	m.active, m.loaded = true, true
+	d.service.stable = 10 * time.Millisecond
+	for _, tc := range []struct {
+		pid, miss, minChecks int
+	}{
+		{38, 0, 1}, // already running and still listening
+		{0, 0, 2},  // newly started
+		{37, 0, 2}, // replaced since preflight
+		{38, 1, 3}, // listener disappeared and returned
+	} {
+		checks := 0
+		d.service.owns = func(pid, port int) bool {
+			checks++
+			return pid == 38 && port == 443 && checks != tc.miss
+		}
+		if err := d.service.healthy(443, tc.pid); err != nil || checks < tc.minChecks || (tc.minChecks == 1 && checks != 1) {
+			t.Fatalf("prior PID %d, missed observation %d, checks %d: %v", tc.pid, tc.miss, checks, err)
+		}
+	}
+}
+
 func TestDeploymentLifecycle(t *testing.T) {
 	d, r, m, f := setup(t)
 	r.dry = true
@@ -119,6 +183,7 @@ func TestDeploymentLifecycle(t *testing.T) {
 	// Roll back to a pre-hint revision and export a usable link without changing it.
 	legacy := first
 	legacy.InOutLabels = false
+	legacy.DirectUsesTag = false
 	legacy.MLKEMHint = false
 	old, err := legacy.render()
 	if err != nil {
@@ -138,7 +203,7 @@ func TestDeploymentLifecycle(t *testing.T) {
 	if err != nil || original.Fragment != "xrayctl-"+first.Host {
 		t.Fatal("legacy direct label changed")
 	}
-	original.Fragment = "xrayctl-in-default-out-直出"
+	original.Fragment = "xrayctl-in-default-out-default"
 	const hint = "&support-x25519mlkem768=true"
 	if !bytes.HasPrefix(link, []byte("vless://")) || bytes.Contains(link, []byte(first.Private)) ||
 		bytes.Count(link, []byte(hint)) != 1 || string(bytes.Replace(link, []byte(hint), nil, 1)) != original.String()+"\n" {
@@ -157,6 +222,15 @@ func TestDeploymentLifecycle(t *testing.T) {
 	}
 	if e = export(r.path, "json", out, ""); e == nil {
 		t.Fatal("overwrote existing export")
+	}
+	if data, err := os.ReadFile(out); err != nil || !bytes.Equal(data, link) {
+		t.Fatal("failed export changed the original file", err)
+	}
+	if info, err := os.Stat(out); err != nil || info.Mode().Perm() != 0600 {
+		t.Fatal("wrong export permissions", err)
+	}
+	if tmp, err := filepath.Glob(filepath.Join(filepath.Dir(out), ".selection-*")); err != nil || len(tmp) != 0 {
+		t.Fatal("temporary export was not removed", err)
 	}
 	r.rotatePort = true
 	next, e := d.up(r)
@@ -199,24 +273,34 @@ func TestRelayLifecycle(t *testing.T) {
 		return file
 	}
 	a, b := writeLink("a.uri", us), writeLink("b.uri", jp)
+	var mu sync.Mutex
 	var verified []string
 	var checked int
-	d.checkUpstream = func(upstream) error { checked++; return nil }
-	d.verify = func(_ string, n node) error {
-		if !m.active || n.Port != m.port || len(n.Upstreams) != 0 {
-			t.Fatal("verification must use a client of the active entry")
-		}
-		verified = append(verified, n.UUID)
+	d.checkUpstream = func(context.Context, upstream) error {
+		mu.Lock()
+		defer mu.Unlock()
+		checked++
 		return nil
 	}
+	d.prepareVerify = mockVerification(func(_ context.Context, n node) error {
+		if !m.active || n.Port != m.port || len(n.Upstreams) != 0 {
+			return errors.New("verification must use a client of the active entry")
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		verified = append(verified, n.UUID)
+		return nil
+	})
 	r.upstreamFiles = []string{a}
 	p := previewForTest(t, d, r, us)
-	if !p.ClientChanged || p.Service != "restart" || len(p.After.Upstreams) != 1 || checked != 0 || len(verified) != 0 ||
-		p.Before.DirectDisplayName != "xrayctl-in-default-out-直出" || p.After.Upstreams[0].DisplayName != "xrayctl-in-default-out-default" {
+	// The unnamed relay takes over the original UUID and the same default label.
+	if !p.Changed || p.ClientChanged || p.Before.Direct != directOriginal || p.After.Direct != directOff ||
+		p.Service != "restart" || len(p.After.Upstreams) != 1 || checked != 0 || len(verified) != 0 ||
+		p.Before.DirectDisplayName != "xrayctl-in-default-out-default" || p.After.Upstreams[0].DisplayName != "xrayctl-in-default-out-default" {
 		t.Fatal("wrong single exit preview")
 	}
 	reachable := d.checkUpstream
-	d.checkUpstream = func(upstream) error { return errors.New("unreachable") }
+	d.checkUpstream = func(context.Context, upstream) error { return errors.New("unreachable") }
 	if _, err := d.up(r); err == nil || m.starts != 1 || fw.writes != 2 {
 		t.Fatal("unreachable exit changed the active deployment")
 	}
@@ -236,7 +320,9 @@ func TestRelayLifecycle(t *testing.T) {
 		t.Fatal("missing independent relay users")
 	}
 	verified = nil
-	if err := d.verifyCurrent(r.path); err != nil || len(verified) != 2 {
+	var report bytes.Buffer
+	if err := d.verifyCurrent(r.path, &report); err != nil || len(verified) != 2 ||
+		report.String() != "上游 日本 验证通过\n上游 美国 验证通过\n" {
 		t.Fatal("standalone relay verification", err)
 	}
 	all := filepath.Join(dir, "all.uri")
@@ -291,18 +377,23 @@ func TestRelayLifecycle(t *testing.T) {
 	if !p.Changed || p.ClientChanged || p.Service != "restart" {
 		t.Fatal("replacing a named exit should keep its entry link")
 	}
-	healthy := d.verify
-	d.verify = func(_ string, n node) error {
+	healthy := d.prepareVerify
+	d.prepareVerify = mockVerification(func(_ context.Context, n node) error {
 		if n.UUID == multi.entry("日本").UUID {
 			return errors.New("handshake failed")
 		}
 		return nil
+	})
+	report.Reset()
+	if err := d.verifyCurrent(r.path, &report); err == nil || !strings.Contains(err.Error(), "2 条线路中有 1 条") ||
+		report.String() != "上游 日本 验证失败，handshake failed\n上游 美国 验证通过\n" {
+		t.Fatal("standalone verification did not report all routes in order", err)
 	}
 	if _, err := d.up(r); err == nil || !strings.Contains(err.Error(), "日本") {
 		t.Fatal("failed exit was not identified")
 	}
-	d.verify = healthy
-	if s, err := load(r.path); err != nil || s.Revision != multi.id() || checkPending(r.path) != nil || d.verifyCurrent(r.path) != nil {
+	d.prepareVerify = healthy
+	if s, err := load(r.path); err != nil || s.Revision != multi.id() || checkPending(r.path) != nil || d.verifyCurrent(r.path, io.Discard) != nil {
 		t.Fatal("failed switch did not restore previous relay", err)
 	}
 	r.upstreamFiles = nil
@@ -329,6 +420,7 @@ func TestDirectAlongsideRelay(t *testing.T) {
 		{"named", "direct=", directOriginal},
 		{"unnamed", "", directSeparate},
 		{"reserved display name", "直出=", directOriginal},
+		{"matching direct label", "香港-01=", directOriginal},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			d, r, m, fw := setup(t)
@@ -352,12 +444,15 @@ func TestDirectAlongsideRelay(t *testing.T) {
 			if err := os.WriteFile(file, cfg.uri, 0600); err != nil {
 				t.Fatal(err)
 			}
-			d.checkUpstream = func(upstream) error { return nil }
-			var checked []string
-			d.verify = func(_ string, n node) error {
-				checked = append(checked, n.UUID)
+			d.checkUpstream = func(context.Context, upstream) error { return nil }
+			var mu sync.Mutex
+			checked := make(map[string]int)
+			d.prepareVerify = mockVerification(func(_ context.Context, n node) error {
+				mu.Lock()
+				defer mu.Unlock()
+				checked[n.UUID]++
 				return nil
-			}
+			})
 			r = request{options: options{path: r.path}, upstreamFiles: []string{tt.spec + file}}
 			relay := deployForTest(t, d, r)
 			previous, err := relay.render()
@@ -370,18 +465,22 @@ func TestDirectAlongsideRelay(t *testing.T) {
 			if p.Before.Direct != "off" || p.After.Direct != tt.mode || !p.ClientChanged || p.Service != "restart" || len(p.Firewall) != 0 {
 				t.Fatal("incorrect direct plan")
 			}
-			checked = nil
+			clear(checked)
 			mixed := deployForTest(t, d, r)
 			direct := mixed.entry(directRoute)
 			up := mixed.entry(mixed.Upstreams[0].Name)
-			if mixed.id() != p.After.Revision || up.UUID == direct.UUID || !reflect.DeepEqual(checked, []string{up.UUID, direct.UUID}) {
+			if mixed.id() != p.After.Revision || up.UUID == direct.UUID || !reflect.DeepEqual(checked, map[string]int{up.UUID: 1, direct.UUID: 1}) {
 				t.Fatal("expected two independently verified entries")
 			}
-			relayName := "xrayctl-in-香港-01-out-" + mixed.Upstreams[0].Name
+			previousRelayName := "xrayctl-in-香港-01-out-" + mixed.Upstreams[0].Name
 			if tt.spec == "直出=" {
-				relayName = "xrayctl-in-香港-01-out-中转·直出"
+				previousRelayName = "xrayctl-in-香港-01-out-中转·直出"
 			}
-			directName := "xrayctl-in-香港-01-out-直出"
+			relayName := previousRelayName
+			if tt.spec == "香港-01=" {
+				relayName = "xrayctl-in-香港-01-out-中转·香港-01"
+			}
+			directName := "xrayctl-in-香港-01-out-香港-01"
 			if p.After.Upstreams[0].DisplayName != relayName || p.After.DirectDisplayName != directName || direct.displayName() != directName {
 				t.Fatal("wrong mixed route labels")
 			}
@@ -428,19 +527,21 @@ func TestDirectAlongsideRelay(t *testing.T) {
 			if got := deployForTest(t, d, r); got.id() != mixed.id() || m.starts != 3 || fw.writes != 2 {
 				t.Fatal("omitting flags changed the deployment")
 			}
-			// Both previous naming schemes must still reproduce their original links.
+			// Previous naming schemes must still reproduce their original links.
 			legacy := mixed
-			legacy.InOutLabels = false
+			legacy.DirectUsesTag = false
 			oldBase := "xrayctl-" + base.Host + "-香港-01"
-			for _, labels := range []bool{false, true} {
-				legacy.RouteLabels = labels
+			for _, format := range []struct{ routeLabels, inOutLabels bool }{{false, false}, {true, false}, {false, true}} {
+				legacy.RouteLabels, legacy.InOutLabels = format.routeLabels, format.inOutLabels
 				oldRelay, oldDirect := oldBase, oldBase
-				if labels {
+				if legacy.InOutLabels {
+					oldRelay, oldDirect = previousRelayName, "xrayctl-in-香港-01-out-直出"
+				} else if legacy.RouteLabels {
 					oldRelay += " [中转·" + mixed.Upstreams[0].Name + "]"
+					oldDirect += " [直出]"
 				} else if tt.mode == directOriginal {
 					oldRelay += "-" + mixed.Upstreams[0].Name
-				}
-				if labels || tt.mode == directSeparate {
+				} else {
 					oldDirect += " [直出]"
 				}
 				old, err := legacy.render()
@@ -521,13 +622,13 @@ func TestDirectAlongsideRelay(t *testing.T) {
 			if got := deployForTest(t, d, r); got.id() != relay.id() || export(r.path, "uri", filepath.Join(dir, "off"), directRoute) == nil {
 				t.Fatal("failed to disable only direct access")
 			}
-			verify := d.verify
-			d.verify = func(_ string, n node) error {
+			verify := d.prepareVerify
+			d.prepareVerify = mockVerification(func(_ context.Context, n node) error {
 				if n.UUID == direct.UUID {
 					return errors.New("direct unavailable")
 				}
 				return nil
-			}
+			})
 			r = request{options: options{path: r.path}, rollback: true, revision: mixed.id()}
 			if _, err := d.up(r); err == nil || !strings.Contains(err.Error(), "本机直出") {
 				t.Fatal("direct verification failure ignored")
@@ -535,7 +636,7 @@ func TestDirectAlongsideRelay(t *testing.T) {
 			if s, err := load(r.path); err != nil || s.Revision != relay.id() || checkPending(r.path) != nil {
 				t.Fatal("failed direct verification changed revision", err)
 			}
-			d.verify = verify
+			d.prepareVerify = verify
 			if got := deployForTest(t, d, r); got.id() != mixed.id() || fw.writes != 2 {
 				t.Fatal("rollback changed direct identity or firewall")
 			}
@@ -592,9 +693,11 @@ func TestNodeTagLifecycle(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	fullName := base + tag + "-专线-01"
+	tags := tag + "-专线-01"
+	fullName := base + tags
+	directName := fullName + "-out-" + tags
 	p = previewForTest(t, d, r, tagged)
-	if p.Before.Tag != base+tag || p.After.Tag != fullName || p.After.DirectDisplayName != fullName+"-out-直出" || p.Service != "keep" || !p.ClientChanged {
+	if p.Before.Tag != base+tag || p.After.Tag != fullName || p.After.DirectDisplayName != directName || p.Service != "keep" || !p.ClientChanged {
 		t.Fatal("preview did not retain existing tags in order")
 	}
 	appended := deployForTest(t, d, r)
@@ -616,7 +719,7 @@ func TestNodeTagLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	u, err := url.Parse(strings.TrimSpace(link))
-	if err != nil || u.Fragment != fullName+"-out-直出" || u.Query().Get("sni") != first.SNI {
+	if err != nil || u.Fragment != directName || u.Query().Get("sni") != first.SNI {
 		t.Fatal("exported name did not round-trip")
 	}
 	r.tags = nil
@@ -702,6 +805,25 @@ func TestRollbackRejectsInvalidTarget(t *testing.T) {
 	}
 	if s, err := load(r.path); err != nil || s.Revision != first.id() || m.starts != 1 || f.writes != 2 {
 		t.Fatal("invalid target changed deployment", err)
+	}
+	current := deployForTest(t, d, request{options: options{path: r.path}, tags: []string{"new"}})
+	missing := filepath.Join(filepath.Dir(r.path), "revisions", first.id(), "uri.txt")
+	if err := os.Remove(missing); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"", first.id()} {
+		for _, dry := range []bool{true, false} {
+			r = request{options: options{path: r.path, dry: dry}, rollback: true, revision: id}
+			if _, err := d.up(r); err == nil || !strings.Contains(err.Error(), "无法验证目标修订") {
+				t.Fatal("accepted incomplete rollback target", err)
+			}
+		}
+	}
+	if _, err := os.Stat(missing); !os.IsNotExist(err) {
+		t.Fatal("rollback recreated a missing file", err)
+	}
+	if s, err := load(r.path); err != nil || s.Revision != current.id() || m.starts != 1 || f.writes != 2 || checkPending(r.path) != nil {
+		t.Fatal("incomplete rollback target changed deployment", err)
 	}
 }
 
@@ -910,16 +1032,16 @@ func TestAutoSNIDeployment(t *testing.T) {
 	}
 	verified := 0
 	fail := true
-	d.verify = func(_ string, n node) error {
+	d.prepareVerify = mockVerification(func(_ context.Context, n node) error {
 		verified++
 		if !m.active || m.port != n.Port {
-			t.Fatal("verified before activation")
+			return errors.New("verified before activation")
 		}
 		if fail {
 			return errors.New("handshake failed")
 		}
 		return nil
-	}
+	})
 	p := previewForTest(t, d, r, node{})
 	if p.After.SNI != "fast.test" || p.AutoSNI == nil || p.AutoSNI.MeanMS != 10 || verified != 0 || m.starts != 0 || fw.writes != 0 {
 		t.Fatal("auto selection preview", p)
@@ -932,7 +1054,7 @@ func TestAutoSNIDeployment(t *testing.T) {
 	if first.SNI != "fast.test" || verified != 2 {
 		t.Fatal("wrong candidate or missing live verification")
 	}
-	if err := d.verifyCurrent(r.path); err != nil || verified != 3 {
+	if err := d.verifyCurrent(r.path, io.Discard); err != nil || verified != 3 {
 		t.Fatal("standalone verify", err)
 	}
 	writes := fw.writes

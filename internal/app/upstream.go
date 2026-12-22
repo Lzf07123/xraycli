@@ -159,12 +159,19 @@ func (n node) directMode() string {
 func (n node) routeDisplayName(name string) string {
 	base := n.displayName()
 	if n.InOutLabels {
-		switch name {
-		case directRoute:
-			name = "直出"
-		case "直出":
-			// A user can also name a relay 直出.
-			name = "中转·直出"
+		directLabel := "直出"
+		if n.DirectUsesTag {
+			directLabel = n.entryLabel()
+		}
+		if name == directRoute {
+			name = directLabel
+		} else {
+			if name == "直出" {
+				name = "中转·直出"
+			}
+			if n.AllowDirect && name == directLabel {
+				name = "中转·" + name
+			}
 		}
 		return base + "-out-" + name
 	}
@@ -191,7 +198,7 @@ func (n node) entry(name string) node {
 	}
 	n.Upstreams = nil
 	n.AllowDirect, n.RetiredDefault = false, false
-	n.RouteLabels, n.InOutLabels = false, false
+	n.RouteLabels, n.InOutLabels, n.DirectUsesTag = false, false, false
 	if name != defaultRoute {
 		mac := hmac.New(sha256.New, []byte(n.Private))
 		mac.Write([]byte("xrayctl/entry/" + name))
@@ -209,8 +216,8 @@ func (n node) checkRoutes() error {
 	return nil
 }
 
-func probeUpstream(up upstream) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+func probeUpstream(ctx context.Context, up upstream) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", net.JoinHostPort(up.Host, strconv.Itoa(up.Port)))
 	if err != nil {

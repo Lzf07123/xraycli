@@ -7,26 +7,70 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"xrayctl/internal/probe"
 )
 
-func verifyReality(version string, n node) error {
+// Each worker owns one result slot at a time. Wait for all started clients
+// to exit before deployment can restore the previous service.
+func runChecks(ctx context.Context, count, limit int, failFast bool, check func(context.Context, int) error) ([]error, error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	results := make([]error, count)
+	jobs := make(chan int, count)
+	for i := range count {
+		jobs <- i
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	for range min(limit, count) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				if err := ctx.Err(); err != nil {
+					results[i] = err
+					continue
+				}
+				results[i] = check(ctx, i)
+				if failFast && results[i] != nil {
+					cancel(results[i])
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if failFast {
+		return nil, context.Cause(ctx)
+	}
+	return results, nil
+}
+
+type routeVerifier func(context.Context, node) error
+
+// The core version and target are common to a single batch, never cached
+// between commands or revisions.
+func prepareVerification(ctx context.Context, version, sni string) (routeVerifier, error) {
 	if err := verifyPreviousCore(version); err != nil {
-		return err
+		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	lookup, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	ips, err := probe.Resolve(ctx, n.SNI)
+	ips, err := probe.Resolve(lookup, sni)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return verifyTransport(ctx, corePrefix+version, n, netip.AddrPortFrom(ips[0], 443), nil)
+	dst := netip.AddrPortFrom(ips[0], 443)
+	return func(ctx context.Context, n node) error {
+		return verifyTransport(ctx, corePrefix+version, n, dst, nil)
+	}, nil
 }
 
 // Route one TLS handshake through the active REALITY inbound. The temporary
@@ -94,24 +138,56 @@ func verifyTransport(ctx context.Context, exe string, n node, dst netip.AddrPort
 	}
 }
 
-func (d deployment) verifyRoutes(version string, n node) error {
-	if len(n.Upstreams) == 0 {
-		return d.verify(version, n)
+// Deployment stops on the first failure. Standalone verify prints every
+// result in route order, independent of the order in which clients finish.
+func (d deployment) verifyRoutes(version string, n node, report io.Writer) error {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	verify, err := d.prepareVerify(ctx, version, n.SNI)
+	if err != nil {
+		return fmt.Errorf("无法开始线路验证，%w", err)
 	}
+	type route struct{ name, label string }
+	routes := make([]route, 0, len(n.Upstreams)+1)
 	for _, up := range n.Upstreams {
-		if err := d.verify(version, n.entry(up.Name)); err != nil {
-			return fmt.Errorf("上游 %s 验证失败，%w", up.Name, err)
+		routes = append(routes, route{up.Name, "上游 " + up.Name})
+	}
+	if len(n.Upstreams) == 0 || n.AllowDirect {
+		routes = append(routes, route{directRoute, "本机直出"})
+	}
+	results, err := runChecks(ctx, len(routes), 2, report == nil, func(ctx context.Context, i int) error {
+		attempt, stop := context.WithTimeout(ctx, 15*time.Second)
+		defer stop()
+		if err := verify(attempt, n.entry(routes[i].name)); err != nil {
+			return fmt.Errorf("%s 验证失败，%w", routes[i].label, err)
+		}
+		return nil
+	})
+	if err != nil || report == nil {
+		return err
+	}
+	failed := 0
+	for i, result := range results {
+		message := routes[i].label + " 验证通过"
+		if result != nil {
+			failed++
+			if result == context.DeadlineExceeded {
+				message = routes[i].label + " 未执行，总验证时间已用尽"
+			} else {
+				message = result.Error()
+			}
+		}
+		if _, err := fmt.Fprintln(report, message); err != nil {
+			return err
 		}
 	}
-	if n.AllowDirect {
-		if err := d.verify(version, n.entry(directRoute)); err != nil {
-			return fmt.Errorf("本机直出验证失败，%w", err)
-		}
+	if failed != 0 {
+		return fmt.Errorf("%d 条线路中有 %d 条未通过验证", len(routes), failed)
 	}
 	return nil
 }
 
-func (d deployment) verifyCurrent(path string) error {
+func (d deployment) verifyCurrent(path string, report io.Writer) error {
 	unlock, err := begin(path, false)
 	if err != nil {
 		return err
@@ -136,5 +212,5 @@ func (d deployment) verifyCurrent(path string) error {
 	if err != nil {
 		return err
 	}
-	return d.verifyRoutes(s.version(), n)
+	return d.verifyRoutes(s.version(), n, report)
 }

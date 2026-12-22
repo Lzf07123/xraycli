@@ -41,17 +41,32 @@ func PortRange(s string) (int, int, error) {
 
 // PickPort briefly binds local TCP ports without connecting to a remote host.
 func PickPort(lo, hi, exclude int) (int, error) {
-	ports := make([]int, 0, hi-lo+1)
-	for p := lo; p <= hi; p++ {
-		if p != exclude {
-			ports = append(ports, p)
+	// Draw without replacement. Only remember slots swapped with the tail
+	// as we go, so the first try costs the same for any range.
+	swaps := make(map[int]int)
+	portAt := func(slot int) int {
+		if p, ok := swaps[slot]; ok {
+			return p
 		}
-	}
-	if err := shuffle(ports); err != nil {
-		return 0, err
+		return lo + slot
 	}
 	var last error
-	for _, p := range ports {
+	for size := hi - lo + 1; size > 0; size-- {
+		slot := 0
+		if size > 1 {
+			draw, err := rand.Int(rand.Reader, big.NewInt(int64(size)))
+			if err != nil {
+				return 0, err
+			}
+			slot = int(draw.Int64())
+		}
+		p := portAt(slot)
+		if slot != size-1 {
+			swaps[slot] = portAt(size - 1)
+		}
+		if p == exclude {
+			continue
+		}
 		ln, err := net.Listen("tcp4", fmt.Sprintf("0.0.0.0:%d", p))
 		if err != nil {
 			last = err

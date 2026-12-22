@@ -90,11 +90,20 @@ func save(path string, data []byte) error {
 }
 
 func saveMode(path string, data []byte, mode os.FileMode) error {
+	return writeAtomic(path, data, mode, true)
+}
+
+func writeAtomic(path string, data []byte, mode os.FileMode, replace bool) error {
 	f, err := os.CreateTemp(filepath.Dir(path), ".selection-*")
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
+	tmp := f.Name()
+	defer func() {
+		if tmp != "" {
+			os.Remove(tmp)
+		}
+	}()
 	if err := f.Chmod(mode); err != nil {
 		f.Close()
 		return err
@@ -108,9 +117,19 @@ func saveMode(path string, data []byte, mode os.FileMode) error {
 	if err != nil {
 		return err
 	}
-	if err = os.Rename(f.Name(), path); err != nil {
+	if replace {
+		err = os.Rename(tmp, path)
+	} else {
+		// Link publishes a complete export only if the destination is absent.
+		// Never fall back to a check followed by an overwriting rename.
+		if err = os.Link(tmp, path); err == nil {
+			err = os.Remove(tmp)
+		}
+	}
+	if err != nil {
 		return err
 	}
+	tmp = ""
 	return syncDir(filepath.Dir(path))
 }
 

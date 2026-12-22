@@ -40,34 +40,39 @@ type node struct {
 	// direct access when direct service is later toggled back on.
 	RetiredDefault bool `json:",omitempty"`
 	// Older revisions must still reproduce their original uri.txt byte for byte.
-	RouteLabels bool `json:",omitempty"`
-	MLKEMHint   bool `json:",omitempty"`
-	InOutLabels bool `json:",omitempty"`
+	RouteLabels   bool `json:",omitempty"`
+	MLKEMHint     bool `json:",omitempty"`
+	InOutLabels   bool `json:",omitempty"`
+	DirectUsesTag bool `json:",omitempty"`
 }
 
 func (n *node) useCurrentLinkFormat() {
 	n.RouteLabels = false
 	n.InOutLabels = true
+	n.DirectUsesTag = len(n.Upstreams) == 0 || n.AllowDirect
 	n.MLKEMHint = true
 }
 
+func (n node) entryLabel() string {
+	if n.Tag != "" {
+		return n.Tag
+	}
+	if n.Tags == "" {
+		return defaultRoute
+	}
+	return strings.ReplaceAll(n.Tags, "\n", "-")
+}
+
 func (n node) displayName() string {
-	tags := strings.ReplaceAll(n.Tags, "\n", "-")
 	if n.InOutLabels {
-		if n.Tag != "" {
-			tags = n.Tag
-		}
-		if tags == "" {
-			tags = defaultRoute
-		}
-		return "xrayctl-in-" + tags
+		return "xrayctl-in-" + n.entryLabel()
 	}
 	if n.Tag != "" {
 		return n.Tag
 	}
 	name := "xrayctl-" + n.Host
-	if tags != "" {
-		name += "-" + tags
+	if n.Tags != "" {
+		name += "-" + strings.ReplaceAll(n.Tags, "\n", "-")
 	}
 	return name
 }

@@ -18,14 +18,14 @@ import (
 	"xrayctl/internal/probe"
 )
 
-const help = "xrayctl v0.8 · RHEL 系 VLESS + REALITY + Vision\n" +
+const help = "xrayctl v0.9 · RHEL 系 VLESS + REALITY + Vision\n" +
 	"  up --host 节点地址 --sni-file domains.txt     按需启动 firewalld，部署节点并生成链接\n" +
 	"  up --host 节点地址 --auto-sni                 从授权资产优选，提交前验证本机 REALITY 连接\n" +
-	"  up --tag 标签                                 追加入口 in 标签，传空字符串清空标签\n" +
+	"  up --tag 标签                                 追加入口标签，直出时出口沿用该标签，传空字符串清空\n" +
 	"  up --upstream-file [名称=]文件                设置中转，重复传入全部落地，--clear-upstream 恢复直连\n" +
 	"  up --allow-direct | --no-direct               中转时启用或停用本机直出线路\n" +
 	"  sni list | best | check                       列出候选、推荐站点或检查当前 SNI\n" +
-	"  verify                                        经本机节点逐条验证 REALITY 和目标 TLS 握手\n" +
+	"  verify                                        验证 REALITY 和目标 TLS 握手，汇总各条线路结果\n" +
 	"  plan [--json]                                 预览配置、服务与规则变更\n" +
 	"  up --upgrade-core                             迁移到内置核心版本\n" +
 	"  status [--json=false]                          检查服务、活动区域与防火墙规则\n" +
@@ -114,7 +114,7 @@ func Run(args []string, source core.Source) error {
 			fs.StringVar(&r.path, "state", defaultState, "由 root 管理的选参文件")
 		} else {
 			fs.StringVar(&r.host, "host", "", "客户端使用的服务器 IPv4 或域名，首次必填")
-			fs.Func("tag", "追加入口 in 标签，可重复指定，按顺序去重并用连字符连接，每个最多 128 个字符，传空字符串清空标签", r.setTag)
+			fs.Func("tag", "追加入口标签，直出时 in 和 out 共用标签。可重复指定，按顺序去重并用连字符连接，每个最多 128 个字符，传空字符串清空标签", r.setTag)
 			fs.Func("upstream-file", "[名称=]上游链接文件，名称用作出口 out 标签，重复传入完整列表，省略名称使用 default 和原入口凭据", func(spec string) error {
 				r.upstreamFiles = append(r.upstreamFiles, spec)
 				return nil
@@ -127,7 +127,7 @@ func Run(args []string, source core.Source) error {
 		}
 	case "verify":
 		fs.Usage = func() {
-			fmt.Fprintln(fs.Output(), "xrayctl verify · 逐条验证本机 REALITY 转发和目标 TLS 握手，不检查公网入口或出口 IP")
+			fmt.Fprintln(fs.Output(), "xrayctl verify · 按线路汇总本机 REALITY 转发和目标 TLS 握手结果，不检查公网入口或出口 IP")
 		}
 	case "rollback":
 		r.rollback = true
@@ -252,7 +252,7 @@ func Run(args []string, source core.Source) error {
 		probe:         probe.Check,
 		checkUpstream: probeUpstream,
 		measure:       probe.Measure,
-		verify:        verifyReality,
+		prepareVerify: prepareVerification,
 		install:       func(path string, before func() error) error { return ensureCore(path, source, before) },
 		discardCore:   discardCore,
 		validate:      func(b bundle) error { return verifyConfigs(corePath, b) },
@@ -262,7 +262,7 @@ func Run(args []string, source core.Source) error {
 	}
 	switch action {
 	case "verify":
-		if e := d.verifyCurrent(path); e != nil {
+		if e := d.verifyCurrent(path, os.Stdout); e != nil {
 			return e
 		}
 		fmt.Println("全部线路的本机 REALITY 转发和目标 TLS 1.3、HTTP/2 握手通过，公网入口和出口 IP 未验证")

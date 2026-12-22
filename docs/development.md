@@ -31,7 +31,7 @@ go vet ./...
 | [internal/core/](../internal/core/) | 固定版本、架构对应的官方文件名、ZIP 与可执行文件摘要校验 |
 | [internal/probe/](../internal/probe/) | 域名列表、DNS、TLS、HTTP/2 和本机端口检查 |
 | [bin/](../bin/) | 经固定摘要验证的两份官方 ZIP。完整包在这里额外放置外置核心版 CLI |
-| [scripts/release.sh](../scripts/release.sh) 和 [SHA256SUMS](../SHA256SUMS) | 发布输入清单、交叉编译、打包、解压复核 |
+| [scripts/release.sh](../scripts/release.sh)、[xrayctl.spec](../scripts/xrayctl.spec) 和 [SHA256SUMS](../SHA256SUMS) | 发布输入清单、交叉编译、打包、解压复核 |
 | `releases/` 与 `dist/` | 仓库保留的旧版归档与本机构建输出。新产物只写入 Git 忽略的 `dist/` |
 
 测试与实现放在同一个包内。新增子命令时同时维护帮助和[命令速查](operations.md#命令速查)。更改服务单元、配置渲染或修订数据结构时，先检查已有节点的文件比对与恢复兼容性。
@@ -81,25 +81,28 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -buildvcs=false -trimpath -ldflag
 
 ```bash
 bash scripts/release.sh
-(cd dist && sha256sum -c xrayctl-linux-amd64.sha256 xrayctl-linux-arm64.sha256 xrayctl-rhel-v0.8.tar.gz.sha256)
+(cd dist && sha256sum -c xrayctl-linux-amd64.sha256 xrayctl-linux-arm64.sha256 xrayctl-rhel-v0.9.tar.gz.sha256)
 ```
+
+在 Linux 上运行 `bash scripts/release.sh --rpm` 可同时生成两种架构的 RPM。额外需要 `rpmbuild`、`rpm`、`rpmkeys`、`rpm2cpio`、`cpio` 和 `unzip`。RPM 复用已验证的单文件程序，打包后检查摘要、版本和架构，并解包比对程序内容。RPM 的 Release 取自 `GITHUB_RUN_NUMBER`，本地默认值为 `1`。
 
 | 输出 | 内容 |
 | --- | --- |
 | `dist/xrayctl-linux-amd64`、`dist/xrayctl-linux-arm64` | 各自内嵌一种架构的核心 ZIP |
-| `dist/xrayctl-rhel-v0.8.tar.gz` | 启动脚本、两种架构的外置核心版 CLI、官方 ZIP、示例、源码、测试和文档 |
+| `dist/xrayctl-rhel-v0.9.tar.gz` | 启动脚本、两种架构的外置核心版 CLI、官方 ZIP、示例、源码、测试和文档 |
+| `dist/xrayctl-0.9-1.x86_64.rpm`、`dist/xrayctl-0.9-1.aarch64.rpm` | 本地使用 `--rpm` 构建的安装包，每个包包含对应架构的程序和 Xray-core 许可证 |
 | 同名 `.sha256` | 对应下载文件的校验值。完整包内还有覆盖解压文件的 `SHA256SUMS` |
 
 完整包用 `-tags externalcore` 构建 CLI，避免重复存放 ZIP。脚本只复制清单中的文件，保留 `internal/` 和 `docs/` 的相对路径。解压后可在包内重新执行构建。
 
 ## GitHub Actions
 
-[工作流](https://github.com/Lzf07123/xraycli/blob/main/.github/workflows/ci.yml)检查格式、静态分析、核心摘要、Linux 竞态和本机传输，随后构建两种架构并测试解压后的启动脚本与源码。发布任务只使用同一次验证任务上传的产物。
+[工作流](https://github.com/Lzf07123/xraycli/blob/main/.github/workflows/ci.yml)检查格式、静态分析、核心摘要、Linux 竞态和本机传输，随后构建两种架构并测试解压后的启动脚本与源码。发布任务只使用同一次验证任务上传的产物，逐一复核两个单文件程序、完整包、两个 RPM 及其 SHA-256 校验文件。例如 `v0.9-build.42` 对应 `xrayctl-0.9-42.x86_64.rpm` 和 `xrayctl-0.9-42.aarch64.rpm`。
 
 | 触发方式 | 结果 |
 | --- | --- |
-| 推送到 `main` 或在 `main` 手动运行 | 验证通过后按 CLI 版本和运行编号发布，例如 `v0.8-build.42` |
-| 推送与 CLI 版本一致的标签，如 `v0.8` | 验证通过后按该标签发布。标签与版本不符时打包停止 |
+| 推送到 `main` 或在 `main` 手动运行 | 验证通过后按 CLI 版本和运行编号发布，例如 `v0.9-build.42` |
+| 推送与 CLI 版本一致的标签，如 `v0.9` | 验证通过后按该标签发布。标签与版本不符时打包停止 |
 | 拉取请求、其他分支 | 只验证和上传 Actions 产物 |
 
 只有发布任务申请 `contents: write`。重跑同一次工作流时，已发布文件会逐个比对，有差异则失败。只有提交相同且由 Actions 机器人创建的草稿才会续传。查看[运行记录](https://github.com/Lzf07123/xraycli/actions)或[已发布版本](https://github.com/Lzf07123/xraycli/releases)。

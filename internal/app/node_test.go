@@ -58,7 +58,7 @@ func TestLinkAndRevision(t *testing.T) {
 	if u.Scheme != "vless" || u.User.Username() != n.UUID || u.Hostname() != n.Host || u.Port() != "51983" {
 		t.Fatal("authority")
 	}
-	if u.Fragment != "xrayctl-in-default-out-直出" || bytes.Contains(asJSON(n), []byte(`"Tag"`)) || bytes.Contains(asJSON(n), []byte(`"Tags"`)) {
+	if u.Fragment != "xrayctl-in-default-out-default" || bytes.Contains(asJSON(n), []byte(`"Tag"`)) || bytes.Contains(asJSON(n), []byte(`"Tags"`)) {
 		t.Fatal("default link name or existing revision format changed")
 	}
 	for k, v := range map[string]string{"pbk": public, "sni": n.SNI, "sid": n.ShortID, "fp": "chrome", "type": "tcp", "flow": flow, "security": "reality", "encryption": "none", "support-x25519mlkem768": "true"} {
@@ -80,6 +80,7 @@ func TestLinkAndRevision(t *testing.T) {
 	legacy := n
 	legacy.Tag = "香港"
 	legacy.InOutLabels = false
+	legacy.DirectUsesTag = false
 	legacy.MLKEMHint = false
 	previous, err := legacy.render()
 	if err != nil || legacy.displayName() != "香港" || bytes.Contains(asJSON(legacy), []byte(`"Tags"`)) ||
@@ -331,16 +332,18 @@ func TestRealXray(t *testing.T) {
 				t.Fatal(err)
 			}
 			runLocalNode(t, exe, config, relay.Port, dst)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			_, err = runChecks(ctx, len(relay.Upstreams), 2, true, func(ctx context.Context, i int) error {
+				return verifyTransport(ctx, exe, relay.entry(relay.Upstreams[i].Name), targets[i], roots)
+			})
+			cancel()
+			if err != nil {
+				t.Fatal("concurrent relay checks", err)
+			}
 			for i, up := range relay.Upstreams {
 				entry := relay.entry(up.Name)
-				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				err := verifyTransport(ctx, exe, entry, targets[i], roots)
-				cancel()
-				if err != nil {
-					t.Fatalf("route %d: %v", i, err)
-				}
-				ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
-				err = verifyTransport(ctx, exe, entry, targets[1-i], roots)
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				err := verifyTransport(ctx, exe, entry, targets[1-i], roots)
 				cancel()
 				if err == nil {
 					t.Fatalf("route %d reached the other exit's target", i)
