@@ -172,10 +172,11 @@ sudo /usr/local/bin/xrayctl export --format json --out ./client.json
 | `xrayctl export --format shadowrocket` | 小火箭直接导入。沿用旧版 VLESS 参数，省略 `support-x25519mlkem768` |
 | `xrayctl export --format stash` | 与默认 `uri` 相同，链接带 `support-x25519mlkem768=true` |
 | `xrayctl export --format substore --out ./nodes.json` | 供这两个客户端共用的 Sub-Store 本地订阅源。将文件全文替换到源内容中，保留原有的两个订阅地址并刷新，无需脚本 |
+| `xrayctl export --format substore-jsonl --out ./nodes.jsonl` | 每行一个完整的节点对象，每条线路占两行。多台服务器的 JSONL 内容可以逐行拼接后粘贴到同一个本地订阅源，无需加逗号或数组括号 |
 
 共用源包含每条线路的两份同名配置。[Sub-Store 按目标过滤](https://github.com/sub-store-org/Sub-Store/blob/master/backend/src/core/proxy-utils/index.js)后，`target=Stash` 的 `reality-opts` 带握手提示，`target=ShadowRocket` 省略该字段。源预览可能提示重名，保留两份，避免在过滤前去重或启用 `includeUnsupportedProxy`。每个目标最终应只看到每条线路一次。如果转换器未按目标过滤，使用对应客户端的链接直接导入。
 
-- **链接和 JSON 都是访问凭据。** 避免写入日志、工单或公共终端。导出不包含服务器私钥。
+- **链接、JSON 和 JSONL 都是访问凭据。** 避免写入日志、工单或公共终端。导出不包含服务器私钥。
 - `--out` 在目标目录写完权限为 `0600` 的临时文件后，通过硬链接一次性创建目标文件。已有文件不会被覆盖。目标文件系统需支持硬链接。
 - `up` 和 `rollback` 即使省略 `--show-uri` 也会生成链接。该选项只在正式执行时用于可信交互终端。
 

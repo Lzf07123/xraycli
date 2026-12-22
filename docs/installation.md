@@ -27,10 +27,10 @@ sudo firewall-cmd --get-active-zones
 
 ## RPM 安装包
 
-从[发布页](https://github.com/Lzf07123/xraycli/releases)下载与 `uname -m` 对应的 `.rpm` 及同名 `.rpm.sha256` 文件。以下以 `v1.2-build.42` 为例，实际使用时请按附件名替换版本和构建编号。
+从[发布页](https://github.com/Lzf07123/xraycli/releases)下载与 `uname -m` 对应的 `.rpm` 及同名 `.rpm.sha256` 文件。以下以 `v1.3-build.42` 为例，实际使用时请按附件名替换版本和构建编号。
 
 ```bash
-package="xrayctl-1.2-42.$(uname -m).rpm"
+package="xrayctl-1.3-42.$(uname -m).rpm"
 sha256sum -c "$package.sha256" &&
   sudo dnf install "./$package"
 /usr/local/bin/xrayctl help
@@ -40,11 +40,11 @@ RPM 未做 GPG 签名。它将内嵌核心的 CLI 安装到 `/usr/local/bin/xray
 
 ## 完整包
 
-从[发布页](https://github.com/Lzf07123/xraycli/releases)下载同一版本的完整包和 `.sha256` 文件。在空目录中校验并解压。以下示例使用 v1.2，其他版本请替换文件名。
+从[发布页](https://github.com/Lzf07123/xraycli/releases)下载同一版本的完整包和 `.sha256` 文件。在空目录中校验并解压。以下示例使用 v1.3，其他版本请替换文件名。
 
 ```bash
-sha256sum -c xrayctl-rhel-v1.2.tar.gz.sha256 &&
-  tar -xzf xrayctl-rhel-v1.2.tar.gz &&
+sha256sum -c xrayctl-rhel-v1.3.tar.gz.sha256 &&
+  tar -xzf xrayctl-rhel-v1.3.tar.gz &&
   cd xrayctl &&
   sha256sum -c SHA256SUMS &&
   ./xrayctl help
@@ -98,7 +98,7 @@ sudo /usr/local/bin/xrayctl status
 
 ## 升级已有节点
 
-**从 v0.5、v0.6、v0.6.1、v0.7、v0.8、v0.9、v1.0 或 v1.1 更新到 v1.2** 时，将新版 CLI 安装到原管理程序路径，或在新目录解压完整包。先执行 `sudo /usr/local/bin/xrayctl status --json=false`。这些版本都使用 Xray-core 26.11.9，已有节点无需迁移核心、重启服务或重新导入链接。自动化脚本请留意 [status 的 zone_active 和 bundled_version 字段](operations.md#检查连接)。
+**从 v0.5、v0.6、v0.6.1、v0.7、v0.8、v0.9、v1.0、v1.1 或 v1.2 更新到 v1.3** 时，将新版 CLI 安装到原管理程序路径，或在新目录解压完整包。先执行 `sudo /usr/local/bin/xrayctl status --json=false`。这些版本都使用 Xray-core 26.11.9，已有节点无需迁移核心、重启服务或重新导入链接。自动化脚本请留意 [status 的 zone_active 和 bundled_version 字段](operations.md#检查连接)。
 
 从 v0.6 起，写操作会留下普通文件 `selection.json.lock`。进程退出时内核自动释放锁，文件保留是正常现象。请统一使用新版管理节点，旧版会把该文件视为锁冲突。若同名路径是 v0.5 遗留的**目录**，请先检查是否仍有进程运行，并核对服务配置、选参状态及防火墙规则。新版不会接管旧目录，也无法恢复旧版没有记录的变更。
 

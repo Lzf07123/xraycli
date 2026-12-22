@@ -18,7 +18,7 @@ import (
 	"xrayctl/internal/probe"
 )
 
-const help = "xrayctl v1.2 · RHEL 系 VLESS + REALITY + Vision\n" +
+const help = "xrayctl v1.3 · RHEL 系 VLESS + REALITY + Vision\n" +
 	"  up --host 节点地址 --sni-file domains.txt     按需启动 firewalld，部署节点并生成链接\n" +
 	"  up --host 节点地址 --auto-sni                 从授权资产优选，提交前验证本机 REALITY 连接\n" +
 	"  up --tag 标签                                 追加入口标签，直出时出口沿用该标签，传空字符串清空\n" +
@@ -36,7 +36,7 @@ const help = "xrayctl v1.2 · RHEL 系 VLESS + REALITY + Vision\n" +
 	"  plan [--json]                                 预览配置、服务与规则变更\n" +
 	"  up --upgrade-core                             迁移到内置核心版本\n" +
 	"  status [--json=false]                          检查服务、活动区域与防火墙规则\n" +
-	"  export [--direct | --upstream 名称]           导出入口凭据，支持 --format uri|stash|shadowrocket|substore|json 和 --out 文件\n" +
+	"  export [--direct | --upstream 名称]           导出入口凭据，支持 --format uri|stash|shadowrocket|substore|substore-jsonl|json 和 --out 文件\n" +
 	"  rollback [--revision 修订号] [--dry-run]       回到指定修订，省略时切换到上一修订\n" +
 	"  recover [--apply]                              预览或恢复中断的变更\n" +
 	"  uninstall [--apply]                            预览或移除托管服务与规则，保留修订\n" +
@@ -219,7 +219,7 @@ func Run(args []string, source core.Source) error {
 			route = name
 			return nil
 		})
-		fs.StringVar(&format, "format", "uri", "uri 或 stash（带握手提示的链接）、shadowrocket（原始链接）、substore（两端共用源）、json（Xray 客户端）")
+		fs.StringVar(&format, "format", "uri", "uri 或 stash（带握手提示的链接）、shadowrocket（原始链接）、substore（共用 JSON 源）、substore-jsonl（共用源，每条线路两行）、json（Xray 客户端）")
 		fs.StringVar(&out, "out", "", "保存至新文件，默认输出至终端")
 	default:
 		return errors.New(help)

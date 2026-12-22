@@ -762,6 +762,34 @@ func TestDirectAlongsideRelay(t *testing.T) {
 				bytes.Contains(data, []byte(base.Private)) || bytes.Contains(data, []byte(exit.UUID)) {
 				t.Fatal("invalid Sub-Store source or leaked credential")
 			}
+			// JSONL keeps every field and the final newline so exports can be concatenated.
+			var sourceJSON struct{ Proxies []json.RawMessage }
+			if err := json.Unmarshal(data, &sourceJSON); err != nil {
+				t.Fatal(err)
+			}
+			for _, tc := range []struct {
+				file, route string
+				proxies     []json.RawMessage
+			}{
+				{"all.jsonl", "", sourceJSON.Proxies},
+				{"relay.jsonl", mixed.Upstreams[0].Name, sourceJSON.Proxies[:2]},
+				{"direct.jsonl", directRoute, sourceJSON.Proxies[2:]},
+			} {
+				path := filepath.Join(dir, tc.file)
+				if err := export(r.path, "substore-jsonl", path, tc.route); err != nil {
+					t.Fatal(err)
+				}
+				var want bytes.Buffer
+				for _, proxy := range tc.proxies {
+					if err := json.Compact(&want, proxy); err != nil {
+						t.Fatal(err)
+					}
+					want.WriteByte('\n')
+				}
+				if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, want.Bytes()) {
+					t.Fatal("Sub-Store JSONL differs from original proxies", tc.file, err)
+				}
+			}
 			public, err := base.publicKey()
 			if err != nil {
 				t.Fatal(err)

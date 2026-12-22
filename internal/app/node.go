@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"crypto/ecdh"
 	"crypto/rand"
 	"crypto/sha256"
@@ -196,7 +197,7 @@ func (n node) publicKey() (string, error) {
 
 // Sub-Store filters supported[targetPlatform] before converting the proxy.
 // Include all accepted spellings of the two targets. Each pair uses one UUID.
-func (n node) subStoreSource() ([]byte, error) {
+func (n node) subStoreSource(jsonLines bool) ([]byte, error) {
 	public, err := n.publicKey()
 	if err != nil {
 		return nil, err
@@ -221,6 +222,16 @@ func (n node) subStoreSource() ([]byte, error) {
 	}
 	if len(n.Upstreams) == 0 || n.AllowDirect {
 		add(n.entry(directRoute))
+	}
+	if jsonLines {
+		var out bytes.Buffer
+		encoder := json.NewEncoder(&out)
+		for _, proxy := range proxies {
+			if err := encoder.Encode(proxy); err != nil {
+				return nil, err
+			}
+		}
+		return out.Bytes(), nil
 	}
 	return asJSON(object{"proxies": proxies}), nil
 }
