@@ -253,9 +253,42 @@ func (n node) directMode() string {
 	return directOriginal
 }
 
+func (n node) routeKey(name string) string {
+	if name == directRoute && n.directMode() == directOriginal {
+		return defaultRoute
+	}
+	return name
+}
+
+// The random entry identity and route key stay fixed across exports and tag edits.
+func (n node) routeSuffix(name string) string {
+	if n.UUID == "" {
+		return "待生成" // A first-install preview has no identity yet.
+	}
+	const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+	const digits = "0123456789"
+	const alphabet = letters + digits
+	sum := sha256.Sum256([]byte(n.UUID + "/" + n.routeKey(name)))
+	var suffix [4]byte
+	for i := range suffix {
+		suffix[i] = alphabet[int(sum[i])%len(alphabet)]
+	}
+	// Keep both character classes even when all four picks were alike.
+	if !strings.ContainsAny(string(suffix[:]), digits) {
+		suffix[sum[4]%4] = digits[int(sum[5])%len(digits)]
+	} else if !strings.ContainsAny(string(suffix[:]), letters) {
+		suffix[sum[4]%4] = letters[int(sum[5])%len(letters)]
+	}
+	return string(suffix[:])
+}
+
 func (n node) routeDisplayName(name string) string {
 	base := n.displayName()
 	if n.InOutLabels {
+		suffix := ""
+		if n.NameSuffix {
+			suffix = "-" + n.routeSuffix(name)
+		}
 		directLabel := "直出"
 		if n.DirectUsesTag {
 			directLabel = n.entryLabel()
@@ -270,7 +303,7 @@ func (n node) routeDisplayName(name string) string {
 				name = "中转·" + name
 			}
 		}
-		return base + "-out-" + name
+		return base + "-out-" + name + suffix
 	}
 	if name == directRoute {
 		if n.RouteLabels || n.directMode() == directSeparate {
@@ -290,12 +323,10 @@ func (n node) routeDisplayName(name string) string {
 // Derive the credential from the route key, never from the client-facing label.
 func (n node) entry(name string) node {
 	n.Tag, n.Tags = n.routeDisplayName(name), ""
-	if name == directRoute && n.directMode() == directOriginal {
-		name = defaultRoute
-	}
+	name = n.routeKey(name)
 	n.Upstreams = nil
 	n.AllowDirect, n.RetiredDefault = false, false
-	n.RouteLabels, n.InOutLabels, n.DirectUsesTag = false, false, false
+	n.RouteLabels, n.InOutLabels, n.DirectUsesTag, n.NameSuffix = false, false, false, false
 	if name != defaultRoute {
 		mac := hmac.New(sha256.New, []byte(n.Private))
 		mac.Write([]byte("xrayctl/entry/" + name))

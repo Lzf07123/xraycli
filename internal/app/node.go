@@ -46,12 +46,14 @@ type node struct {
 	MLKEMHint     bool `json:",omitempty"`
 	InOutLabels   bool `json:",omitempty"`
 	DirectUsesTag bool `json:",omitempty"`
+	NameSuffix    bool `json:",omitempty"`
 }
 
 func (n *node) useCurrentLinkFormat() {
 	n.RouteLabels = false
 	n.InOutLabels = true
 	n.DirectUsesTag = len(n.Upstreams) == 0 || n.AllowDirect
+	n.NameSuffix = true
 	n.MLKEMHint = true
 }
 

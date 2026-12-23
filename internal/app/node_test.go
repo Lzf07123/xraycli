@@ -59,8 +59,20 @@ func TestLinkAndRevision(t *testing.T) {
 	if u.Scheme != "vless" || u.User.Username() != n.UUID || u.Hostname() != n.Host || u.Port() != "51983" {
 		t.Fatal("authority")
 	}
-	if u.Fragment != "xrayctl-in-default-out-default" || bytes.Contains(asJSON(n), []byte(`"Tag"`)) || bytes.Contains(asJSON(n), []byte(`"Tags"`)) {
+	const base = "xrayctl-in-default-out-default"
+	const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+	const digits = "0123456789"
+	suffix := strings.TrimPrefix(u.Fragment, base+"-")
+	if len(suffix) != 4 || strings.Trim(suffix, letters+digits) != "" || !strings.ContainsAny(suffix, letters) ||
+		!strings.ContainsAny(suffix, digits) || bytes.Contains(asJSON(n), []byte(`"Tag"`)) || bytes.Contains(asJSON(n), []byte(`"Tags"`)) {
 		t.Fatal("default link name or existing revision format changed")
+	}
+	// Fixed identities keep this check independent of random collisions.
+	a, other := n, n
+	a.UUID = "00000000-0000-4000-8000-000000000001"
+	other.UUID = "00000000-0000-4000-8000-000000000002"
+	if a.routeDisplayName(directRoute) == other.routeDisplayName(directRoute) || a.routeSuffix("台湾") == a.routeSuffix("日本") {
+		t.Fatal("suffix must distinguish both node identities and routes")
 	}
 	for k, v := range map[string]string{"pbk": public, "sni": n.SNI, "sid": n.ShortID, "fp": "chrome", "type": "tcp", "flow": flow, "security": "reality", "encryption": "none", "support-x25519mlkem768": "true"} {
 		if u.Query().Get(k) != v {
@@ -72,13 +84,21 @@ func TestLinkAndRevision(t *testing.T) {
 		t.Fatal(e)
 	}
 	got, e := readNode(dir, n.id())
-	if e != nil || !reflect.DeepEqual(got, n) {
+	if e != nil || !reflect.DeepEqual(got, n) || got.routeDisplayName(directRoute) != u.Fragment {
 		t.Fatal("revision")
 	}
 	if _, e = readNode(dir, "../evil"); e == nil {
 		t.Fatal("untrusted path")
 	}
 	legacy := n
+	legacy.NameSuffix = false
+	if legacy.routeDisplayName(directRoute) != base || bytes.Contains(asJSON(legacy), []byte(`"NameSuffix"`)) {
+		t.Fatal("unsuffixed revision changed")
+	}
+	diff, err := compareRevisions(legacy, n)
+	if err != nil || diff.ServerChanged || !diff.ClientChanged || len(diff.Changes) != 1 || diff.Changes[0].Field != "display_names" {
+		t.Fatal("suffix migration should only change client display names", err)
+	}
 	legacy.Tag = "香港"
 	legacy.InOutLabels = false
 	legacy.DirectUsesTag = false

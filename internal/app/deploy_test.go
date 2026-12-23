@@ -157,8 +157,10 @@ func TestHealthyRechecksListener(t *testing.T) {
 func TestDeploymentLifecycle(t *testing.T) {
 	d, r, m, f := setup(t)
 	r.dry = true
-	if _, e := d.up(r); e != nil {
+	if preview, e := d.up(r); e != nil {
 		t.Fatal(e)
+	} else if preview.UUID != "" || preview.routeDisplayName(directRoute) != "xrayctl-in-default-out-default-待生成" {
+		t.Fatal("first preview must defer the suffix until an identity exists")
 	}
 	files, _ := os.ReadDir(filepath.Dir(r.path))
 	if len(files) > 0 || f.writes > 0 || m.starts != 0 {
@@ -184,6 +186,7 @@ func TestDeploymentLifecycle(t *testing.T) {
 	legacy := first
 	legacy.InOutLabels = false
 	legacy.DirectUsesTag = false
+	legacy.NameSuffix = false
 	legacy.MLKEMHint = false
 	old, err := legacy.render()
 	if err != nil {
@@ -203,7 +206,7 @@ func TestDeploymentLifecycle(t *testing.T) {
 	if err != nil || original.Fragment != "xrayctl-"+first.Host {
 		t.Fatal("legacy direct label changed")
 	}
-	original.Fragment = "xrayctl-in-default-out-default"
+	original.Fragment = "xrayctl-in-default-out-default-" + first.routeSuffix(directRoute)
 	const hint = "&support-x25519mlkem768=true"
 	if !bytes.HasPrefix(link, []byte("vless://")) || bytes.Contains(link, []byte(first.Private)) ||
 		bytes.Count(link, []byte(hint)) != 1 || string(bytes.Replace(link, []byte(hint), nil, 1)) != original.String()+"\n" {
@@ -295,9 +298,10 @@ func TestRelayLifecycle(t *testing.T) {
 	r.upstreamFiles = []string{a}
 	p := previewForTest(t, d, r, us)
 	// The unnamed relay takes over the original UUID and the same default label.
+	defaultName := "xrayctl-in-default-out-default-" + first.routeSuffix(directRoute)
 	if !p.Changed || p.ClientChanged || p.Before.Direct != directOriginal || p.After.Direct != directOff ||
 		p.Service != "restart" || len(p.After.Upstreams) != 1 || checked != 0 || len(verified) != 0 ||
-		p.Before.DirectDisplayName != "xrayctl-in-default-out-default" || p.After.Upstreams[0].DisplayName != "xrayctl-in-default-out-default" {
+		p.Before.DirectDisplayName != defaultName || p.After.Upstreams[0].DisplayName != defaultName {
 		t.Fatal("wrong single exit preview")
 	}
 	reachable := d.checkUpstream
@@ -356,7 +360,7 @@ func TestRelayLifecycle(t *testing.T) {
 				t.Fatal("incorrect client export")
 			}
 			if format == "uri" {
-				want := "xrayctl-in-default-out-" + route.Name
+				want := "xrayctl-in-default-out-" + route.Name + "-" + multi.routeSuffix(route.Name)
 				u, err := url.Parse(strings.TrimSpace(data))
 				if err != nil || u.Query().Get(mlkemParam) != "true" || u.Fragment != want || p.After.Upstreams[i].DisplayName != want || !strings.Contains(status.String(), want) {
 					t.Fatal("relay name differs between preview, status and export")
@@ -656,7 +660,8 @@ func TestDirectAlongsideRelay(t *testing.T) {
 			if tt.spec == "香港-01=" {
 				relayName = "xrayctl-in-香港-01-out-中转·香港-01"
 			}
-			directName := "xrayctl-in-香港-01-out-香港-01"
+			relayName += "-" + relay.routeSuffix(mixed.Upstreams[0].Name)
+			directName := "xrayctl-in-香港-01-out-香港-01-" + mixed.routeSuffix(directRoute)
 			if p.After.Upstreams[0].DisplayName != relayName || p.After.DirectDisplayName != directName || direct.displayName() != directName {
 				t.Fatal("wrong mixed route labels")
 			}
@@ -706,6 +711,7 @@ func TestDirectAlongsideRelay(t *testing.T) {
 			// Previous naming schemes must still reproduce their original links.
 			legacy := mixed
 			legacy.DirectUsesTag = false
+			legacy.NameSuffix = false
 			oldBase := "xrayctl-" + base.Host + "-香港-01"
 			for _, format := range []struct{ routeLabels, inOutLabels bool }{{false, false}, {true, false}, {false, true}} {
 				legacy.RouteLabels, legacy.InOutLabels = format.routeLabels, format.inOutLabels
@@ -921,7 +927,7 @@ func TestNodeTagLifecycle(t *testing.T) {
 	}
 	tags := tag + "-专线-01"
 	fullName := base + tags
-	directName := fullName + "-out-" + tags
+	directName := fullName + "-out-" + tags + "-" + first.routeSuffix(directRoute)
 	p = previewForTest(t, d, r, tagged)
 	if p.Before.Tag != base+tag || p.After.Tag != fullName || p.After.DirectDisplayName != directName || p.Service != "keep" || !p.ClientChanged {
 		t.Fatal("preview did not retain existing tags in order")
