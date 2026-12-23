@@ -1019,6 +1019,8 @@ func TestInvalidEditFlags(t *testing.T) {
 		args []string
 		want string
 	}{
+		{[]string{"up", "--force", "--json"}, "--dry-run"},
+		{[]string{"plan", "--force", "--allow-direct", "--no-direct"}, "互斥"},
 		{[]string{"tag", "remove"}, "--tag"},
 		{[]string{"tag", "add", "--tag", ""}, "--tag"},
 		{[]string{"tag", "set", "--tag", "", "--tag", "01"}, "--tag"},
@@ -1267,6 +1269,96 @@ func TestDeployFailures(t *testing.T) {
 		})
 	}
 }
+func TestForceServerConfig(t *testing.T) {
+	d, r, m, fw := setup(t)
+	n := deployForTest(t, d, r)
+	path := filepath.Join(filepath.Dir(r.path), "server.json")
+	want, err := managedFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := save(path, []byte("interrupted")); err != nil {
+		t.Fatal(err)
+	}
+	r = request{options: options{path: r.path}}
+	if _, err := d.up(r); err == nil || !strings.Contains(err.Error(), "未覆盖") {
+		t.Fatal("ordinary deployment accepted a modified server", err)
+	}
+	r.force = true
+	p := previewForTest(t, d, r, n)
+	if !p.OverwriteServer || !p.Changed || p.Service != "restart" || p.ClientChanged || p.After.Revision != n.id() ||
+		!strings.Contains(p.text(), "覆盖") || len(p.Firewall) != 0 {
+		t.Fatal("incorrect force preview")
+	}
+	if got, err := managedFile(path); err != nil || got != "interrupted" || m.starts != 1 || checkPending(r.path) != nil {
+		t.Fatal("preview modified the deployment", err)
+	}
+	if got := deployForTest(t, d, r); !reflect.DeepEqual(got, n) {
+		t.Fatal("force changed the saved identity or settings")
+	}
+	if got, err := managedFile(path); err != nil || got != want || m.starts != 2 || fw.writes != 2 {
+		t.Fatal("force failed to repair the same revision", err)
+	}
+	if p := previewForTest(t, d, r, n); p.OverwriteServer || p.Changed || p.Service != "keep" {
+		t.Fatal("clean retry planned another overwrite")
+	}
+	deployForTest(t, d, r)
+	if m.starts != 2 || fw.writes != 2 {
+		t.Fatal("clean retry changed service or firewall")
+	}
+}
+
+func TestForceRejectsUnsafeChanges(t *testing.T) {
+	for _, conflict := range []string{"unmanaged", "unit", "symlink", "revision", "concurrent"} {
+		t.Run(conflict, func(t *testing.T) {
+			d, r, m, fw := setup(t)
+			dir := filepath.Dir(r.path)
+			path := filepath.Join(dir, "server.json")
+			r.force = true
+			if conflict == "unmanaged" {
+				if err := save(path, []byte("foreign")); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := d.up(r); err == nil || m.starts != 0 || fw.writes != 0 {
+					t.Fatal("force took over an unmanaged server")
+				}
+				return
+			}
+			n := deployForTest(t, d, r)
+			if err := save(path, []byte("changed")); err != nil {
+				t.Fatal(err)
+			}
+			want := "changed"
+			switch conflict {
+			case "unit":
+				if err := saveMode(m.unit, []byte("foreign"), 0644); err != nil {
+					t.Fatal(err)
+				}
+			case "symlink":
+				if err := os.Rename(path, path+".other"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(path+".other", path); err != nil {
+					t.Fatal(err)
+				}
+			case "revision":
+				if err := save(filepath.Join(dir, "revisions", n.id(), "server.json"), []byte("changed")); err != nil {
+					t.Fatal(err)
+				}
+			case "concurrent":
+				want = "changed again"
+				d.validate = func(bundle) error { return save(path, []byte(want)) }
+			}
+			if _, err := d.up(r); err == nil || m.starts != 1 || fw.writes != 2 || checkPending(r.path) != nil {
+				t.Fatal("unsafe overwrite or unexpected transaction", err)
+			}
+			if got, err := readSmall(path); err != nil || got != want {
+				t.Fatal("lost original server file", err)
+			}
+		})
+	}
+}
+
 func TestRestoreExisting(t *testing.T) {
 	d, r, m, f := setup(t)
 	first, e := d.up(r)

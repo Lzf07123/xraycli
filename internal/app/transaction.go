@@ -17,9 +17,10 @@ type transaction struct {
 	Old, Next       selection
 	Active, Enabled bool
 	Attempted       []change
-	Preparing       bool `json:",omitempty"`
-	NewCore         bool `json:",omitempty"`
-	NewRevision     bool `json:",omitempty"`
+	Preparing       bool   `json:",omitempty"`
+	NewCore         bool   `json:",omitempty"`
+	NewRevision     bool   `json:",omitempty"`
+	OverwriteHash   string `json:",omitempty"`
 }
 
 func (t transaction) serviceChange() bool {
@@ -54,7 +55,7 @@ func checkPending(path string) error {
 }
 
 func (d deployment) apply(path string, old, next selection, prior serviceState, changes []change, prepare func(*transaction) error, update func() error) error {
-	t := transaction{Old: old, Next: next, Active: prior.active, Enabled: prior.enabled}
+	t := transaction{Old: old, Next: next, Active: prior.active, Enabled: prior.enabled, OverwriteHash: prior.overwriteHash}
 	journal := path + ".pending"
 	started := false
 	run := func() error {
@@ -65,7 +66,7 @@ func (d deployment) apply(path string, old, next selection, prior serviceState, 
 		}
 		// Recheck ownership after installation and target checks.
 		if update != nil {
-			current, err := d.service.checkFiles(filepath.Dir(path), old)
+			current, err := d.service.checkDeployment(filepath.Dir(path), old, prior.overwriteHash != "")
 			if err != nil {
 				return err
 			}
@@ -182,6 +183,9 @@ func readTransaction(path string) (transaction, error) {
 		(t.Old != (selection{}) && !t.Old.valid()) || (t.Next != (selection{}) && !t.Next.valid()) ||
 		len(t.Attempted) > 4 {
 		return t, errors.New("恢复记录格式错误")
+	}
+	if t.OverwriteHash != "" && (t.Old.Revision == "" || t.Next.Revision == "" || !revisionID.MatchString(t.OverwriteHash)) {
+		return t, errors.New("服务端配置覆盖记录无效")
 	}
 	if t.Preparing || t.NewCore || t.NewRevision {
 		if t.Old.Revision != "" || t.Next.Revision == "" || t.Next.Previous != "" || t.Active || t.Enabled ||

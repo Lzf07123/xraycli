@@ -41,6 +41,7 @@ type request struct {
 	rollback      bool
 	revision      string
 	upgradeCore   bool
+	force         bool
 	preview       io.Writer
 	jsonPlan      bool
 }
@@ -92,7 +93,7 @@ func (d deployment) up(r request) (node, error) {
 	if r.edit != "" && old.Revision == "" {
 		return empty, errors.New("没有已部署的节点，请先用 up 部署")
 	}
-	prior, e := d.service.checkFiles(dir, old)
+	prior, e := d.service.checkDeployment(dir, old, r.force)
 	if e != nil {
 		return empty, e
 	}
@@ -265,7 +266,7 @@ func (d deployment) up(r request) (node, error) {
 		return nil
 	}
 	var update func() error
-	if old != s || len(changes) != 0 || !prior.active || !prior.enabled {
+	if old != s || prior.overwriteHash != "" || len(changes) != 0 || !prior.active || !prior.enabled {
 		update = func() error {
 			if err := d.service.activate(dir, prior, s, b, upgrade, runningPID); err != nil {
 				return err

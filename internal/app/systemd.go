@@ -23,6 +23,7 @@ const unitText = "[Unit]\nDescription=Xray-core managed by xrayctl\nAfter=networ
 type serviceState struct {
 	active, enabled, loaded bool
 	pid                     int
+	overwriteHash           string // Only the exact server.json seen during --force preflight.
 }
 
 type service struct {
@@ -165,6 +166,10 @@ func (m service) healthy(port, runningPID int) error {
 }
 
 func (m service) checkFiles(dir string, old selection) (serviceState, error) {
+	return m.checkDeployment(dir, old, false)
+}
+
+func (m service) checkDeployment(dir string, old selection, force bool) (serviceState, error) {
 	s, e := m.inspect()
 	if e != nil {
 		return s, e
@@ -194,8 +199,17 @@ func (m service) checkFiles(dir string, old selection) (serviceState, error) {
 		return s, e
 	}
 	actual, e := managedFile(server)
-	if e != nil || actual != expected {
-		return s, errors.New("服务端配置已被改动，未覆盖")
+	if e != nil {
+		return s, fmt.Errorf("无法读取服务端配置，未覆盖，%w", e)
+	}
+	if actual != expected {
+		if !force {
+			return s, errors.New("服务端配置已被改动，未覆盖，可用 plan --force 预览覆盖")
+		}
+		if err := verifyRevision(dir, old.Revision, false); err != nil {
+			return s, fmt.Errorf("当前修订校验失败，未覆盖服务端配置，%w", err)
+		}
+		s.overwriteHash = core.Digest([]byte(actual))
 	}
 	return s, nil
 }
@@ -209,7 +223,13 @@ func (m service) activate(dir string, prior serviceState, next selection, b bund
 			return err
 		}
 	}
-	changed := string(b.server) != original
+	if prior.overwriteHash != "" {
+		if core.Digest([]byte(original)) != prior.overwriteHash {
+			return errors.New("预检后服务端配置再次变动，未覆盖")
+		}
+		fmt.Fprintln(os.Stderr, "--force 将覆盖已改动的 server.json 并重启 "+unitName)
+	}
+	changed := prior.overwriteHash != "" || string(b.server) != original
 	if changed {
 		if err = save(server, b.server); err != nil {
 			return err
@@ -343,7 +363,12 @@ func (m service) restore(dir string, t transaction) error {
 	}
 	server := filepath.Join(dir, "server.json")
 	current, err := managedFile(server)
-	if !os.IsNotExist(err) && (err != nil || current == "" || (current != prior && current != next)) {
+	// A forced deployment can stop after journaling but before the atomic rename.
+	known := current != "" && (current == prior || current == next)
+	if t.OverwriteHash != "" && core.Digest([]byte(current)) == t.OverwriteHash {
+		known = true
+	}
+	if !os.IsNotExist(err) && (err != nil || !known) {
 		return errors.New("服务端配置与恢复记录不符")
 	}
 	if t.Old.Revision == "" {
@@ -387,7 +412,7 @@ func (m service) restore(dir string, t transaction) error {
 			return err
 		}
 	} else {
-		if prior != next || upgrade || !state.active || !m.owns(state.pid, t.Old.Port) {
+		if prior != next || t.OverwriteHash != "" || upgrade || !state.active || !m.owns(state.pid, t.Old.Port) {
 			if err = m.run("restart"); err != nil {
 				return err
 			}

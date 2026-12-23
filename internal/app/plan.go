@@ -85,22 +85,24 @@ type planRule struct {
 }
 
 type deploymentPlan struct {
-	Before        *planEndpoint `json:"before"`
-	After         planEndpoint  `json:"after"`
-	Changed       bool          `json:"changed"`
-	Service       string        `json:"service"`
-	Enable        bool          `json:"enable"`
-	UpgradeCore   bool          `json:"upgrade_core"`
-	ClientChanged bool          `json:"client_changed"`
-	Firewall      []planRule    `json:"firewall"`
-	AutoSNI       *sniReport    `json:"auto_sni,omitempty"`
+	Before          *planEndpoint `json:"before"`
+	After           planEndpoint  `json:"after"`
+	Changed         bool          `json:"changed"`
+	Service         string        `json:"service"`
+	Enable          bool          `json:"enable"`
+	UpgradeCore     bool          `json:"upgrade_core"`
+	OverwriteServer bool          `json:"overwrite_server,omitempty"`
+	ClientChanged   bool          `json:"client_changed"`
+	Firewall        []planRule    `json:"firewall"`
+	AutoSNI         *sniReport    `json:"auto_sni,omitempty"`
 }
 
 func writePlan(out io.Writer, jsonOutput bool, prior serviceState, old selection, current, next node, changes []change, auto *sniReport) error {
 	p := deploymentPlan{
-		AutoSNI: auto,
-		After:   planEndpoint{Host: next.Host, Port: next.Port, SNI: next.SNI, Zone: next.Zone, Version: core.Version, Tag: next.displayName(), MLKEMHint: next.MLKEMHint, routeSummary: next.routeSummary()},
-		Service: "start", Enable: !prior.enabled, ClientChanged: true,
+		AutoSNI:         auto,
+		OverwriteServer: prior.overwriteHash != "",
+		After:           planEndpoint{Host: next.Host, Port: next.Port, SNI: next.SNI, Zone: next.Zone, Version: core.Version, Tag: next.displayName(), MLKEMHint: next.MLKEMHint, routeSummary: next.routeSummary()},
+		Service:         "start", Enable: !prior.enabled, ClientChanged: true,
 		Firewall: make([]planRule, 0, len(changes)),
 	}
 	if old.Port != 0 {
@@ -124,7 +126,7 @@ func writePlan(out io.Writer, jsonOutput bool, prior serviceState, old selection
 		p.ClientChanged = !bytes.Equal(before.uri, after.uri)
 		if prior.active {
 			p.Service = "keep"
-			if p.UpgradeCore || !bytes.Equal(before.server, after.server) {
+			if p.OverwriteServer || p.UpgradeCore || !bytes.Equal(before.server, after.server) {
 				p.Service = "restart"
 			}
 		}
@@ -165,6 +167,9 @@ func (p deploymentPlan) text() string {
 		endpoint("当前", *p.Before)
 	}
 	endpoint("计划", p.After)
+	if p.OverwriteServer {
+		b.WriteString("--force 将覆盖与当前修订不一致的 server.json，文件中的手动改动会丢失\n")
+	}
 	if len(p.After.Upstreams) != 0 {
 		b.WriteString("正式部署时逐条验证全部线路，失败则不提交\n")
 	} else if p.Before != nil && len(p.Before.Upstreams) > 0 {

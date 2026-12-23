@@ -24,6 +24,7 @@ const help = "xrayctl v1.4 · RHEL 系 VLESS + REALITY + Vision\n" +
 	"  up --tag 标签                                 追加入口标签，直出时出口沿用该标签，传空字符串清空\n" +
 	"  up --upstream-file [名称=]文件                设置中转，重复传入全部落地，--clear-upstream 恢复直连\n" +
 	"  up --allow-direct | --no-direct               中转时启用或停用本机直出线路\n" +
+	"  up --force                                    覆盖与修订不一致的托管 server.json，可用 plan --force 预览\n" +
 	"  list [--json]                                 列出本机入口的全部可导出线路，不显示凭据\n" +
 	"  upstream list | add | update | remove         按名称管理单个上游，用 upstream -h 查看参数\n" +
 	"  upstream prune [--apply]                      预览或一键清理连续两次转发失败的上游\n" +
@@ -147,6 +148,7 @@ func Run(args []string, source core.Source) error {
 		if action == "select" {
 			fs.StringVar(&r.path, "state", defaultState, "由 root 管理的选参文件")
 		} else {
+			fs.BoolVar(&r.force, "force", false, "允许覆盖与当前修订不一致的托管 server.json，覆盖时会重启服务")
 			fs.StringVar(&r.host, "host", "", "客户端使用的服务器 IPv4 或域名，首次必填")
 			fs.Func("tag", "追加入口标签，直出时 in 和 out 共用标签。可重复指定，按顺序去重并用连字符连接，每个最多 128 个字符，传空字符串清空标签", r.setTag)
 			fs.Func("upstream-file", "[名称=]上游链接文件，名称用作出口 out 标签，重复传入完整列表，省略名称使用 default 和原入口凭据", func(spec string) error {

@@ -9,6 +9,7 @@
 | 命令 | 执行效果 |
 | --- | --- |
 | `plan` 或 `up --dry-run` | 预览参数差异、服务动作和防火墙变更，支持 `--json` |
+| `up --force` | [覆盖已改动的托管服务端配置](#自动化部署与重试)。先用 `plan --force` 预览 |
 | `up` | 安装或更新节点，复用身份，补齐服务和防火墙状态 |
 | `list` | [列出当前入口和全部可导出线路](#节点管理)，不输出凭据 |
 | `upstream list` / `add` / `update` / `remove` | [查询上游或按名称增删改](#节点管理)，保留其他上游 |
@@ -107,6 +108,7 @@ sudo /usr/local/bin/xrayctl rollback --dry-run --json
 | `changed` | 是否计划更改修订、服务、开机自启或端口规则。已有部署时，`before.revision` 和 `after.revision` 给出当前与目标修订编号。首次部署前尚未生成身份，预览不提供目标编号 |
 | `service`、`enable` | `start` 表示启动，`restart` 表示重启，`keep` 表示保持运行。`enable` 表示是否需要启用开机启动 |
 | `upgrade_core` | 是否需要显式[迁移核心](installation.md#迁移核心) |
+| `overwrite_server` | 仅在将强制覆盖已改动的 `server.json` 时输出 `true` |
 | `auto_sni` | 仅自动模式返回，含目标握手的 `passed`、`samples`、`mean_ms` 和 `expires_at`。预览不会启动验证客户端 |
 | `client_changed` | 客户端链接是否变化。仅改显示名时原连接仍可用，改连接地址时客户端需要更新 |
 | `firewall` | 按执行顺序列出规则的 `action`（`add` 或 `remove`）、`layer`（`runtime` 或 `permanent`）、`zone` 和 `port`。空数组表示无需修改 |
@@ -235,6 +237,10 @@ sudo /usr/local/bin/xrayctl up --tag "香港" --tag "01"
 ### 自动化部署与重试
 
 用 `up --non-interactive` 部署，首次提供地址和站点来源。以退出码判断成功，再读取 `status` 的 JSON。配置、服务和规则已符合预期时，重复执行会复查健康状态，跳过事务记录和服务重启。预检和复查时同一主进程仍持有监听端口，就无需重新等待 5 秒。新启动、重启或监听中断后仍需完整的稳定检查。缺失的托管规则会补齐。需要重复执行同一目标时，避免使用 `--rotate-port` 和 `--rotate-sni`。
+
+若自动化中断后提示“服务端配置已被改动，未覆盖”，先运行 `xrayctl plan --force` 或 `xrayctl up --force --dry-run --json`。确认可丢弃文件中的手动改动后，运行 `xrayctl up --force --non-interactive`。如需继续原部署，预览和执行时都带上原来的目标参数。
+
+`--force` 根据已校验的当前修订和本次参数重新生成托管的 `server.json`。发生覆盖时会重启服务，已有连接可能中断。配置一致时，重复执行不会因 `--force` 额外重启。它不会接管未知服务、覆盖符号链接或跳过修订校验。若存在 `.pending`，请先[恢复中断的变更](#恢复中断的变更)。强制覆盖中断后，未提交的变更按原修订恢复，手动改动不会恢复。
 
 更新前保存 `status` 中的 `revision` 作为 `TARGET_REVISION`，整个回滚任务及其重试都使用这一个值。每次重读 `previous_revision` 会在成功回滚后得到不同的目标。
 

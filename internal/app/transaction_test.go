@@ -241,6 +241,57 @@ func TestSelectRechecksZoneBeforeCommit(t *testing.T) {
 	}
 }
 
+func TestRecoverInterruptedForce(t *testing.T) {
+	d, r, m, fw := setup(t)
+	n := deployForTest(t, d, r)
+	dir := filepath.Dir(r.path)
+	path := filepath.Join(dir, "server.json")
+	old, err := load(r.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const original = "incomplete automation write"
+	if err := save(path, []byte(original)); err != nil {
+		t.Fatal(err)
+	}
+	prior, err := d.service.checkDeployment(dir, old, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Stop after the journal is durable, before the server file is replaced.
+	func() {
+		defer func() {
+			if recover() != "interrupted" {
+				t.Fatal("expected interruption")
+			}
+		}()
+		_ = d.apply(r.path, old, old, prior, nil, nil, func() error { panic("interrupted") })
+	}()
+	journal, err := managedFile(r.path + ".pending")
+	if err != nil || strings.Contains(journal, original) || strings.Contains(journal, n.Private) {
+		t.Fatal("missing journal or leaked server configuration", err)
+	}
+	r.force = true
+	if _, err := d.up(r); err == nil || !strings.Contains(err.Error(), "recover") {
+		t.Fatal("force bypassed a pending transaction", err)
+	}
+	if err := save(path, []byte("unrelated")); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.recover(r.path, true); err == nil || checkPending(r.path) == nil || m.starts != 1 {
+		t.Fatal("recovery accepted a third configuration")
+	}
+	if err := save(path, []byte(original)); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.recover(r.path, true); err != nil || checkPending(r.path) != nil || m.starts != 2 || fw.writes != 2 {
+		t.Fatal("force recovery failed", err)
+	}
+	if _, err := d.service.checkFiles(dir, old); err != nil {
+		t.Fatal("recovery did not restore the committed revision", err)
+	}
+}
+
 func TestRecoveryRefusesModifiedConfigAndRetries(t *testing.T) {
 	d, r, m, f := setup(t)
 	n := deployForTest(t, d, r)
