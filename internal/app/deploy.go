@@ -394,12 +394,12 @@ func export(path, format, out, route string) error {
 	// The stored revision, including its original uri.txt, stays intact.
 	format = strings.ToLower(format)
 	switch format {
-	case "uri", "stash", "shadowrocket", "substore", "substore-jsonl":
+	case "uri", "stash", "shadowrocket", "substore", "substore-jsonl", "universal":
 		n.useCurrentLinkFormat()
 		n.MLKEMHint = format != "shadowrocket"
 	case "json":
 	default:
-		return errors.New("仅支持 uri、stash、shadowrocket、substore、substore-jsonl 或 json")
+		return errors.New("仅支持 uri、stash、shadowrocket、substore、substore-jsonl、universal、universal-script 或 json")
 	}
 	if route != "" {
 		if route == directRoute {
@@ -414,8 +414,8 @@ func export(path, format, out, route string) error {
 		return errors.New("多条线路时，请用 --upstream 名称 或 --direct 选择要导出 JSON 的线路")
 	}
 	var data []byte
-	if format == "substore" || format == "substore-jsonl" {
-		data, e = n.subStoreSource(format == "substore-jsonl")
+	if format == "substore" || format == "substore-jsonl" || format == "universal" {
+		data, e = n.subStoreSource(format)
 		if e != nil {
 			return e
 		}
@@ -429,8 +429,12 @@ func export(path, format, out, route string) error {
 			data = b.client
 		}
 	}
+	return writeExport(out, data)
+}
+
+func writeExport(out string, data []byte) error {
 	if out == "" {
-		_, e = os.Stdout.Write(data)
+		_, e := os.Stdout.Write(data)
 		return e
 	}
 	return writeAtomic(out, data, 0600, false)

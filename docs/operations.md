@@ -165,7 +165,17 @@ sudo /usr/local/bin/xrayctl export --format json --out ./client.json
 
 默认导出 `vless://` 链接，复制后在支持 VLESS、REALITY 和 Vision 的客户端中从剪贴板导入。客户端 JSON 为客户端本机提供 `127.0.0.1:10808` 的 SOCKS 入口。
 
-**小火箭和 Stash**　升级 xrayctl 后可直接重新导出，无需运行 `up`。以下格式只影响导出文件，保留入口凭据和路由。
+升级 xrayctl 后可直接重新导出，无需运行 `up`。以下格式只影响导出文件，保留入口凭据和路由。
+
+### 多个客户端共用一个订阅地址
+
+1. 用 `sudo /usr/local/bin/xrayctl export --format universal --out ./nodes.jsonl` 导出。每条线路一行，支持 `--direct` 或 `--upstream 名称`。把一台或多台服务器的内容逐行粘贴到同一个 Sub-Store 本地订阅源，替换同一批线路的旧记录。
+2. 运行 `/usr/local/bin/xrayctl export --format universal-script`，将完整输出粘贴到该订阅的「脚本操作」（Script Operator）中，保存一次即可。脚本不含凭据，只处理带 `_xrayctl` 标记的节点，输出时移除标记。小火箭省略 `support-x25519mlkem768`，Stash 保留该提示。省略脚本时，小火箭也会收到该提示。
+3. 给各客户端填入同一个订阅地址。保留鉴权信息，去掉固定客户端的路径后缀及 `target`、`platform` 参数。[Sub-Store 根据请求头识别客户端](https://github.com/sub-store-org/Sub-Store/blob/master/backend/src/utils/user-agent.js)并转换格式。若客户端隐藏了身份或代理改写了 User-Agent，可为该客户端单独指定 `target=Stash` 或 `target=ShadowRocket`。
+
+后续更新只需替换节点内容。客户端需支持 VLESS、REALITY 和 Vision。订阅地址和节点内容均须保密。
+
+### 单独导入和双份配置
 
 | 导出命令 | 用途 |
 | --- | --- |
@@ -174,7 +184,7 @@ sudo /usr/local/bin/xrayctl export --format json --out ./client.json
 | `xrayctl export --format substore --out ./nodes.json` | 供这两个客户端共用的 Sub-Store 本地订阅源。将文件全文替换到源内容中，保留原有的两个订阅地址并刷新，无需脚本 |
 | `xrayctl export --format substore-jsonl --out ./nodes.jsonl` | 每行一个完整的节点对象，每条线路占两行。多台服务器的 JSONL 内容可以逐行拼接后粘贴到同一个本地订阅源，无需加逗号或数组括号 |
 
-共用源包含每条线路的两份同名配置。[Sub-Store 按目标过滤](https://github.com/sub-store-org/Sub-Store/blob/master/backend/src/core/proxy-utils/index.js)后，`target=Stash` 的 `reality-opts` 带握手提示，`target=ShadowRocket` 省略该字段。源预览可能提示重名，保留两份，避免在过滤前去重或启用 `includeUnsupportedProxy`。每个目标最终应只看到每条线路一次。如果转换器未按目标过滤，使用对应客户端的链接直接导入。
+`substore` 和 `substore-jsonl` 包含每条线路的两份同名配置。[Sub-Store 按目标过滤](https://github.com/sub-store-org/Sub-Store/blob/master/backend/src/core/proxy-utils/index.js)后，`target=Stash` 的 `reality-opts` 带握手提示，`target=ShadowRocket` 省略该字段。源预览可能提示重名，保留两份，避免在过滤前去重或启用 `includeUnsupportedProxy`。这两个目标最终应只看到每条线路一次。如果转换器未按目标过滤，使用对应客户端的链接直接导入。
 
 - **链接、JSON 和 JSONL 都是访问凭据。** 避免写入日志、工单或公共终端。导出不包含服务器私钥。
 - `--out` 在目标目录写完权限为 `0600` 的临时文件后，通过硬链接一次性创建目标文件。已有文件不会被覆盖。目标文件系统需支持硬链接。

@@ -789,6 +789,28 @@ func TestDirectAlongsideRelay(t *testing.T) {
 				if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, want.Bytes()) {
 					t.Fatal("Sub-Store JSONL differs from original proxies", tc.file, err)
 				}
+
+				// Universal keeps one complete entry per pair, without target exclusions.
+				path = filepath.Join(dir, "universal-"+tc.file)
+				if err := export(r.path, "Universal", path, tc.route); err != nil {
+					t.Fatal(err)
+				}
+				data, err := os.ReadFile(path)
+				lines := bytes.Split(data, []byte("\n"))
+				if err != nil || len(lines) != len(tc.proxies)/2+1 || len(lines[len(lines)-1]) != 0 {
+					t.Fatal("expected one newline-terminated object per route", tc.file, err)
+				}
+				for i, line := range lines[:len(lines)-1] {
+					var got, expected object
+					if json.Unmarshal(line, &got) != nil || json.Unmarshal(tc.proxies[2*i], &expected) != nil {
+						t.Fatal("invalid universal source", tc.file)
+					}
+					delete(expected, "supported")
+					expected["_xrayctl"] = true
+					if !reflect.DeepEqual(got, expected) {
+						t.Fatal("universal changed the route, credentials or handshake options", tc.file, i)
+					}
+				}
 			}
 			public, err := base.publicKey()
 			if err != nil {
@@ -972,6 +994,20 @@ func TestTagEdits(t *testing.T) {
 	}
 }
 
+func TestUniversalScriptExport(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "operator.js")
+	args := []string{"export", "--format", "universal-script", "--out", path}
+	if err := Run(args, nil); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != universalScript {
+		t.Fatal("expected only the shared Sub-Store operator", err)
+	}
+	if err := Run(args, nil); !errors.Is(err, os.ErrExist) {
+		t.Fatal("script export did not protect the existing file", err)
+	}
+}
+
 func TestInvalidEditFlags(t *testing.T) {
 	for _, tc := range []struct {
 		args []string
@@ -986,6 +1022,8 @@ func TestInvalidEditFlags(t *testing.T) {
 		{[]string{"upstream", "update", "--name", "A", "--file", "a", "--file", "b"}, "一个上游链接文件"},
 		{[]string{"upstream", "remove", "--name", "A", "--name", "B"}, "有效的上游名称"},
 		{[]string{"upstream", "remove", "--name", "@direct"}, "有效的上游名称"},
+		{[]string{"export", "--format", "universal-script", "--direct"}, "不能指定"},
+		{[]string{"export", "--format", "universal-script", "--upstream", "A"}, "不能指定"},
 	} {
 		if err := Run(tc.args, nil); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Fatal("invalid arguments did not fail during parsing", tc.args, err)

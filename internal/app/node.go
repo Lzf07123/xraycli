@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"net/url"
@@ -195,27 +196,47 @@ func (n node) publicKey() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(key.PublicKey().Bytes()), nil
 }
 
-// Sub-Store filters supported[targetPlatform] before converting the proxy.
-// Include all accepted spellings of the two targets. Each pair uses one UUID.
-func (n node) subStoreSource(jsonLines bool) ([]byte, error) {
+// Sub-Store runs the operator after selecting the download target. Copy the
+// affected fields so requesting one client never changes another's source.
+const universalScript = `function operator(proxies, targetPlatform) {
+    const shadowrocket = String(targetPlatform).toLowerCase() === "shadowrocket";
+    return proxies.map(proxy => {
+        if (proxy._xrayctl !== true) return proxy;
+        const node = { ...proxy };
+        delete node._xrayctl;
+        if (shadowrocket && node["reality-opts"]) {
+            node["reality-opts"] = { ...node["reality-opts"] };
+            delete node["reality-opts"]["` + mlkemParam + `"];
+        }
+        return node;
+    });
+}
+`
+
+func (n node) subStoreSource(format string) ([]byte, error) {
 	public, err := n.publicKey()
 	if err != nil {
 		return nil, err
 	}
 	var proxies []object
 	add := func(c node) {
-		appendProxy := func(reality, exclude object) {
-			proxies = append(proxies, object{
-				"name": c.displayName(), "type": "vless", "server": c.Host, "port": c.Port,
-				"uuid": c.UUID, "flow": flow, "network": "tcp", "udp": true, "packet-encoding": "xudp",
-				"tls": true, "sni": c.SNI, "client-fingerprint": "chrome", "skip-cert-verify": false,
-				"reality-opts": reality, "supported": exclude,
-			})
+		proxy := object{
+			"name": c.displayName(), "type": "vless", "server": c.Host, "port": c.Port,
+			"uuid": c.UUID, "flow": flow, "network": "tcp", "udp": true, "packet-encoding": "xudp",
+			"tls": true, "sni": c.SNI, "client-fingerprint": "chrome", "skip-cert-verify": false,
+			"reality-opts": object{"public-key": public, "short-id": c.ShortID, mlkemParam: true},
 		}
-		appendProxy(object{"public-key": public, "short-id": c.ShortID, mlkemParam: true},
-			object{"ShadowRocket": false, "Shadowrocket": false, "shadowrocket": false})
-		appendProxy(object{"public-key": public, "short-id": c.ShortID},
-			object{"Stash": false, "stash": false})
+		if format == "universal" {
+			proxy["_xrayctl"] = true
+			proxies = append(proxies, proxy)
+			return
+		}
+		// Legacy sources use two entries filtered by supported[targetPlatform].
+		shadowrocket := maps.Clone(proxy)
+		proxy["supported"] = object{"ShadowRocket": false, "Shadowrocket": false, "shadowrocket": false}
+		shadowrocket["supported"] = object{"Stash": false, "stash": false}
+		shadowrocket["reality-opts"] = object{"public-key": public, "short-id": c.ShortID}
+		proxies = append(proxies, proxy, shadowrocket)
 	}
 	for _, up := range n.Upstreams {
 		add(n.entry(up.Name))
@@ -223,7 +244,7 @@ func (n node) subStoreSource(jsonLines bool) ([]byte, error) {
 	if len(n.Upstreams) == 0 || n.AllowDirect {
 		add(n.entry(directRoute))
 	}
-	if jsonLines {
+	if format != "substore" {
 		var out bytes.Buffer
 		encoder := json.NewEncoder(&out)
 		for _, proxy := range proxies {
