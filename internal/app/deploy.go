@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -29,21 +30,23 @@ type deployment struct {
 
 type request struct {
 	options
-	host, archive string
-	tags          []string
-	edit          string
-	upstreamName  string
-	upstreamFile  string
-	upstreamFiles []string
-	clearUpstream bool
-	allowDirect   bool
-	noDirect      bool
-	rollback      bool
-	revision      string
-	upgradeCore   bool
-	force         bool
-	preview       io.Writer
-	jsonPlan      bool
+	host, archive                                       string
+	tags                                                []string
+	edit                                                string
+	upstreamName                                        string
+	upstreamFile                                        string
+	upstreamFiles                                       []string
+	clearUpstream                                       bool
+	allowDirect                                         bool
+	noDirect                                            bool
+	rollback                                            bool
+	revision                                            string
+	upgradeCore                                         bool
+	force                                               bool
+	preview                                             io.Writer
+	jsonPlan                                            bool
+	hy2, noHy2, rotateHy2Cert                           bool
+	hy2Port, hy2Cert, hy2Key, hy2SNI, rotateHy2Password string
 }
 
 func (r request) validateEdit() error {
@@ -78,6 +81,9 @@ func (d deployment) deploymentZone(want string) (string, error) {
 
 func (d deployment) up(r request) (node, error) {
 	var empty node
+	if err := r.validateHy2(); err != nil {
+		return empty, err
+	}
 	dir := filepath.Dir(r.path)
 	prune := r.edit == "upstream prune"
 	// Even a cleanup preview probes the live service and needs a stable revision.
@@ -134,7 +140,7 @@ func (d deployment) up(r request) (node, error) {
 	}
 	var removed []string
 	if prune {
-		if e = d.service.checkRunning(prior, old.Port); e != nil {
+		if e = d.service.checkRunning(prior, old); e != nil {
 			return empty, e
 		}
 		if e = verifyRevision(dir, old.Revision, false); e != nil {
@@ -206,6 +212,31 @@ func (d deployment) up(r request) (node, error) {
 		return empty, e
 	}
 	n.Port, n.SNI, n.Zone = s.Port, s.SNI, s.Zone
+	if !r.rollback {
+		if e = n.configureHy2(r); e != nil {
+			return empty, e
+		}
+		if e = n.prepareLinks(r); e != nil {
+			return empty, e
+		}
+	}
+	s.UDPPort = n.udpPort()
+	if n.Hy2 != nil {
+		if n.Hy2.Cert != "" || !r.dry {
+			if _, err := n.Hy2.checkCertificate(); err != nil {
+				return empty, err
+			}
+		}
+		if s.UDPPort != old.UDPPort || !prior.active || !d.service.ownsUDP(prior.pid, s.UDPPort) {
+			conn, err := net.ListenUDP("udp4", &net.UDPAddr{Port: s.UDPPort})
+			if err != nil {
+				return empty, fmt.Errorf("%d/UDP 不可绑定，请用 --hy2-port 选择其他固定端口，%w", s.UDPPort, err)
+			}
+			if err := conn.Close(); err != nil {
+				return empty, err
+			}
+		}
+	}
 	if e = n.checkRoutes(); e != nil {
 		return empty, e
 	}
@@ -235,6 +266,9 @@ func (d deployment) up(r request) (node, error) {
 		}
 		n.UUID, n.Private, n.ShortID = id.UUID, id.Private, id.ShortID
 	}
+	if e = n.checkIdentities(); e != nil {
+		return empty, e
+	}
 	b, e := n.render()
 	if e != nil {
 		return empty, e
@@ -242,6 +276,10 @@ func (d deployment) up(r request) (node, error) {
 	if len(n.Upstreams) != 0 {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		_, err := runChecks(ctx, len(n.Upstreams), 4, true, func(ctx context.Context, i int) error {
+			// The QUIC check runs after installing and validating the core.
+			if n.Upstreams[i].protocol() == hy2 {
+				return nil
+			}
 			return d.checkUpstream(ctx, n.Upstreams[i])
 		})
 		cancel()
@@ -258,9 +296,9 @@ func (d deployment) up(r request) (node, error) {
 		s.Previous = old.Revision
 	}
 	verify := func() error {
-		if r.autoSNI || len(n.Upstreams) > 0 {
+		if r.autoSNI || len(n.Upstreams) > 0 || n.Hy2 != nil || r.rollback && current.Hy2 != nil {
 			if _, err := d.verifyRoutes(core.Version, n, true); err != nil {
-				return fmt.Errorf("本机 REALITY 验证失败，%w", err)
+				return fmt.Errorf("本机线路验证失败，%w", err)
 			}
 		}
 		return nil
@@ -268,6 +306,14 @@ func (d deployment) up(r request) (node, error) {
 	var update func() error
 	if old != s || prior.overwriteHash != "" || len(changes) != 0 || !prior.active || !prior.enabled {
 		update = func() error {
+			if current.Hy2 != nil && n.Hy2 != nil && current.Hy2.Pin != n.Hy2.Pin {
+				fmt.Fprintln(os.Stderr, pinChangeWarning)
+				for _, p := range current.paths() {
+					if p.protocol == hy2 {
+						fmt.Fprintln(os.Stderr, current.linkName(hy2, p.name))
+					}
+				}
+			}
 			if err := d.service.activate(dir, prior, s, b, upgrade, runningPID); err != nil {
 				return err
 			}
@@ -282,7 +328,7 @@ func (d deployment) up(r request) (node, error) {
 			return err
 		}
 		if update == nil {
-			if err := d.service.healthy(s.Port, runningPID); err != nil {
+			if err := d.service.healthy(s, runningPID); err != nil {
 				return err
 			}
 			return verify()
@@ -315,6 +361,22 @@ func (d deployment) prepareFiles(r request, n node, b bundle, t *transaction) er
 	if err := d.validate(b); err != nil {
 		return err
 	}
+	if n.Hy2 != nil {
+		for _, p := range n.paths() {
+			if p.protocol != hy2 {
+				continue
+			}
+			both := b
+			both.client = n.clientEntry(p).clientConfig("")
+			if err := d.validate(both); err != nil {
+				return err
+			}
+			break // All Hy2 clients share the same transport, differing only by password.
+		}
+	}
+	if err := d.preflightHy2(n); err != nil {
+		return err
+	}
 	if t.Old.Revision == "" {
 		if _, err := revisionDir(dir, t.Next.Revision, false); os.IsNotExist(err) {
 			t.Preparing, t.NewRevision = true, true
@@ -345,16 +407,40 @@ func (d deployment) status(path string, jsonOutput bool, out io.Writer) error {
 		return e
 	}
 	routes := n.routeSummary()
-	fw, e := d.fw.inspect(s.Zone, s.Port)
+	fw, e := d.fw.inspect(s.Zone, s.Port, false)
 	if e != nil {
 		return e
 	}
 	listening := state.active && d.service.owns(state.pid, s.Port)
+	var udp firewallState
+	var udpErr error
+	var udpListening bool
+	if s.UDPPort != 0 {
+		udpListening = state.active && d.service.ownsUDP(state.pid, s.UDPPort)
+		udp, udpErr = d.fw.inspect(s.Zone, s.UDPPort, true)
+		if udpErr == nil {
+			udpErr = udp.check(s.Zone)
+		}
+		if udpErr != nil {
+			udpErr = fmt.Errorf("%d/UDP，%w", s.UDPPort, udpErr)
+		}
+		if !udpListening {
+			udpErr = errors.Join(udpErr, fmt.Errorf("主进程未监听 %d/UDP", s.UDPPort))
+		}
+	}
 	if jsonOutput {
 		status := object{"version": s.version(), "bundled_version": core.Version, "revision": s.Revision, "previous_revision": s.Previous, "service": unitName,
 			"active": state.active, "enabled": state.enabled, "listening": listening, "port": s.Port, "zone": s.Zone,
 			"zone_active": fw.zoneActive, "runtime": fw.runtime, "permanent": fw.permanent, "external": "unverified",
 			"upstreams": routes.Upstreams, "direct": routes.Direct}
+		status["hy2_mode"] = routes.Hy2Mode
+		if routes.Links != nil {
+			status["links"] = routes.Links
+		}
+		if s.UDPPort != 0 {
+			status["hy2"] = object{"port": s.UDPPort, "listening": udpListening, "runtime": udp.runtime, "permanent": udp.permanent,
+				"trust": routes.Trust, "pin_sha256": routes.Pin, "expires": routes.Expires, "sni": routes.Hy2SNI}
+		}
 		if routes.DirectDisplayName != "" {
 			status["direct_display_name"] = routes.DirectDisplayName
 		}
@@ -369,6 +455,9 @@ func (d deployment) status(path string, jsonOutput bool, out io.Writer) error {
 		_, e = fmt.Fprintf(out, "%s · Xray %s · 修订 %s\n运行 %s · 开机启动 %s · %d/TCP 监听 %s\nfirewalld %s · 区域活动 %s · 运行时 %s · 永久 %s · 外网未验证\n",
 			unitName, s.version(), s.Revision, yes(state.active), yes(state.enabled), s.Port, yes(listening),
 			s.Zone, yes(fw.zoneActive), yes(fw.runtime), yes(fw.permanent))
+		if e == nil && s.UDPPort != 0 {
+			_, e = fmt.Fprintf(out, "%d/UDP 监听 %s · 运行时 %s · 永久 %s\n", s.UDPPort, yes(udpListening), yes(udp.runtime), yes(udp.permanent))
+		}
 		if e == nil && s.version() != core.Version {
 			_, e = fmt.Fprintf(out, "内置核心 %s 可用，先用 plan 预览，再用 up --upgrade-core 迁移\n", core.Version)
 		}
@@ -379,10 +468,14 @@ func (d deployment) status(path string, jsonOutput bool, out io.Writer) error {
 	if e != nil {
 		return e
 	}
-	return errors.Join(state.healthError(s.Port, listening), fw.check(s.Zone))
+	return errors.Join(state.healthError(s.Port, listening), fw.check(s.Zone), udpErr)
 }
 
-func export(path, format, out, route string) error {
+func export(path, format, out, name string) error {
+	return exportProtocol(path, format, out, name, vless)
+}
+
+func exportProtocol(path, format, out, name, protocol string) error {
 	s, e := load(path)
 	if e != nil {
 		return e
@@ -391,43 +484,67 @@ func export(path, format, out, route string) error {
 	if e != nil {
 		return e
 	}
-	// Select the link format before entry freezes the route's display name.
-	// The stored revision, including its original uri.txt, stays intact.
 	format = strings.ToLower(format)
 	switch format {
-	case "uri", "stash", "shadowrocket", "substore", "substore-jsonl", "universal":
-		n.useCurrentLinkFormat()
-		n.MLKEMHint = format != "shadowrocket"
-	case "json":
+	case "uri", "stash", "shadowrocket", "substore", "substore-jsonl", "universal", "json":
 	default:
 		return errors.New("仅支持 uri、stash、shadowrocket、substore、substore-jsonl、universal、universal-script 或 json")
 	}
-	if route != "" {
-		if route == directRoute {
-			if n.directMode() == directOff {
-				return errors.New("当前修订未启用本机直出")
-			}
-		} else if !n.hasUpstream(route) {
-			return errors.New("当前修订没有该上游，请用 status 查看名称")
+	if protocol == hy2 {
+		if n.Hy2 == nil {
+			return errors.New("当前修订未启用 Hy2 入口")
 		}
-		n = n.entry(route)
-	} else if format == "json" && (len(n.Upstreams) > 1 || n.AllowDirect) {
+		if _, err := n.Hy2.checkCertificate(); err != nil {
+			return err
+		}
+		if n.Hy2.Pin != "" && format != "uri" && format != "json" {
+			return errors.New("无法确认该格式支持证书固定，请用 --format json、支持 pinSHA256 的 URI 客户端或受信任 CA 证书")
+		}
+	}
+	if name == directRoute && n.directMode() == directOff {
+		return errors.New("当前修订未启用本机直出")
+	}
+	if name != "" && name != directRoute && !n.hasUpstream(name) {
+		return errors.New("当前修订没有该上游，请用 status 查看名称")
+	}
+	n.useCurrentLinkFormat()
+	n.MLKEMHint = format != "shadowrocket"
+	var paths []route
+	for _, p := range n.paths() {
+		if p.protocol != protocol || name != "" && name != p.name {
+			continue
+		}
+		if name == "" && protocol == vless && p.emergency() {
+			continue
+		}
+		paths = append(paths, p)
+	}
+	if len(paths) == 0 {
+		return errors.New("没有可导出的日常线路，请用 --upstream 指定应急落地或 --protocol hy2 选择应急入口")
+	}
+	if format == "json" && len(paths) != 1 {
 		return errors.New("多条线路时，请用 --upstream 名称 或 --direct 选择要导出 JSON 的线路")
 	}
 	var data []byte
 	if format == "substore" || format == "substore-jsonl" || format == "universal" {
-		data, e = n.subStoreSource(format)
+		data, e = n.subStoreSource(format, paths)
 		if e != nil {
 			return e
 		}
 	} else {
-		b, err := n.render()
+		public, err := n.publicKey()
 		if err != nil {
 			return err
 		}
-		data = b.uri
 		if format == "json" {
-			data = b.client
+			data = n.clientEntry(paths[0]).clientConfig(public)
+		} else {
+			if protocol == hy2 && n.Hy2.Pin != "" {
+				fmt.Fprintln(os.Stderr, "自签证书链接仅限强制校验 pinSHA256 的客户端。请核对指纹，不支持固定时请使用 Xray JSON 或 CA 证书。")
+			}
+			for _, p := range paths {
+				data = append(data, n.clientEntry(p).link(public)...)
+			}
 		}
 	}
 	return writeExport(out, data)

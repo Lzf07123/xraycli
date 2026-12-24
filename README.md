@@ -1,14 +1,14 @@
 # xrayctl
 
-[![主分支构建与发布](https://img.shields.io/github/actions/workflow/status/Lzf07123/xraycli/ci.yml?branch=main&label=CI%2FCD&logo=githubactions&logoColor=white)](https://github.com/Lzf07123/xraycli/actions/workflows/ci.yml)
-[![最新发布版本](https://img.shields.io/github/v/release/Lzf07123/xraycli?sort=date&logo=github&color=2563eb)](https://github.com/Lzf07123/xraycli/releases/latest)
-[![Go 版本](https://img.shields.io/github/go-mod/go-version/Lzf07123/xraycli?logo=go&logoColor=white&color=007d9c)](go.mod)
+[![主分支构建与发布](https://img.shields.io/github/actions/workflow/status/Lzf07123/xrayctl/ci.yml?branch=main&label=CI%2FCD&logo=githubactions&logoColor=white)](https://github.com/Lzf07123/xrayctl/actions/workflows/ci.yml)
+[![最新发布版本](https://img.shields.io/github/v/release/Lzf07123/xrayctl?sort=date&logo=github&color=2563eb)](https://github.com/Lzf07123/xrayctl/releases/latest)
+[![Go 版本](https://img.shields.io/github/go-mod/go-version/Lzf07123/xrayctl?logo=go&logoColor=white&color=007d9c)](go.mod)
 [![内置 Xray-core v26.11.9](https://img.shields.io/badge/Xray--core-v26.11.9-6254bc)](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9)
 [![Linux amd64 和 arm64](https://img.shields.io/badge/Linux-amd64%20%7C%20arm64-374151?logo=linux&logoColor=white)](docs/installation.md#检查服务器)
 
-在一台 RHEL 系服务器上部署和管理一个 **VLESS + REALITY + Vision** 节点。xrayctl 负责选择端口和 SNI、配置 systemd 与 firewalld，并生成客户端链接和 JSON。重复执行 `up` 默认复用已有凭据。
+在一台 RHEL 系服务器上部署和管理一个 **VLESS + REALITY + Vision** 节点。xrayctl 负责选择端口和 SNI、配置 systemd 与 firewalld，并生成客户端链接和 JSON。重复执行 `up` 默认复用已有凭据。v1.5 可单独启用 [Hysteria2 应急入口或上游](docs/operations.md#hysteria2-应急入口)，默认导出仍只包含日常线路。
 
-[下载发布版](https://github.com/Lzf07123/xraycli/releases) · [安装与升级](docs/installation.md) · [命令与故障处理](docs/operations.md) · [开发与发布](docs/development.md) · [架构设计](docs/Xray-CLI-设计方案.md)
+[下载发布版](https://github.com/Lzf07123/xrayctl/releases) · [安装与升级](docs/installation.md) · [命令与故障处理](docs/operations.md) · [开发与发布](docs/development.md) · [架构设计](docs/Xray-CLI-设计方案.md)
 
 ## 1. 选择安装文件
 
@@ -16,8 +16,8 @@
 
 | 服务器架构 | 单文件程序 | SHA-256 |
 | --- | --- | --- |
-| `x86_64` | [xrayctl-linux-amd64](https://github.com/Lzf07123/xraycli/releases/latest/download/xrayctl-linux-amd64) | [校验文件](https://github.com/Lzf07123/xraycli/releases/latest/download/xrayctl-linux-amd64.sha256) |
-| `aarch64` | [xrayctl-linux-arm64](https://github.com/Lzf07123/xraycli/releases/latest/download/xrayctl-linux-arm64) | [校验文件](https://github.com/Lzf07123/xraycli/releases/latest/download/xrayctl-linux-arm64.sha256) |
+| `x86_64` | [xrayctl-linux-amd64](https://github.com/Lzf07123/xrayctl/releases/latest/download/xrayctl-linux-amd64) | [校验文件](https://github.com/Lzf07123/xrayctl/releases/latest/download/xrayctl-linux-amd64.sha256) |
+| `aarch64` | [xrayctl-linux-arm64](https://github.com/Lzf07123/xrayctl/releases/latest/download/xrayctl-linux-arm64) | [校验文件](https://github.com/Lzf07123/xrayctl/releases/latest/download/xrayctl-linux-arm64.sha256) |
 
 使用 DNF 管理安装和升级时，可下载 [RPM 安装包](docs/installation.md#rpm-安装包)和对应校验文件。需要源码、两种架构或示例域名列表时，可使用[完整包](docs/installation.md#完整包)。已有节点请先看[升级说明](docs/installation.md#升级已有节点)。
 
@@ -51,7 +51,7 @@ sudo /usr/local/bin/xrayctl up --host 203.0.113.10 --target tls.example.com --sh
 sudo /usr/local/bin/xrayctl status --json=false
 ```
 
-**`vless://` 链接等同于访问凭据。** 在可信终端复制完整链接，导入支持上述协议的客户端。状态检查只验证本机，请从另一台设备测试实际连接。
+**`vless://` 和 `hysteria2://` 链接均等同于访问凭据。** 在可信终端复制完整链接，导入支持上述协议的客户端。状态检查只验证本机，请从另一台设备测试实际连接。
 
 ## 常用操作
 

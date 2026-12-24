@@ -71,6 +71,9 @@ func (d deployment) uninstall(path string, apply, removeCore bool) error {
 	}
 	if old.Schema != "" {
 		fmt.Printf("移除状态文件 %s · 删除 %d 条托管规则 · %s %d/TCP\n", path, len(changes), old.Zone, old.Port)
+		if old.UDPPort != 0 {
+			fmt.Printf("Hy2 入口 %d/UDP，仅移除受管规则\n", old.UDPPort)
+		}
 	}
 	if !apply {
 		fmt.Println("仅预览，添加 --apply 执行卸载")

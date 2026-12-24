@@ -11,7 +11,7 @@ Version:        %{cli_version}
 Release:        %{cli_release}
 Summary:        Command-line manager for Xray-core on RHEL-compatible systems
 License:        LicenseRef-xrayctl AND MPL-2.0
-URL:            https://github.com/Lzf07123/xraycli
+URL:            https://github.com/Lzf07123/xrayctl
 ExclusiveArch:  x86_64 aarch64
 %ifarch x86_64
 Source0:        xrayctl-linux-amd64

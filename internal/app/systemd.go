@@ -30,6 +30,7 @@ type service struct {
 	unit           string
 	ctl            func(...string) (string, error)
 	owns           func(int, int) bool
+	ownsUDP        func(int, int) bool
 	label          func(string) error
 	stable         time.Duration
 	verifyPrevious func(string) error
@@ -38,7 +39,7 @@ type service struct {
 func systemService() service {
 	return service{unit: unitPath, ctl: func(args ...string) (string, error) {
 		return command(45*time.Second, "/usr/bin/systemctl", args...)
-	}, owns: ownsSocket, label: restoreLabel, stable: 5 * time.Second, verifyPrevious: verifyPreviousCore}
+	}, owns: ownsSocket, ownsUDP: ownsUDPSocket, label: restoreLabel, stable: 5 * time.Second, verifyPrevious: verifyPreviousCore}
 }
 
 func (m service) expectedUnit(s selection) (string, error) {
@@ -102,6 +103,14 @@ func (m service) run(action string) error {
 // A successful TCP connect could be another daemon. Match the listening
 // socket inode to the exact systemd MainPID without touching the network.
 func ownsSocket(pid, port int) bool {
+	return ownsTransport(pid, port, "tcp", "0A")
+}
+
+func ownsUDPSocket(pid, port int) bool {
+	return ownsTransport(pid, port, "udp", "07")
+}
+
+func ownsTransport(pid, port int, protocol, state string) bool {
 	if pid <= 1 {
 		return false
 	}
@@ -111,14 +120,14 @@ func ownsSocket(pid, port int) bool {
 		return false
 	}
 	targets := map[string]bool{}
-	for _, file := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
+	for _, file := range []string{"/proc/net/" + protocol, "/proc/net/" + protocol + "6"} {
 		data, err := os.ReadFile(file)
 		if err != nil {
 			continue
 		}
 		for _, line := range strings.Split(string(data), "\n") {
 			f := strings.Fields(line)
-			if len(f) > 9 && f[3] == "0A" && strings.HasSuffix(f[1], fmt.Sprintf(":%04X", port)) {
+			if len(f) > 9 && f[3] == state && strings.HasSuffix(f[1], fmt.Sprintf(":%04X", port)) {
 				targets["socket:["+f[9]+"]"] = true
 			}
 		}
@@ -134,7 +143,11 @@ func ownsSocket(pid, port int) bool {
 
 // Only an uninterrupted listener already checked before deployment can skip
 // the startup window. A new PID or a missed observation requires the full wait.
-func (m service) healthy(port, runningPID int) error {
+func (m service) listening(pid int, want selection) bool {
+	return m.owns(pid, want.Port) && (want.UDPPort == 0 || m.ownsUDP(pid, want.UDPPort))
+}
+
+func (m service) healthy(want selection, runningPID int) error {
 	var pid int
 	var since time.Time
 	deadline := time.Now().Add(m.stable + 5*time.Second)
@@ -143,7 +156,7 @@ func (m service) healthy(port, runningPID int) error {
 		if err != nil {
 			return err
 		}
-		if s.active && m.owns(s.pid, port) {
+		if s.active && m.listening(s.pid, want) {
 			if runningPID > 1 && s.pid == runningPID {
 				return nil
 			}
@@ -159,7 +172,11 @@ func (m service) healthy(port, runningPID int) error {
 		}
 		runningPID = 0
 		if time.Now().After(deadline) {
-			return fmt.Errorf("主进程未稳定监听 %d/TCP，请查看 journalctl -u %s", port, unitName)
+			ports := fmt.Sprintf("%d/TCP", want.Port)
+			if want.UDPPort != 0 {
+				ports += fmt.Sprintf(" 和 %d/UDP", want.UDPPort)
+			}
+			return fmt.Errorf("主进程未稳定监听 %s，请查看 journalctl -u %s", ports, unitName)
 		}
 		time.Sleep(400 * time.Millisecond)
 	}
@@ -259,7 +276,7 @@ func (m service) activate(dir string, prior serviceState, next selection, b bund
 		}
 		runningPID = 0
 	}
-	if err = m.healthy(next.Port, runningPID); err != nil {
+	if err = m.healthy(next, runningPID); err != nil {
 		return err
 	}
 	if !prior.enabled {
@@ -271,11 +288,15 @@ func (m service) activate(dir string, prior serviceState, next selection, b bund
 	if e != nil {
 		return e
 	}
-	return m.checkRunning(after, next.Port)
+	return m.checkRunning(after, next)
 }
 
-func (m service) checkRunning(s serviceState, port int) error {
-	return s.healthError(port, s.active && m.owns(s.pid, port))
+func (m service) checkRunning(s serviceState, want selection) error {
+	err := s.healthError(want.Port, s.active && m.owns(s.pid, want.Port))
+	if want.UDPPort != 0 && s.active && !m.ownsUDP(s.pid, want.UDPPort) {
+		err = errors.Join(err, fmt.Errorf("%s 主进程未监听 %d/UDP", unitName, want.UDPPort))
+	}
+	return err
 }
 
 func (s serviceState) healthError(port int, listening bool) error {
@@ -327,7 +348,7 @@ func revisionConfig(dir string, s selection) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if s.Port != n.Port || s.SNI != n.SNI || s.Zone != n.Zone {
+	if s.Port != n.Port || s.UDPPort != n.udpPort() || s.SNI != n.SNI || s.Zone != n.Zone {
 		return "", errors.New("修订与选参状态不一致")
 	}
 	b, err := n.render()
@@ -412,12 +433,12 @@ func (m service) restore(dir string, t transaction) error {
 			return err
 		}
 	} else {
-		if prior != next || t.OverwriteHash != "" || upgrade || !state.active || !m.owns(state.pid, t.Old.Port) {
+		if prior != next || t.OverwriteHash != "" || upgrade || !state.active || !m.listening(state.pid, t.Old) {
 			if err = m.run("restart"); err != nil {
 				return err
 			}
 		}
-		if err = m.healthy(t.Old.Port, 0); err != nil {
+		if err = m.healthy(t.Old, 0); err != nil {
 			return err
 		}
 	}

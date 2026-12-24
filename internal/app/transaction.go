@@ -54,6 +54,8 @@ func checkPending(path string) error {
 	return fmt.Errorf("发现未完成的变更 %s.pending，请先运行 recover 检查", path)
 }
 
+var errRestoredRoutes = errors.New("原配置和规则已恢复，但原线路复查未通过，请运行 doctor")
+
 func (d deployment) apply(path string, old, next selection, prior serviceState, changes []change, prepare func(*transaction) error, update func() error) error {
 	t := transaction{Old: old, Next: next, Active: prior.active, Enabled: prior.enabled, OverwriteHash: prior.overwriteHash}
 	journal := path + ".pending"
@@ -129,6 +131,9 @@ func (d deployment) apply(path string, old, next selection, prior serviceState, 
 			t.Preparing = true
 		}
 		if rollback := d.resolve(path, t); rollback != nil {
+			if errors.Is(rollback, errRestoredRoutes) {
+				return errors.Join(err, rollback)
+			}
 			return errors.Join(err, fmt.Errorf("恢复未完成，请运行 recover 检查 %w", rollback))
 		}
 		return err
@@ -145,12 +150,21 @@ func (d deployment) verifyBeforeCommit(dir string, next selection) error {
 	if next.Port == 0 { // Uninstall has no destination.
 		return nil
 	}
-	fw, err := d.fw.inspect(next.Zone, next.Port)
+	fw, err := d.fw.inspect(next.Zone, next.Port, false)
 	if err != nil {
 		return err
 	}
 	if err = fw.check(next.Zone); err != nil {
 		return err
+	}
+	if next.UDPPort != 0 {
+		udp, err := d.fw.inspect(next.Zone, next.UDPPort, true)
+		if err != nil {
+			return err
+		}
+		if err = udp.check(next.Zone); err != nil {
+			return fmt.Errorf("%d/UDP，%w", next.UDPPort, err)
+		}
 	}
 	if next.Revision == "" { // Standalone selection has no service.
 		return nil
@@ -159,7 +173,7 @@ func (d deployment) verifyBeforeCommit(dir string, next selection) error {
 	if err != nil {
 		return err
 	}
-	return d.service.checkRunning(state, next.Port)
+	return d.service.checkRunning(state, next)
 }
 
 func readTransaction(path string) (transaction, error) {
@@ -181,7 +195,7 @@ func readTransaction(path string) (transaction, error) {
 	if dec.Decode(&t) != nil || dec.Decode(new(any)) != io.EOF ||
 		(t.Old == (selection{}) && t.Next == (selection{})) ||
 		(t.Old != (selection{}) && !t.Old.valid()) || (t.Next != (selection{}) && !t.Next.valid()) ||
-		len(t.Attempted) > 4 {
+		len(t.Attempted) > 8 {
 		return t, errors.New("恢复记录格式错误")
 	}
 	if t.OverwriteHash != "" && (t.Old.Revision == "" || t.Next.Revision == "" || !revisionID.MatchString(t.OverwriteHash)) {
@@ -198,8 +212,8 @@ func readTransaction(path string) (transaction, error) {
 		if c.On {
 			s = t.Next
 		}
-		if s.Zone == "" || c.Rule.Zone != s.Zone || c.Rule.Port != s.Port ||
-			(c.Rule.Permanent && !s.OwnPermanent) || (!c.Rule.Permanent && !s.OwnRuntime) {
+		expected, owned := s.firewallRule(c.Rule.UDP, c.Rule.Permanent)
+		if s.Zone == "" || expected.Port == 0 || c.Rule != expected || !*owned {
 			return t, errors.New("恢复记录含非托管规则")
 		}
 	}
@@ -247,6 +261,32 @@ func (d deployment) resolve(path string, t transaction) error {
 		}
 		if err != nil {
 			return err
+		}
+	}
+	// A failed forwarding check after a completed restoration must not trap
+	// the administrator behind a journal that prevents fixing a failed exit.
+	if !done && !t.Preparing && t.Active && t.Old.Revision != "" {
+		n, err := readNode(filepath.Dir(path), t.Old.Revision)
+		if err != nil {
+			return err
+		}
+		recheck := n.Links != nil
+		if !recheck && t.Next.Revision != "" && t.Next.Revision != t.Old.Revision {
+			next, err := readNode(filepath.Dir(path), t.Next.Revision)
+			if err != nil {
+				return err
+			}
+			recheck = next.Links != nil
+		}
+		if recheck {
+			_, checkErr := d.verifyRoutes(t.Old.version(), n, false)
+			if err := removeFile(path + ".pending"); err != nil {
+				return err
+			}
+			if checkErr != nil {
+				return errors.Join(errRestoredRoutes, checkErr)
+			}
+			return nil
 		}
 	}
 	if !done && (t.NewRevision || t.NewCore) {
@@ -308,6 +348,9 @@ func (d deployment) recover(path string, apply bool) error {
 		}
 		if t.Old.Port != 0 {
 			fmt.Printf("原端口 %d/TCP · 原区域 %s\n", t.Old.Port, t.Old.Zone)
+			if t.Old.UDPPort != 0 {
+				fmt.Printf("原 Hy2 端口 %d/UDP\n", t.Old.UDPPort)
+			}
 		}
 		if t.Old.Revision != "" && t.Next.Revision != "" && t.Old.version() != t.Next.version() {
 			fmt.Printf("撤销核心迁移 · 从 %s 恢复到 %s\n", t.Next.version(), t.Old.version())

@@ -48,7 +48,7 @@ func TestPlanReflectsActivationAndRuleOwnership(t *testing.T) {
 	f.rules[existing] = true
 	p := previewForTest(t, d, r, node{})
 	if p.Before != nil || p.Service != "start" || !p.Enable || !p.ClientChanged || p.UpgradeCore ||
-		p.After.Version != core.Version || len(p.Firewall) != 1 || p.Firewall[0] != (planRule{"add", "runtime", "public", r.port}) {
+		p.After.Version != core.Version || len(p.Firewall) != 1 || p.Firewall[0] != (planRule{"tcp", "add", "runtime", "public", r.port}) {
 		t.Fatal("first install", p)
 	}
 	if files, err := os.ReadDir(filepath.Dir(r.path)); err != nil || len(files) != 0 || m.starts != 0 || f.writes != 0 {
@@ -65,7 +65,7 @@ func TestPlanReflectsActivationAndRuleOwnership(t *testing.T) {
 	f.zones += "\nwork\n  interfaces: eth1"
 	r.host, r.zone = "", "work"
 	p = previewForTest(t, d, r, first)
-	if p.Service != "keep" || p.ClientChanged || len(p.Firewall) != 3 || p.Firewall[2] != (planRule{"remove", "runtime", "public", first.Port}) {
+	if p.Service != "keep" || p.ClientChanged || len(p.Firewall) != 3 || p.Firewall[2] != (planRule{"tcp", "remove", "runtime", "public", first.Port}) {
 		t.Fatal("zone change", p)
 	}
 	r.target = "another.example.com"

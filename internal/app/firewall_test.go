@@ -36,7 +36,7 @@ func (f *fake) cmd(args ...string) (string, int, error) {
 	if s == f.fail {
 		return "error", 1, nil
 	}
-	if len(args) < 2 || len(args) > 3 || !strings.HasPrefix(args[0], "--zone=") || !strings.HasSuffix(args[1], "/tcp") || (len(args) == 3 && args[2] != "--permanent") {
+	if len(args) < 2 || len(args) > 3 || !strings.HasPrefix(args[0], "--zone=") || (!strings.HasSuffix(args[1], "/tcp") && !strings.HasSuffix(args[1], "/udp")) || (len(args) == 3 && args[2] != "--permanent") {
 		return "", -1, fmt.Errorf("unexpected args %s", s)
 	}
 	op, target, _ := strings.Cut(args[1], "-port=")

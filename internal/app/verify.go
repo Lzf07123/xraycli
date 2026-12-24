@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"xrayctl/internal/core"
 	"xrayctl/internal/probe"
 )
 
@@ -56,7 +58,8 @@ func runChecks(ctx context.Context, count, limit int, failFast bool, check func(
 type routeVerifier func(context.Context, node) error
 
 // Cleanup distinguishes forwarding failures from local client setup errors.
-var errForwarding = errors.New("经本机 REALITY 节点访问目标站点失败")
+var errForwarding = errors.New("经代理线路访问目标站点失败")
+var errTargetCertificate = errors.New("目标站点证书未通过验证")
 
 // The core version and target are common to a single batch, never cached
 // between commands or revisions.
@@ -76,16 +79,53 @@ func prepareVerification(ctx context.Context, version, sni string) (routeVerifie
 	}, nil
 }
 
-// Route one TLS handshake through the active REALITY inbound. The temporary
-// client only forwards to the validated address and never exposes a SOCKS proxy.
+// Exercise the remote QUIC transport, authentication and trust before the
+// running entry is touched. A successful UDP dial would prove none of these.
+func (d deployment) preflightHy2(n node) error {
+	var remotes []upstream
+	for _, up := range n.Upstreams {
+		if up.protocol() == hy2 {
+			remotes = append(remotes, up)
+		}
+	}
+	if len(remotes) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	verify, err := d.prepareVerify(ctx, core.Version, n.SNI)
+	if err != nil {
+		return fmt.Errorf("无法准备 Hy2 上游预检，%w", err)
+	}
+	_, err = runChecks(ctx, len(remotes), 2, true, func(ctx context.Context, i int) error {
+		attempt, stop := context.WithTimeout(ctx, 15*time.Second)
+		defer stop()
+		if err := verify(attempt, node{SNI: n.SNI, remote: &remotes[i]}); err != nil {
+			return fmt.Errorf("Hy2 上游 %s QUIC 转发预检失败，请检查 UDP、认证、证书和测试目标", remotes[i].Name)
+		}
+		return nil
+	})
+	return err
+}
+
+// The temporary client only forwards to the validated address. Named
+// upstreams are dialed directly for preflight, local entries via loopback.
 func verifyTransport(ctx context.Context, exe string, n node, dst netip.AddrPort, roots *x509.CertPool) error {
 	n.Host = "127.0.0.1"
-	b, err := n.render()
-	if err != nil {
-		return err
+	var public string
+	if n.remote == nil {
+		var err error
+		public, err = n.publicKey()
+		if err != nil {
+			return err
+		}
+	} else if n.remote.Name == "" {
+		local := *n.remote
+		local.Host = n.Host
+		n.remote = &local
 	}
 	var client object
-	if err := json.Unmarshal(b.client, &client); err != nil {
+	if err := json.Unmarshal(n.clientConfig(public), &client); err != nil {
 		return err
 	}
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -134,6 +174,12 @@ func verifyTransport(ctx context.Context, exe string, n node, dst netip.AddrPort
 				continue
 			}
 			if _, err := probe.Handshake(ctx, addr.String(), n.SNI, roots); err != nil {
+				// This is the inner TLS session to the test target. QUIC
+				// certificate checks are performed by the Xray process.
+				var certErr *tls.CertificateVerificationError
+				if errors.As(err, &certErr) {
+					return errTargetCertificate
+				}
 				var op *net.OpError
 				if errors.As(err, &op) && op.Op == "dial" {
 					// The dial destination is the temporary loopback client.
@@ -147,32 +193,59 @@ func verifyTransport(ctx context.Context, exe string, n node, dst netip.AddrPort
 }
 
 type routeResult struct {
-	Kind   string `json:"kind"`
-	Name   string `json:"name,omitempty"`
-	Status string `json:"status"`
-	Reason string `json:"reason,omitempty"`
+	Protocol       string `json:"protocol"`
+	Exit           string `json:"exit_protocol"`
+	Authentication string `json:"entry_auth"`
+	Trust          string `json:"certificate_trust"`
+	Upstream       string `json:"upstream_connection"`
+	Target         string `json:"target_access"`
+	Kind           string `json:"kind"`
+	Name           string `json:"name,omitempty"`
+	Status         string `json:"status"`
+	Reason         string `json:"reason,omitempty"`
 	// Keep raw errors out of machine-readable reports.
 	err error
 }
 
+func (r routeResult) stages() string {
+	return fmt.Sprintf("入口认证 %s · 证书信任 %s · 上游连接 %s · 目标访问 %s", r.Authentication, r.Trust, r.Upstream, r.Target)
+}
+
 func (r routeResult) label() string {
+	label := "上游 " + r.Name
 	if r.Kind == "direct" {
-		return "本机直出"
+		label = "本机直出"
 	}
-	return "上游 " + r.Name
+	if r.Protocol == hy2 || r.Exit == hy2 {
+		label += " (" + r.Protocol + " → " + r.Exit + ")"
+	}
+	return label
 }
 
 // Deployment stops on the first failure. Diagnostics collect every result
 // in route order, independent of the order in which clients finish.
 func (d deployment) verifyRoutes(version string, n node, failFast bool) ([]routeResult, error) {
+	return d.verifyAvailable(version, n, failFast, true, true)
+}
+
+func (d deployment) verifyAvailable(version string, n node, failFast, tcp, udp bool) ([]routeResult, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	routes := make([]routeResult, 0, len(n.Upstreams)+1)
-	for _, up := range n.Upstreams {
-		routes = append(routes, routeResult{Kind: "upstream", Name: up.Name, Status: "skipped"})
-	}
-	if len(n.Upstreams) == 0 || n.AllowDirect {
-		routes = append(routes, routeResult{Kind: "direct", Status: "skipped"})
+	paths := n.paths()
+	routes := make([]routeResult, len(paths))
+	for i, p := range paths {
+		r := routeResult{Protocol: p.protocol, Exit: p.exit, Kind: "upstream", Name: p.name, Status: "skipped",
+			Authentication: "unconfirmed", Trust: "unconfirmed", Upstream: "unconfirmed", Target: "unconfirmed"}
+		if p.name == directRoute {
+			r.Kind, r.Name, r.Upstream = "direct", "", "n/a"
+		}
+		if !p.emergency() {
+			r.Trust = "n/a"
+		}
+		if p.protocol == vless && !tcp || p.protocol == hy2 && !udp {
+			r.Reason = "entry_unavailable"
+		}
+		routes[i] = r
 	}
 	verify, err := d.prepareVerify(ctx, version, n.SNI)
 	if err != nil {
@@ -184,11 +257,10 @@ func (d deployment) verifyRoutes(version string, n node, failFast bool) ([]route
 	results, err := runChecks(ctx, len(routes), 2, failFast, func(ctx context.Context, i int) error {
 		attempt, stop := context.WithTimeout(ctx, 15*time.Second)
 		defer stop()
-		name := routes[i].Name
-		if routes[i].Kind == "direct" {
-			name = directRoute
+		if routes[i].Reason == "entry_unavailable" {
+			return errors.New("未确认入口监听")
 		}
-		if err := verify(attempt, n.entry(name)); err != nil {
+		if err := verify(attempt, n.clientEntry(paths[i])); err != nil {
 			if !failFast && ctx.Err() != nil {
 				// A batch deadline can also interrupt an attempt already in flight.
 				return ctx.Err()
@@ -203,16 +275,30 @@ func (d deployment) verifyRoutes(version string, n node, failFast bool) ([]route
 	failed := 0
 	for i, result := range results {
 		routes[i].err = result
+		if routes[i].Reason == "entry_unavailable" {
+			failed++
+			continue
+		}
 		switch result {
 		case nil:
 			routes[i].Status = "pass"
+			routes[i].Authentication, routes[i].Target = "pass", "pass"
+			if paths[i].emergency() {
+				routes[i].Trust = "pass"
+			}
+			if routes[i].Kind == "upstream" {
+				routes[i].Upstream = "pass"
+			}
 		case context.DeadlineExceeded:
 			routes[i].Reason = "batch_timeout"
 			failed++
 		default:
 			routes[i].Status = "fail"
 			routes[i].Reason = "verification_failed"
-			if errors.Is(result, context.DeadlineExceeded) {
+			if errors.Is(result, errTargetCertificate) {
+				routes[i].Target = "fail"
+				routes[i].Reason = "target_certificate"
+			} else if errors.Is(result, context.DeadlineExceeded) {
 				routes[i].Reason = "timeout"
 			}
 			failed++
@@ -228,7 +314,9 @@ func (d deployment) verifyCurrent(path string, report io.Writer) error {
 	result, err := d.inspectCurrent(path, false)
 	for _, route := range result.Routes {
 		message := route.label() + " 验证通过"
-		if route.err == context.DeadlineExceeded {
+		if route.Protocol == hy2 || route.Exit == hy2 {
+			message = fmt.Sprintf("%s · %s · %s", route.label(), route.Status, route.stages())
+		} else if route.err == context.DeadlineExceeded {
 			message = route.label() + " 未完成，总验证时间已用尽"
 		} else if route.err != nil {
 			message = route.err.Error()

@@ -101,10 +101,18 @@ type rule struct {
 	Zone      string
 	Port      int
 	Permanent bool
+	UDP       bool `json:",omitempty"`
+}
+
+func (r rule) protocol() string {
+	if r.UDP {
+		return "udp"
+	}
+	return "tcp"
 }
 
 func (r rule) args(op string) []string {
-	args := []string{"--zone=" + r.Zone, fmt.Sprintf("--%s-port=%d/tcp", op, r.Port)}
+	args := []string{"--zone=" + r.Zone, fmt.Sprintf("--%s-port=%d/%s", op, r.Port, r.protocol())}
 	if r.Permanent {
 		args = append(args, "--permanent")
 	}
@@ -131,14 +139,14 @@ type firewallState struct {
 }
 
 // A zone can retain both rules after the last interface leaves it.
-func (fw firewallCmd) inspect(zone string, port int) (firewallState, error) {
+func (fw firewallCmd) inspect(zone string, port int, udp bool) (firewallState, error) {
 	var s firewallState
 	var err error
-	s.runtime, err = fw.present(rule{zone, port, false})
+	s.runtime, err = fw.present(rule{zone, port, false, udp})
 	if err != nil {
 		return s, err
 	}
-	s.permanent, err = fw.present(rule{zone, port, true})
+	s.permanent, err = fw.present(rule{zone, port, true, udp})
 	if err != nil {
 		return s, err
 	}
@@ -188,41 +196,45 @@ type change struct {
 	On   bool
 }
 
-// Plan each layer independently. An empty destination removes only owned rules.
+// The journal and planner use the same mapping from zone, transport, port
+// and layer to the ownership bit. A matching port number alone is insufficient.
+func (s *selection) firewallRule(udp, permanent bool) (rule, *bool) {
+	port, runtime, saved := s.Port, &s.OwnRuntime, &s.OwnPermanent
+	if udp {
+		port, runtime, saved = s.UDPPort, &s.OwnUDPRuntime, &s.OwnUDPPermanent
+	}
+	if permanent {
+		runtime = saved
+	}
+	return rule{s.Zone, port, permanent, udp}, runtime
+}
+
 func (fw firewallCmd) plan(old, next selection) (selection, []change, error) {
-	var changes []change
-	moved := old.Port != next.Port || old.Zone != next.Zone
-	if next.Port != 0 {
+	var add, remove []change
+	for _, udp := range []bool{false, true} {
 		for _, permanent := range []bool{false, true} {
-			r := rule{next.Zone, next.Port, permanent}
-			present, e := fw.present(r)
-			if e != nil {
-				return selection{}, nil, e
+			prev, owned := old.firewallRule(udp, permanent)
+			r, manage := next.firewallRule(udp, permanent)
+			if r.Port != 0 {
+				present, err := fw.present(r)
+				if err != nil {
+					return selection{}, nil, err
+				}
+				if !present {
+					add = append(add, change{r, true})
+				}
+				*manage = !present || (r == prev && *owned)
 			}
-			if !present {
-				changes = append(changes, change{r, true})
-			}
-			if permanent {
-				next.OwnPermanent = !present || (!moved && old.OwnPermanent)
-			} else {
-				next.OwnRuntime = !present || (!moved && old.OwnRuntime)
+			if prev != r && prev.Zone != "" && *owned {
+				present, err := fw.present(prev)
+				if err != nil {
+					return selection{}, nil, err
+				}
+				if present {
+					remove = append(remove, change{prev, false})
+				}
 			}
 		}
 	}
-	if moved && old.Zone != "" {
-		for _, permanent := range []bool{false, true} {
-			if (permanent && !old.OwnPermanent) || (!permanent && !old.OwnRuntime) {
-				continue
-			}
-			r := rule{old.Zone, old.Port, permanent}
-			present, e := fw.present(r)
-			if e != nil {
-				return selection{}, nil, e
-			}
-			if present {
-				changes = append(changes, change{r, false})
-			}
-		}
-	}
-	return next, changes, nil
+	return next, append(add, remove...), nil
 }

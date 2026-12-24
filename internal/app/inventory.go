@@ -39,7 +39,8 @@ func showInventory(path, action string, jsonOutput bool, out io.Writer) error {
 	switch action {
 	case "list":
 		data = object{"revision": s.Revision, "host": n.Host, "port": n.Port, "sni": n.SNI, "tags": n.tagList(),
-			"upstreams": routes.Upstreams, "direct": routes.Direct, "direct_display_name": routes.DirectDisplayName}
+			"upstreams": routes.Upstreams, "direct": routes.Direct, "direct_display_name": routes.DirectDisplayName,
+			"hy2_mode": routes.Hy2Mode, "hy2_port": routes.Hy2Port, "links": routes.Links}
 		fmt.Fprintf(&text, "入口 %s:%d/TCP · SNI %s\n%s\n", n.Host, n.Port, n.SNI, routes.description())
 	case "upstream list":
 		data = routes.Upstreams
@@ -47,7 +48,7 @@ func showInventory(path, action string, jsonOutput bool, out io.Writer) error {
 			text.WriteString("没有上游\n")
 		}
 		for _, up := range routes.Upstreams {
-			fmt.Fprintf(&text, "%s · %s:%d · %s\n", up.Name, up.Host, up.Port, up.DisplayName)
+			fmt.Fprintf(&text, "%s · %s:%d · %s · %s\n", up.Name, up.Host, up.Port, up.Protocol, up.DisplayName)
 		}
 	case "tag list":
 		tags := n.tagList()

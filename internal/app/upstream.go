@@ -26,6 +26,8 @@ type upstream struct {
 	Name, Host                 string
 	Port                       int
 	UUID, SNI, Public, ShortID string
+	Auth                       string `json:",omitempty"`
+	Pin                        string `json:",omitempty"`
 }
 
 const (
@@ -64,13 +66,16 @@ func parseUpstream(link string) (upstream, error) {
 	var empty upstream
 	// net/url errors can contain the entire bearer credential.
 	u, err := url.Parse(link)
-	if err != nil || u.Scheme != "vless" || u.User == nil || u.Path != "" || strings.ContainsAny(link, "\r\n") {
-		return empty, errors.New("文件应只包含一条 xrayctl 导出的 VLESS 链接")
+	if err != nil || u.User == nil || strings.ContainsAny(link, "\r\n") || (u.Scheme != "vless" && u.Scheme != "hysteria2" && u.Scheme != "hy2") || (u.Path != "" && (u.Scheme == "vless" || u.Path != "/")) {
+		return empty, errors.New("文件应只包含一条 VLESS 或 Hysteria2 链接")
 	}
 	host, err := address(u.Hostname())
 	port, portErr := strconv.Atoi(u.Port())
 	if err != nil || portErr != nil || port < 1 || port > 65535 {
 		return empty, errors.New("上游地址或端口无效")
+	}
+	if u.Scheme != "vless" {
+		return parseHy2(u, host, port)
 	}
 	id := strings.ToLower(u.User.Username())
 	if _, hasPassword := u.User.Password(); hasPassword || !uuidPattern.MatchString(id) {
@@ -141,7 +146,7 @@ func sortedUpstreams(routes []upstream) ([]upstream, error) {
 			if prev.Name == up.Name {
 				return nil, errors.New("上游名称重复，多个落地请用不同的 名称=路径")
 			}
-			if prev.Host == up.Host && prev.Port == up.Port && prev.UUID == up.UUID {
+			if prev.Host == up.Host && prev.Port == up.Port && prev.UUID == up.UUID && prev.Auth == up.Auth {
 				return nil, errors.New("重复的上游节点")
 			}
 		}
@@ -190,11 +195,12 @@ func (d deployment) failedUpstreams(version string, n node) ([]string, error) {
 		if err == nil {
 			return nil, nil
 		}
-		working := false
+		working := map[string]bool{}
+		failed := map[string]int{}
 		for _, route := range routes {
 			if route.Status == "pass" {
 				if route.Kind == "upstream" {
-					working = true
+					working[route.Protocol] = true
 				}
 				continue
 			}
@@ -204,15 +210,28 @@ func (d deployment) failedUpstreams(version string, n node) ([]string, error) {
 			if route.Kind == "direct" {
 				return nil, errors.New("本机直出验证失败，未清理上游")
 			}
-			failures[route.Name]++
+			failed[route.Name]++
 		}
-		if !working {
-			return nil, errors.New("所有上游均未通过转发验证，已保留全部线路")
+		if !working[vless] || n.Hy2 != nil && !working[hy2] {
+			return nil, errors.New("存在没有可用中转对照的入口，已保留全部线路")
+		}
+		for name, count := range failed {
+			if n.Hy2 != nil && count != 2 {
+				return nil, errors.New("不同入口检测结果不一致，无法确认上游故障，已保留全部线路")
+			}
+			failures[name]++
 		}
 	}
 	var removed []string
 	for _, up := range n.Upstreams {
 		if failures[up.Name] == 2 {
+			if n.Links != nil {
+				// A QUIC forwarding error alone cannot distinguish failed
+				// upstream authentication from an unreachable test target.
+				if up.protocol() == hy2 || d.checkUpstream(context.Background(), up) == nil {
+					return nil, fmt.Errorf("无法区分上游 %s 和目标站点故障，已保留全部线路", up.Name)
+				}
+			}
 			removed = append(removed, up.Name)
 		}
 	}
@@ -283,6 +302,9 @@ func (n node) routeSuffix(name string) string {
 }
 
 func (n node) routeDisplayName(name string) string {
+	if n.Links != nil {
+		return n.linkName(vless, name)
+	}
 	base := n.displayName()
 	if n.InOutLabels {
 		suffix := ""
@@ -323,11 +345,15 @@ func (n node) routeDisplayName(name string) string {
 // Derive the credential from the route key, never from the client-facing label.
 func (n node) entry(name string) node {
 	n.Tag, n.Tags = n.routeDisplayName(name), ""
+	saved := n.Links[linkKey(vless, name)]
+	n.Links, n.Hy2 = nil, nil
 	name = n.routeKey(name)
 	n.Upstreams = nil
 	n.AllowDirect, n.RetiredDefault = false, false
 	n.RouteLabels, n.InOutLabels, n.DirectUsesTag, n.NameSuffix = false, false, false, false
-	if name != defaultRoute {
+	if saved.Auth != "" {
+		n.UUID = saved.Auth
+	} else if name != defaultRoute {
 		mac := hmac.New(sha256.New, []byte(n.Private))
 		mac.Write([]byte("xrayctl/entry/" + name))
 		n.UUID = formatUUID(mac.Sum(nil))
@@ -337,6 +363,17 @@ func (n node) entry(name string) node {
 
 func (n node) checkRoutes() error {
 	for _, up := range n.Upstreams {
+		if up.Auth != "" {
+			if n.Hy2 != nil && (up.Host == n.Host && up.Port == n.Hy2.Port || up.Pin != "" && up.Pin == n.Hy2.Pin) {
+				return errors.New("Hy2 上游不能指向当前入口")
+			}
+			for _, link := range n.Links {
+				if link.Auth == up.Auth {
+					return errors.New("上游不能使用本机入口凭据")
+				}
+			}
+			continue
+		}
 		if up.Host == n.Host && up.Port == n.Port || up.UUID == n.UUID {
 			return errors.New("上游不能指向当前入口")
 		}

@@ -15,16 +15,19 @@ import (
 )
 
 type selection struct {
-	Schema       string `json:"schema"`
-	Port         int    `json:"port"`
-	SNI          string `json:"sni"`
-	Target       string `json:"target"`
-	Zone         string `json:"zone"`
-	OwnRuntime   bool   `json:"managed_runtime"`
-	OwnPermanent bool   `json:"managed_permanent"`
-	Revision     string `json:"revision,omitempty"`
-	Previous     string `json:"previous,omitempty"`
-	CoreVersion  string `json:"core_version,omitempty"`
+	Schema          string `json:"schema"`
+	Port            int    `json:"port"`
+	SNI             string `json:"sni"`
+	Target          string `json:"target"`
+	Zone            string `json:"zone"`
+	OwnRuntime      bool   `json:"managed_runtime"`
+	OwnPermanent    bool   `json:"managed_permanent"`
+	UDPPort         int    `json:"udp_port,omitempty"`
+	OwnUDPRuntime   bool   `json:"managed_udp_runtime,omitempty"`
+	OwnUDPPermanent bool   `json:"managed_udp_permanent,omitempty"`
+	Revision        string `json:"revision,omitempty"`
+	Previous        string `json:"previous,omitempty"`
+	CoreVersion     string `json:"core_version,omitempty"`
 }
 
 const schema = "xrayctl/selection/v1"
@@ -71,6 +74,9 @@ func load(path string) (selection, error) {
 }
 
 func (s selection) valid() bool {
+	if s.UDPPort < 0 || s.UDPPort > 65535 || s.UDPPort != 0 && s.Revision == "" || s.UDPPort == 0 && (s.OwnUDPRuntime || s.OwnUDPPermanent) {
+		return false
+	}
 	if s.CoreVersion != "" && (s.Revision == "" || !versionNumber.MatchString(s.CoreVersion)) {
 		return false
 	}

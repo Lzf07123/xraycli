@@ -42,11 +42,15 @@ type node struct {
 	// direct access when direct service is later toggled back on.
 	RetiredDefault bool `json:",omitempty"`
 	// Older revisions must still reproduce their original uri.txt byte for byte.
-	RouteLabels   bool `json:",omitempty"`
-	MLKEMHint     bool `json:",omitempty"`
-	InOutLabels   bool `json:",omitempty"`
-	DirectUsesTag bool `json:",omitempty"`
-	NameSuffix    bool `json:",omitempty"`
+	RouteLabels   bool                    `json:",omitempty"`
+	MLKEMHint     bool                    `json:",omitempty"`
+	InOutLabels   bool                    `json:",omitempty"`
+	DirectUsesTag bool                    `json:",omitempty"`
+	NameSuffix    bool                    `json:",omitempty"`
+	Hy2           *hy2Listener            `json:",omitempty"`
+	Links         map[string]linkIdentity `json:",omitempty"`
+	// A verification client may dial an upstream directly, without the local entry.
+	remote *upstream
 }
 
 func (n *node) useCurrentLinkFormat() {
@@ -171,6 +175,9 @@ func stream(settings object) object {
 }
 
 func (up upstream) outbound() object {
+	if up.Auth != "" {
+		return up.hy2Outbound()
+	}
 	return object{
 		"protocol": "vless", "settings": object{"address": up.Host, "port": up.Port, "id": up.UUID, "flow": flow, "encryption": "none"},
 		"streamSettings": stream(object{"serverName": up.SNI, "password": up.Public, "shortId": up.ShortID, "fingerprint": "chrome"}),
@@ -178,6 +185,9 @@ func (up upstream) outbound() object {
 }
 
 func (n node) link(public string) string {
+	if n.remote != nil {
+		return n.remote.hy2Link(n.displayName())
+	}
 	params := url.Values{"security": {"reality"}, "encryption": {"none"}, "type": {"tcp"}, "flow": {flow}, "sni": {n.SNI}, "fp": {"chrome"}, "pbk": {public}, "sid": {n.ShortID}}
 	if n.MLKEMHint {
 		params.Set(mlkemParam, "true")
@@ -215,13 +225,18 @@ const universalScript = `function operator(proxies, targetPlatform) {
 }
 `
 
-func (n node) subStoreSource(format string) ([]byte, error) {
+func (n node) subStoreSource(format string, paths []route) ([]byte, error) {
 	public, err := n.publicKey()
 	if err != nil {
 		return nil, err
 	}
 	var proxies []object
 	add := func(c node) {
+		if c.remote != nil {
+			proxies = append(proxies, object{"name": c.displayName(), "type": "hysteria2", "server": c.Host, "port": c.Port,
+				"password": c.remote.Auth, "sni": c.remote.SNI, "alpn": []string{"h3"}, "skip-cert-verify": false, "udp": true})
+			return
+		}
 		proxy := object{
 			"name": c.displayName(), "type": "vless", "server": c.Host, "port": c.Port,
 			"uuid": c.UUID, "flow": flow, "network": "tcp", "udp": true, "packet-encoding": "xudp",
@@ -240,11 +255,8 @@ func (n node) subStoreSource(format string) ([]byte, error) {
 		shadowrocket["reality-opts"] = object{"public-key": public, "short-id": c.ShortID}
 		proxies = append(proxies, proxy, shadowrocket)
 	}
-	for _, up := range n.Upstreams {
-		add(n.entry(up.Name))
-	}
-	if len(n.Upstreams) == 0 || n.AllowDirect {
-		add(n.entry(directRoute))
+	for _, p := range paths {
+		add(n.clientEntry(p))
 	}
 	if format != "substore" {
 		var out bytes.Buffer
@@ -266,55 +278,62 @@ func (n node) render() (bundle, error) {
 	}
 	log := object{"loglevel": "warning", "access": "none"}
 	server := object{"log": log}
-	var users, outbounds []object
-	var links strings.Builder
-	entry := n
-	if len(n.Upstreams) == 0 {
+	var users, hyUsers, outbounds, rules []object
+	if err := n.checkRoutes(); err != nil {
+		return bundle{}, err
+	}
+	if len(n.Upstreams) == 0 && n.Hy2 == nil {
 		users = []object{{"id": n.UUID, "flow": flow}}
 		outbounds = []object{{"protocol": "freedom"}}
-		links.WriteString(n.entry(directRoute).link(public))
 	} else {
-		if err := n.checkRoutes(); err != nil {
-			return bundle{}, err
-		}
-		// The first outbound handles unmatched traffic. Never let it select
-		// another user's exit or the local network.
+		// An unmatched user must never fall through to any authorized exit.
 		outbounds = []object{{"protocol": "blackhole"}}
-		var rules []object
-		addRoute := func(c node, tag string, outbound object) {
+		addRoute := func(name, tag string, outbound object) {
 			email := tag + "@xrayctl.local"
-			users = append(users, object{"id": c.UUID, "flow": flow, "email": email})
+			users = append(users, object{"id": n.entry(name).UUID, "flow": flow, "email": email})
+			emails := []string{email}
+			if n.Hy2 != nil {
+				hyEmail := "hy2-" + email
+				hyUsers = append(hyUsers, object{"auth": n.Links[linkKey(hy2, name)].Auth, "email": hyEmail})
+				emails = append(emails, hyEmail)
+			}
 			outbound["tag"] = tag
 			outbounds = append(outbounds, outbound)
-			rules = append(rules, object{"user": []string{email}, "outboundTag": tag})
-			links.WriteString(c.link(public))
+			rules = append(rules, object{"user": emails, "outboundTag": tag})
 		}
 		for i, up := range n.Upstreams {
 			if up.Public == public {
 				return bundle{}, errors.New("上游使用了当前入口的 REALITY 公钥")
 			}
-			c := n.entry(up.Name)
-			if i == 0 {
-				entry = c
-			}
-			addRoute(c, "exit-"+strconv.Itoa(i+1), up.outbound())
+			addRoute(up.Name, "exit-"+strconv.Itoa(i+1), up.outbound())
 		}
-		if n.AllowDirect {
-			addRoute(n.entry(directRoute), "direct", object{"protocol": "freedom"})
+		if n.directMode() != directOff {
+			addRoute(directRoute, "direct", object{"protocol": "freedom"})
 		}
 		server["routing"] = object{"rules": rules}
 	}
 	server["outbounds"] = outbounds
-	server["inbounds"] = []object{{
+	inbounds := []object{{
 		"listen": "0.0.0.0", "port": n.Port, "protocol": "vless",
 		"settings":       object{"users": users, "decryption": "none"},
 		"streamSettings": stream(object{"target": n.SNI + ":443", "serverNames": []string{n.SNI}, "privateKey": n.Private, "shortIds": []string{n.ShortID}}),
 	}}
-	remote := upstream{Host: entry.Host, Port: entry.Port, UUID: entry.UUID, SNI: entry.SNI, Public: public, ShortID: entry.ShortID}
-	client := object{"log": log, "inbounds": []object{{
-		"listen": "127.0.0.1", "port": 10808, "protocol": "socks", "settings": object{"udp": true},
-	}}, "outbounds": []object{remote.outbound()}}
-	b := bundle{asJSON(server), asJSON(client), []byte(links.String())}
+	if n.Hy2 != nil {
+		inbounds = append(inbounds, n.Hy2.inbound(hyUsers))
+	}
+	server["inbounds"] = inbounds
+	var links strings.Builder
+	paths := n.paths()
+	first := paths[0]
+	for _, p := range paths {
+		if !p.emergency() {
+			if links.Len() == 0 {
+				first = p
+			}
+			links.WriteString(n.clientEntry(p).link(public))
+		}
+	}
+	b := bundle{asJSON(server), n.clientEntry(first).clientConfig(public), []byte(links.String())}
 	if len(b.uri) > maxStateFileSize || len(b.server) > maxStateFileSize || len(asJSON(n)) > maxStateFileSize {
 		return bundle{}, errors.New("修订文件超过 64 KiB，请减少标签或上游数量")
 	}
@@ -384,8 +403,8 @@ func revisionDir(dir, id string, create bool) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if !info.IsDir() {
-			return "", fmt.Errorf("修订路径不是普通目录 %s", path)
+		if !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+			return "", fmt.Errorf("修订路径必须是仅所有者可访问的目录 %s", path)
 		}
 	}
 	return path, nil

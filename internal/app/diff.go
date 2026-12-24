@@ -19,13 +19,14 @@ type configChange struct {
 }
 
 type diffEndpoint struct {
-	Host string `json:"host"`
-	Port int    `json:"port"`
-	SNI  string `json:"sni"`
+	Protocol string `json:"protocol"`
+	Host     string `json:"host"`
+	Port     int    `json:"port"`
+	SNI      string `json:"sni"`
 }
 
 func (e diffEndpoint) String() string {
-	return fmt.Sprintf("%s:%d (SNI %s)", e.Host, e.Port, e.SNI)
+	return fmt.Sprintf("%s %s:%d (SNI %s)", e.Protocol, e.Host, e.Port, e.SNI)
 }
 
 type revisionDiff struct {
@@ -114,6 +115,21 @@ func compareRevisions(a, b node) (revisionDiff, error) {
 	if a.SNI != b.SNI {
 		add("sni", a.SNI, b.SNI)
 	}
+	if a.Hy2.mode() != b.Hy2.mode() || a.udpPort() != b.udpPort() || a.Hy2 != nil && b.Hy2 != nil && *a.Hy2 != *b.Hy2 {
+		info := func(n node) string {
+			if n.Hy2 == nil {
+				return "off"
+			}
+			return fmt.Sprintf("%s %d/UDP %s %s", n.Hy2.mode(), n.Hy2.Port, n.Hy2.SNI, n.Hy2.Pin)
+		}
+		add("hy2", info(a), info(b))
+	}
+	if a.Links != nil || b.Links != nil {
+		if changes := changedLinks(a, b); len(changes) > 0 {
+			d.ClientChanged = true
+			add("links", nil, changes)
+		}
+	}
 	if a.Zone != b.Zone {
 		add("zone", a.Zone, b.Zone)
 	}
@@ -152,14 +168,14 @@ func compareRevisions(a, b node) (revisionDiff, error) {
 		if u.Name == "" {
 			return nil
 		}
-		return diffEndpoint{u.Host, u.Port, u.SNI}
+		return diffEndpoint{u.protocol(), u.Host, u.Port, u.SNI}
 	}
 	for _, prev := range a.Upstreams {
 		next, exists := byName[prev.Name]
 		if prev != next {
 			d.Changes = append(d.Changes, configChange{
 				Field: "upstream", Name: prev.Name, Before: endpoint(prev), After: endpoint(next),
-				CredentialsChanged: exists && (prev.UUID != next.UUID || prev.Public != next.Public || prev.ShortID != next.ShortID),
+				CredentialsChanged: exists && (prev.UUID != next.UUID || prev.Public != next.Public || prev.ShortID != next.ShortID || prev.Auth != next.Auth || prev.Pin != next.Pin),
 			})
 		}
 	}
@@ -178,7 +194,7 @@ func (d revisionDiff) writeText(out io.Writer) error {
 		_, err := io.WriteString(out, b.String()+"配置无变化\n")
 		return err
 	}
-	labels := map[string]string{"host": "入口地址", "port": "端口", "sni": "SNI", "zone": "区域", "tags": "标签",
+	labels := map[string]string{"hy2": "Hy2 入口", "links": "客户端链接", "host": "入口地址", "port": "端口", "sni": "SNI", "zone": "区域", "tags": "标签",
 		"direct": "直出模式", "retired_default": "保留已停用的默认身份", "mlkem_hint": "握手提示", "display_names": "显示名", "upstream": "上游"}
 	for _, c := range d.Changes {
 		label := labels[c.Field]

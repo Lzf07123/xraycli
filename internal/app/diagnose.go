@@ -21,6 +21,7 @@ type diagnosis struct {
 	Revision string            `json:"revision,omitempty"`
 	Version  string            `json:"version,omitempty"`
 	Port     int               `json:"port,omitempty"`
+	UDPPort  int               `json:"hy2_port,omitempty"`
 	Zone     string            `json:"zone,omitempty"`
 	Checks   []diagnosticCheck `json:"checks"`
 	SNI      *sniResult        `json:"sni,omitempty"`
@@ -68,7 +69,8 @@ func (d deployment) inspectCurrent(path string, full bool) (diagnosis, error) {
 	dir := filepath.Dir(path)
 	state, filesErr := d.service.checkFiles(dir, s)
 	r.check("files", filesErr == nil, "托管单元与服务端配置", "检查 systemd 单元和 server.json 是否与修订一致")
-	listening := false
+	r.UDPPort = s.UDPPort
+	listening, udpListening := false, false
 	err = filesErr
 	if filesErr == nil {
 		listening = state.active && d.service.owns(state.pid, s.Port)
@@ -76,15 +78,22 @@ func (d deployment) inspectCurrent(path string, full bool) (diagnosis, error) {
 		r.check("enabled", state.enabled, "开机启动", "检查 systemctl is-enabled "+unitName)
 		r.check("listening", listening, "主进程监听入口端口", "核对服务主进程和端口占用")
 		err = state.healthError(s.Port, listening)
+		if s.UDPPort != 0 {
+			udpListening = state.active && d.service.ownsUDP(state.pid, s.UDPPort)
+			r.check("hy2_listening", udpListening, fmt.Sprintf("主进程监听 %d/UDP", s.UDPPort), "核对 UDP 端口占用")
+			if !udpListening {
+				err = errors.Join(err, errors.New("未确认 Hy2 入口监听"))
+			}
+		}
 	} else {
 		r.skip("service", "无法确认托管服务，跳过运行状态和监听检查")
 	}
-	if !full && err != nil {
+	if !full && err != nil && !udpListening && !listening {
 		r.skip("routes", "服务检查未通过，未验证线路")
 		return r, err
 	}
 	if full {
-		fw, fwErr := d.fw.inspect(s.Zone, s.Port)
+		fw, fwErr := d.fw.inspect(s.Zone, s.Port, false)
 		if fwErr != nil {
 			r.check("firewall", false, "firewalld 查询", "检查 firewall-cmd --state 和区域设置")
 		} else {
@@ -92,6 +101,17 @@ func (d deployment) inspectCurrent(path string, full bool) (diagnosis, error) {
 			r.check("runtime", fw.runtime, "运行时端口规则", "检查当前放行规则")
 			r.check("permanent", fw.permanent, "永久端口规则", "检查持久化放行规则")
 			fwErr = fw.check(s.Zone)
+		}
+		if s.UDPPort != 0 {
+			udp, udpErr := d.fw.inspect(s.Zone, s.UDPPort, true)
+			if udpErr != nil {
+				r.check("hy2_firewall", false, "Hy2 防火墙查询", "检查 firewalld")
+			} else {
+				r.check("hy2_runtime", udp.runtime, "UDP 运行时端口规则", "检查当前放行规则")
+				r.check("hy2_permanent", udp.permanent, "UDP 永久端口规则", "检查持久化放行规则")
+				udpErr = udp.check(s.Zone)
+			}
+			fwErr = errors.Join(fwErr, udpErr)
 		}
 		revErr := verifyRevision(dir, s.Revision, false)
 		r.check("revision", revErr == nil, "当前修订完整性", "检查 history 和修订目录")
@@ -103,10 +123,19 @@ func (d deployment) inspectCurrent(path string, full bool) (diagnosis, error) {
 		}
 	}
 	n, readErr := readNode(dir, s.Revision)
-	if readErr != nil || n.Port != s.Port || n.SNI != s.SNI || n.Zone != s.Zone {
+	if readErr != nil || n.Port != s.Port || n.udpPort() != s.UDPPort || n.SNI != s.SNI || n.Zone != s.Zone {
 		r.check("selection", false, "当前修订", "请核对修订和选参文件")
 		r.skip("routes", "无法确认当前修订，未验证线路")
 		return r, errors.Join(err, readErr, errors.New("无法确认当前修订与选参状态一致"))
+	}
+	if n.Hy2 != nil {
+		expiry, certErr := n.Hy2.checkCertificate()
+		label := fmt.Sprintf("Hy2 证书到期 %s", expiry.UTC().Format(time.RFC3339))
+		r.check("hy2_certificate", certErr == nil, label, "检查证书、私钥、有效期和信任配置")
+		err = errors.Join(err, certErr)
+		if certErr != nil {
+			udpListening = false
+		}
 	}
 	if full {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -118,13 +147,13 @@ func (d deployment) inspectCurrent(path string, full bool) (diagnosis, error) {
 			err = errors.Join(err, errors.New("目标站点检查失败"))
 		}
 	}
-	if !listening {
+	if !listening && !udpListening {
 		r.skip("routes", "无法确认主进程监听，未验证线路")
 		return r, err
 	}
 	var routeErr error
-	r.Routes, routeErr = d.verifyRoutes(s.version(), n, false)
-	r.check("routes", routeErr == nil, "本机 REALITY 转发", "检查核心文件、DNS 和未通过的线路")
+	r.Routes, routeErr = d.verifyAvailable(s.version(), n, false, listening, udpListening)
+	r.check("routes", routeErr == nil, "本机线路转发", "检查核心文件、DNS 和未通过的线路")
 	err = errors.Join(err, routeErr)
 	return r, err
 }
@@ -148,10 +177,13 @@ func (r diagnosis) write(out io.Writer, jsonOutput bool, checkErr error) error {
 				fmt.Fprintf(&b, "  %s · 握手 %d/%d\n", r.SNI.Name, r.SNI.Passed, r.SNI.Samples)
 			}
 		}
-		reasons := map[string]string{"preparation_failed": " · 核心校验或目标解析失败", "timeout": " · 验证超时",
+		reasons := map[string]string{"target_certificate": " · 目标站点证书验证失败", "entry_unavailable": " · 入口监听或信任未确认", "preparation_failed": " · 核心校验或目标解析失败", "timeout": " · 验证超时",
 			"batch_timeout": " · 总验证时间已用尽", "verification_failed": " · 转发验证失败"}
 		for _, route := range r.Routes {
 			fmt.Fprintf(&b, "  [%s] %s%s\n", labels[route.Status], route.label(), reasons[route.Reason])
+			if route.Protocol == hy2 || route.Exit == hy2 {
+				fmt.Fprintln(&b, "   ", route.stages())
+			}
 		}
 		b.WriteString("公网入口和出口 IP 未验证\n")
 		_, err = io.WriteString(out, b.String())

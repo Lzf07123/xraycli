@@ -6,12 +6,14 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"time"
 
 	"xrayctl/internal/core"
 )
 
 // Only project public connection settings. A node or bundle includes secrets.
 type routeEndpoint struct {
+	Protocol    string `json:"protocol"`
 	Name        string `json:"name"`
 	Host        string `json:"host"`
 	Port        int    `json:"port"`
@@ -20,24 +22,89 @@ type routeEndpoint struct {
 
 type publicRoutes []routeEndpoint
 
+type publicLink struct {
+	Protocol    string `json:"protocol"`
+	Port        int    `json:"port"`
+	Upstream    string `json:"upstream,omitempty"`
+	Exit        string `json:"exit_protocol"`
+	ExitPort    int    `json:"exit_port,omitempty"`
+	Emergency   bool   `json:"emergency"`
+	DisplayName string `json:"display_name"`
+}
+
 type routeSummary struct {
+	Hy2Mode           string       `json:"hy2_mode"`
+	Hy2Port           int          `json:"hy2_port,omitempty"`
+	Hy2SNI            string       `json:"hy2_sni,omitempty"`
+	Trust             string       `json:"hy2_trust,omitempty"`
+	Pin               string       `json:"hy2_pin_sha256,omitempty"`
+	Expires           string       `json:"hy2_expires,omitempty"`
+	Links             []publicLink `json:"links,omitempty"`
 	Upstreams         publicRoutes `json:"upstreams"`
 	Direct            string       `json:"direct,omitempty"`
 	DirectDisplayName string       `json:"direct_display_name,omitempty"`
 }
 
 func (n node) routeSummary() routeSummary {
-	routes := routeSummary{Upstreams: make(publicRoutes, 0, len(n.Upstreams)), Direct: n.directMode()}
+	routes := routeSummary{Hy2Mode: n.Hy2.mode(), Hy2Port: n.udpPort(), Upstreams: make(publicRoutes, 0, len(n.Upstreams)), Direct: n.directMode()}
 	for _, up := range n.Upstreams {
-		routes.Upstreams = append(routes.Upstreams, routeEndpoint{up.Name, up.Host, up.Port, n.routeDisplayName(up.Name)})
+		routes.Upstreams = append(routes.Upstreams, routeEndpoint{up.protocol(), up.Name, up.Host, up.Port, n.routeDisplayName(up.Name)})
 	}
 	if n.AllowDirect || len(n.Upstreams) == 0 {
 		routes.DirectDisplayName = n.routeDisplayName(directRoute)
+	}
+	if h := n.Hy2; h != nil {
+		routes.Hy2SNI, routes.Trust, routes.Pin = h.SNI, "ca", h.Pin
+		if h.Pin != "" || h.Cert == "" {
+			routes.Trust = "pinSHA256"
+		}
+		if h.Cert == "" {
+			routes.Expires = "待生成"
+		} else if expiry, _ := h.checkCertificate(); !expiry.IsZero() {
+			routes.Expires = expiry.UTC().Format(time.RFC3339)
+		}
+	}
+	if n.Links != nil {
+		for _, p := range n.paths() {
+			link := publicLink{Protocol: p.protocol, Port: n.Port, Exit: p.exit, Emergency: p.emergency(), DisplayName: n.linkName(p.protocol, p.name)}
+			if p.protocol == hy2 {
+				link.Port = n.udpPort()
+			}
+			for _, up := range n.Upstreams {
+				if up.Name == p.name {
+					link.Upstream, link.ExitPort = up.Name, up.Port
+					break
+				}
+			}
+			routes.Links = append(routes.Links, link)
+		}
 	}
 	return routes
 }
 
 func (routes routeSummary) description() string {
+	if len(routes.Links) != 0 {
+		var lines []string
+		if routes.Hy2Port != 0 {
+			lines = append(lines, fmt.Sprintf("Hy2 · %d/UDP · %s · SNI %s · %s · 到期 %s", routes.Hy2Port, routes.Hy2Mode, routes.Hy2SNI, routes.Trust, routes.Expires))
+			if routes.Pin != "" {
+				lines = append(lines, "SHA-256 · "+routes.Pin)
+			}
+		} else {
+			lines = append(lines, "Hy2 入口已关闭")
+		}
+		for _, link := range routes.Links {
+			group, exit := "日常", "本机直出"
+			if link.Emergency {
+				group = "应急"
+			}
+			if link.Upstream != "" {
+				exit = fmt.Sprintf("%s %s:%d", link.Upstream, link.Exit, link.ExitPort)
+			}
+			lines = append(lines, fmt.Sprintf("%s · %s:%d → %s · %s", group, link.Protocol, link.Port, exit, link.DisplayName))
+		}
+		return strings.Join(lines, "\n")
+	}
 	if len(routes.Upstreams) == 0 {
 		return "出站 · 直连 · 节点名称 " + routes.DirectDisplayName
 	}
@@ -78,13 +145,18 @@ type planEndpoint struct {
 }
 
 type planRule struct {
-	Action string `json:"action"`
-	Layer  string `json:"layer"`
-	Zone   string `json:"zone"`
-	Port   int    `json:"port"`
+	Protocol string `json:"protocol"`
+	Action   string `json:"action"`
+	Layer    string `json:"layer"`
+	Zone     string `json:"zone"`
+	Port     int    `json:"port"`
 }
 
+const pinChangeWarning = "证书信任将变化，所有引用此入口的客户端和中转服务器均须更新信任信息并复测。"
+
 type deploymentPlan struct {
+	LinkChanges     []string      `json:"link_changes,omitempty"`
+	PinChanged      bool          `json:"hy2_pin_changed,omitempty"`
 	Before          *planEndpoint `json:"before"`
 	After           planEndpoint  `json:"after"`
 	Changed         bool          `json:"changed"`
@@ -105,6 +177,10 @@ func writePlan(out io.Writer, jsonOutput bool, prior serviceState, old selection
 		Service:         "start", Enable: !prior.enabled, ClientChanged: true,
 		Firewall: make([]planRule, 0, len(changes)),
 	}
+	if next.Links != nil || current.Links != nil {
+		p.LinkChanges = changedLinks(current, next)
+		p.PinChanged = current.Hy2 != nil && next.Hy2 != nil && (current.Hy2.Pin != next.Hy2.Pin || next.Hy2.Cert == "")
+	}
 	if old.Port != 0 {
 		p.Before = &planEndpoint{Host: current.Host, Port: old.Port, SNI: old.SNI, Zone: old.Zone, Version: old.version()}
 	}
@@ -113,7 +189,9 @@ func writePlan(out io.Writer, jsonOutput bool, prior serviceState, old selection
 		p.Before.Tag = current.displayName()
 		p.Before.MLKEMHint = current.MLKEMHint
 		p.Before.Revision = old.Revision
-		p.After.Revision = next.id()
+		if !next.pendingLinks() {
+			p.After.Revision = next.id()
+		}
 		before, err := current.render()
 		if err != nil {
 			return err
@@ -123,7 +201,7 @@ func writePlan(out io.Writer, jsonOutput bool, prior serviceState, old selection
 			return err
 		}
 		p.UpgradeCore = old.version() != core.Version
-		p.ClientChanged = !bytes.Equal(before.uri, after.uri)
+		p.ClientChanged = !bytes.Equal(before.uri, after.uri) || len(p.LinkChanges) > 0
 		if prior.active {
 			p.Service = "keep"
 			if p.OverwriteServer || p.UpgradeCore || !bytes.Equal(before.server, after.server) {
@@ -133,7 +211,7 @@ func writePlan(out io.Writer, jsonOutput bool, prior serviceState, old selection
 	}
 	p.Changed = p.Service != "keep" || p.Enable || old.Revision != p.After.Revision || len(changes) > 0
 	for _, c := range changes {
-		r := planRule{"remove", "runtime", c.Rule.Zone, c.Rule.Port}
+		r := planRule{c.Rule.protocol(), "remove", "runtime", c.Rule.Zone, c.Rule.Port}
 		if c.On {
 			r.Action = "add"
 		}
@@ -186,7 +264,15 @@ func (p deploymentPlan) text() string {
 	if p.Enable {
 		b.WriteString("，启用开机启动")
 	}
-	if p.ClientChanged && p.Before != nil && p.Before.Version != "" &&
+	if len(p.LinkChanges) > 0 {
+		b.WriteString(" · 请更新以下客户端链接\n")
+		for _, entry := range p.LinkChanges {
+			fmt.Fprintln(&b, entry)
+		}
+		if p.PinChanged {
+			b.WriteString(pinChangeWarning + "\n")
+		}
+	} else if p.ClientChanged && p.Before != nil && p.Before.Version != "" &&
 		(p.Before.Direct != p.After.Direct || !slices.Equal(p.Before.Upstreams.names(), p.After.Upstreams.names())) {
 		b.WriteString(" · 线路列表变更，已移除线路的链接将失效，请更新客户端\n")
 	} else if p.ClientChanged && p.Before != nil && p.Before.Revision != "" && p.Before.MLKEMHint != p.After.MLKEMHint {
@@ -209,7 +295,54 @@ func (p deploymentPlan) text() string {
 		if r.Layer == "permanent" {
 			layer = "永久"
 		}
-		fmt.Fprintf(&b, "防火墙 · %s%s规则 · %s %d/TCP\n", op, layer, r.Zone, r.Port)
+		fmt.Fprintf(&b, "防火墙 · %s%s规则 · %s %d/%s\n", op, layer, r.Zone, r.Port, strings.ToUpper(r.Protocol))
 	}
 	return b.String()
+}
+
+func (n node) pendingLinks() bool {
+	if n.Hy2 != nil && n.Hy2.Cert == "" {
+		return true
+	}
+	for _, p := range n.paths() {
+		link := n.Links[linkKey(p.protocol, p.name)]
+		if n.Links != nil && (link.Suffix == "" || p.emergency() && link.Auth == "") {
+			return true
+		}
+	}
+	return false
+}
+
+// Compare the effective client parameters, then expose only public labels.
+func changedLinks(before, after node) []string {
+	var changes []string
+	old := map[string]node{}
+	if before.UUID != "" {
+		for _, p := range before.paths() {
+			old[linkKey(p.protocol, p.name)] = before.clientEntry(p)
+		}
+	}
+	for _, p := range after.paths() {
+		key := linkKey(p.protocol, p.name)
+		prev, ok := old[key]
+		next := after.clientEntry(p)
+		switch {
+		case !ok:
+			changes = append(changes, "新增 · "+next.displayName())
+		case prev.link("") != next.link(""):
+			action := "重新导入"
+			pendingAuth := p.emergency() && after.Links[key].Auth == ""
+			if !pendingAuth && strings.SplitN(prev.link(""), "#", 2)[0] == strings.SplitN(next.link(""), "#", 2)[0] {
+				action = "仅改名"
+			}
+			changes = append(changes, action+" · "+next.displayName())
+		}
+		delete(old, key)
+	}
+	for _, p := range before.paths() {
+		if c, ok := old[linkKey(p.protocol, p.name)]; ok {
+			changes = append(changes, "停用 · "+c.displayName())
+		}
+	}
+	return changes
 }

@@ -227,8 +227,10 @@ func runLocalNode(t *testing.T, exe string, b bundle, port int, dst netip.AddrPo
 	if err := json.Unmarshal(b.server, &server); err != nil {
 		t.Fatal(err)
 	}
+	for _, v := range server["inbounds"].([]any) {
+		v.(object)["listen"] = "127.0.0.1"
+	}
 	in := server["inbounds"].([]any)[0].(object)
-	in["listen"] = "127.0.0.1"
 	in["streamSettings"].(object)["realitySettings"].(object)["target"] = dst.String()
 	for _, item := range server["outbounds"].([]any) {
 		out := item.(object)
@@ -370,6 +372,114 @@ func TestRealXray(t *testing.T) {
 					t.Fatalf("route %d reached the other exit's target", i)
 				}
 			}
+			t.Run("Hysteria2", func(t *testing.T) {
+				direct := httptest.NewUnstartedServer(endpoint.Config.Handler)
+				direct.EnableHTTP2 = true
+				direct.Config.ErrorLog = log.New(io.Discard, "", 0)
+				direct.StartTLS()
+				defer direct.Close()
+				roots.AddCert(direct.Certificate())
+				local := direct.Listener.Addr().(*net.TCPAddr).AddrPort()
+				landing := testNode(t)
+				landing.Host, landing.SNI, landing.Port = "exit.example.com", n.SNI, tcpPort(t)
+				if err := landing.configureHy2(request{hy2: true}); err != nil {
+					t.Fatal(err)
+				}
+				if err := landing.prepareLinks(request{}); err != nil {
+					t.Fatal(err)
+				}
+				b, err := landing.render()
+				if err != nil {
+					t.Fatal(err)
+				}
+				runLocalNode(t, exe, b, landing.Port, targets[1])
+				uri := landing.clientEntry(route{hy2, directRoute, "direct"}).link("")
+				up, err := parseUpstream(strings.TrimSpace(uri))
+				if err != nil {
+					t.Fatal(err)
+				}
+				up.Host, up.Name = n.Host, "TW-H"
+				mixed := relay
+				mixed.Upstreams = []upstream{relay.Upstreams[0], up}
+				mixed.Upstreams[0].Name = "TW-V"
+				mixed.Tags, mixed.AllowDirect = "HK", true
+				for _, mode := range []string{"same", strconv.Itoa(tcpPort(t))} {
+					t.Run(mode, func(t *testing.T) {
+						mixed.Port = tcpPort(t)
+						if err := mixed.configureHy2(request{hy2Port: mode}); err != nil {
+							t.Fatal(err)
+						}
+						if err := mixed.prepareLinks(request{}); err != nil {
+							t.Fatal(err)
+						}
+						b, err := mixed.render()
+						if err != nil {
+							t.Fatal(err)
+						}
+						if err := verifyConfigs(exe, b); err != nil {
+							t.Fatal(err)
+						}
+						runLocalNode(t, exe, b, mixed.Port, local)
+						test := func(client node, target netip.AddrPort) error {
+							ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+							defer cancel()
+							return verifyTransport(ctx, exe, client, target, roots)
+						}
+						if err := test(node{SNI: n.SNI, remote: &up}, targets[1]); err != nil {
+							t.Fatal("Hy2 preflight", err)
+						}
+						for _, p := range mixed.paths() {
+							want := map[string]netip.AddrPort{"TW-V": targets[0], "TW-H": targets[1], directRoute: local}[p.name]
+							client := mixed.clientEntry(p)
+							if err := test(client, want); err != nil {
+								t.Fatal("route", p, err)
+							}
+							if p.name != directRoute && test(client, local) == nil {
+								t.Fatal("unauthorized direct exit", p)
+							}
+						}
+						bad := mixed.clientEntry(route{hy2, directRoute, "direct"})
+						bad.remote.Pin = strings.Repeat("0", 64)
+						if test(bad, local) == nil {
+							t.Fatal("wrong certificate pin accepted")
+						}
+						bad = mixed.clientEntry(route{hy2, directRoute, "direct"})
+						bad.remote.Auth += "invalid"
+						if test(bad, local) == nil {
+							t.Fatal("unknown Hy2 password accepted")
+						}
+
+						// An unavailable VLESS exit must not grant a direct
+						// path through either entry or affect the Hy2 exit.
+						failed := mixed
+						failed.Upstreams = append([]upstream(nil), mixed.Upstreams...)
+						failed.Port = tcpPort(t)
+						failed.Upstreams[0].Port = tcpPort(t)
+						failedMode := mode
+						if mode != "same" {
+							failedMode = strconv.Itoa(tcpPort(t))
+						}
+						if err := failed.configureHy2(request{hy2Port: failedMode}); err != nil {
+							t.Fatal(err)
+						}
+						cfg, err := failed.render()
+						if err != nil {
+							t.Fatal(err)
+						}
+						runLocalNode(t, exe, cfg, failed.Port, local)
+						for _, p := range failed.paths() {
+							want := local
+							if p.exit == hy2 {
+								want = targets[1]
+							}
+							err := test(failed.clientEntry(p), want)
+							if p.exit == vless && err == nil || p.exit != vless && err != nil {
+								t.Fatal("exit isolation", p, err)
+							}
+						}
+					})
+				}
+			})
 			t.Run("direct", func(t *testing.T) {
 				// Only the second exit can reach other. The direct route can
 				// reach dst, even while the first upstream is unavailable.

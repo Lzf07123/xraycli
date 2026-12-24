@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -18,12 +19,13 @@ import (
 	"xrayctl/internal/probe"
 )
 
-const help = "xrayctl v1.4 · RHEL 系 VLESS + REALITY + Vision\n" +
+const help = "xrayctl v1.5 · RHEL 系 VLESS + REALITY + Vision 与可选 Hysteria2\n" +
 	"  up --host 节点地址 --sni-file domains.txt     按需启动 firewalld，部署节点并生成链接\n" +
 	"  up --host 节点地址 --auto-sni                 从授权资产优选，提交前验证本机 REALITY 连接\n" +
 	"  up --tag 标签                                 追加入口标签，直出时出口沿用该标签，传空字符串清空\n" +
 	"  up --upstream-file [名称=]文件                设置中转，重复传入全部落地，--clear-upstream 恢复直连\n" +
 	"  up --allow-direct | --no-direct               中转时启用或停用本机直出线路\n" +
+	"  up --hy2 [--hy2-port same|端口] | --no-hy2   启用或关闭应急 UDP 入口，省略保留原设置\n" +
 	"  up --force                                    覆盖与修订不一致的托管 server.json，可用 plan --force 预览\n" +
 	"  list [--json]                                 列出本机入口的全部可导出线路，不显示凭据\n" +
 	"  upstream list | add | update | remove         按名称管理单个上游，用 upstream -h 查看参数\n" +
@@ -33,11 +35,11 @@ const help = "xrayctl v1.4 · RHEL 系 VLESS + REALITY + Vision\n" +
 	"  diff [--from 编号] [--to 编号] [--json]       比较本节点修订，默认从上一修订到当前修订\n" +
 	"  doctor [--json]                               一次检查修订、服务、监听、防火墙、SNI 和各条线路\n" +
 	"  sni list | best | check                       列出候选、推荐站点或检查当前 SNI，后两项支持 --json\n" +
-	"  verify [--json]                               验证 REALITY 和目标 TLS 握手，汇总各条线路结果\n" +
+	"  verify [--json]                               验证各入口和目标 TLS 握手，汇总各条线路结果\n" +
 	"  plan [--json]                                 预览配置、服务与规则变更\n" +
 	"  up --upgrade-core                             迁移到内置核心版本\n" +
 	"  status [--json=false]                          检查服务、活动区域与防火墙规则\n" +
-	"  export [--direct | --upstream 名称]           导出入口凭据，支持 --format uri|stash|shadowrocket|substore|substore-jsonl|universal|json 和 --out 文件\n" +
+	"  export [--protocol vless|hy2] [--direct | --upstream 名称]  默认仅导出日常线路，支持 --format uri|stash|shadowrocket|substore|substore-jsonl|universal|json 和 --out 文件\n" +
 	"  export --format universal-script              输出 Sub-Store 脚本，配合 universal 单行节点按客户端适配\n" +
 	"  rollback [--revision 修订号] [--dry-run]       回到指定修订，省略时切换到上一修订\n" +
 	"  recover [--apply]                              预览或恢复中断的变更\n" +
@@ -96,7 +98,7 @@ func prompt(r *request) error {
 			return errors.New("缺少域名列表")
 		}
 	}
-	if asked && !strings.EqualFold(ask("将按需启动 firewalld、安装并启动 Xray、放行对应 TCP 端口。请先确认防火墙允许 SSH 等管理连接。继续吗 [y/N] "), "y") {
+	if asked && !strings.EqualFold(ask("将按需启动 firewalld、安装并启动 Xray、放行所选 TCP 和可选 UDP 端口。请先确认防火墙允许 SSH 等管理连接。继续吗 [y/N] "), "y") {
 		return errors.New("未确认安装，已退出")
 	}
 	return nil
@@ -131,7 +133,7 @@ func Run(args []string, source core.Source) error {
 	fs := flag.NewFlagSet(action, flag.ContinueOnError)
 	var r request
 	var show, nonInteractive, jsonOutput, apply, all, removeCore, direct, query bool
-	var format, out, route, from, to string
+	var format, out, route, from, to, protocol string
 	r.path = defaultState
 	switch action {
 	case "plan", "up", "select":
@@ -148,6 +150,20 @@ func Run(args []string, source core.Source) error {
 		if action == "select" {
 			fs.StringVar(&r.path, "state", defaultState, "由 root 管理的选参文件")
 		} else {
+			fs.BoolVar(&r.hy2, "hy2", false, "启用 Hysteria2 应急入口，首次默认跟随 TCP 端口")
+			fs.BoolVar(&r.noHy2, "no-hy2", false, "关闭本机 Hy2 入口，保留所有上游")
+			fs.Func("hy2-port", "启用 Hy2，指定 same 跟随 TCP 或固定 UDP 端口", func(value string) error {
+				if value == "" || r.hy2Port != "" {
+					return errors.New("请指定一次 same 或 UDP 端口")
+				}
+				r.hy2Port = value
+				return nil
+			})
+			fs.StringVar(&r.hy2Cert, "hy2-cert", "", "受信任 CA 签发的 PEM 证书链，默认使用自签证书并固定指纹")
+			fs.StringVar(&r.hy2Key, "hy2-key", "", "与证书配套的私有 PEM 密钥文件")
+			fs.StringVar(&r.hy2SNI, "hy2-sni", "", "CA 证书对应名称，默认同 --host")
+			fs.BoolVar(&r.rotateHy2Cert, "rotate-hy2-cert", false, "重新生成自签证书，所有 Hy2 入口链接及引用方须更新指纹")
+			fs.StringVar(&r.rotateHy2Password, "rotate-hy2-password", "", "仅更换指定上游或 @direct 的 Hy2 入口密码")
 			fs.BoolVar(&r.force, "force", false, "允许覆盖与当前修订不一致的托管 server.json，覆盖时会重启服务")
 			fs.StringVar(&r.host, "host", "", "客户端使用的服务器 IPv4 或域名，首次必填")
 			fs.Func("tag", "追加入口标签，直出时 in 和 out 共用标签。可重复指定，按顺序去重并用连字符连接，每个最多 128 个字符，传空字符串清空标签", r.setTag)
@@ -214,6 +230,7 @@ func Run(args []string, source core.Source) error {
 			fs.StringVar(&r.path, "state", defaultState, "独立 select 使用的状态文件")
 		}
 	case "export":
+		fs.StringVar(&protocol, "protocol", vless, "客户端入口协议 vless 或 hy2，默认不导出 Hy2 上游")
 		fs.BoolVar(&direct, "direct", false, "仅导出本机直出线路，与 --upstream 互斥")
 		fs.Func("upstream", "按名称导出单条中转线路", func(name string) error {
 			if route != "" || !routeName.MatchString(name) {
@@ -250,6 +267,12 @@ func Run(args []string, source core.Source) error {
 	if fs.NArg() != 0 || r.path == "" {
 		return errors.New("参数无效，请使用子命令 -h 查看说明")
 	}
+	if err := r.validateHy2(); err != nil {
+		return err
+	}
+	if action == "export" && protocol != vless && protocol != hy2 {
+		return errors.New("--protocol 仅支持 vless 或 hy2")
+	}
 	if err := r.validateEdit(); err != nil {
 		return err
 	}
@@ -269,7 +292,7 @@ func Run(args []string, source core.Source) error {
 		route = directRoute
 	}
 	if action == "export" && strings.EqualFold(format, "universal-script") {
-		if route != "" {
+		if route != "" || protocol == hy2 {
 			return errors.New("universal-script 是所有线路共用的脚本，不能指定 --direct 或 --upstream")
 		}
 		return writeExport(out, []byte(universalScript))
@@ -354,7 +377,7 @@ func Run(args []string, source core.Source) error {
 		if e := d.verifyCurrent(path, os.Stdout); e != nil {
 			return e
 		}
-		fmt.Println("全部线路的本机 REALITY 转发和目标 TLS 1.3、HTTP/2 握手通过，公网入口和出口 IP 未验证")
+		fmt.Println("全部线路的本机转发和目标 TLS 1.3、HTTP/2 握手通过，公网入口和出口 IP 未验证")
 		return nil
 	}
 	switch action {
@@ -371,7 +394,7 @@ func Run(args []string, source core.Source) error {
 	case "uninstall":
 		return d.uninstall(path, apply, removeCore)
 	case "export":
-		return export(path, format, out, route)
+		return exportProtocol(path, format, out, route, protocol)
 	case "select":
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -400,10 +423,17 @@ func Run(args []string, source core.Source) error {
 	}
 	fmt.Printf("Xray %s · %s 已启动并启用开机启动\n入口 %s:%d/TCP · SNI %s · firewalld %s 运行时及永久规则已确认\n外网未验证，请确认云安全组和 NAT 允许该端口。\n", core.Version, unitName, n.Host, n.Port, n.SNI, n.Zone)
 	fmt.Println(n.routeSummary().description())
-	if len(n.Upstreams) != 0 {
+	if len(n.Upstreams) != 0 || n.Hy2 != nil {
 		fmt.Println("已逐条验证本机转发，未核对出口 IP")
+		if n.Hy2 != nil {
+			fmt.Println("请单独确认云安全组和 NAT 已放行对应 UDP 端口。")
+		}
 	}
-	fmt.Printf("客户端链接已保存至 %s，使用 export 查看。请勿公开分享。\n", filepath.Join(filepath.Dir(path), "revisions", n.id(), "uri.txt"))
+	if len(n.Upstreams) > 0 && n.directMode() == directOff && !slices.ContainsFunc(n.Upstreams, func(up upstream) bool { return up.protocol() == vless }) {
+		fmt.Println("没有日常线路，请用 export --upstream 名称 单独导出应急链接。")
+		return nil
+	}
+	fmt.Printf("日常链接已保存至 %s，使用 export 查看。请勿公开分享。\n", filepath.Join(filepath.Dir(path), "revisions", n.id(), "uri.txt"))
 	if show {
 		return export(path, "uri", "", "")
 	}

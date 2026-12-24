@@ -331,7 +331,7 @@ func TestRecoveryAfterCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	journal := r.path + ".pending"
-	tx := transaction{Next: s, Attempted: []change{{rule{s.Zone, s.Port, false}, true}}}
+	tx := transaction{Next: s, Attempted: []change{{rule{Zone: s.Zone, Port: s.Port}, true}}}
 	if err = save(journal, asJSON(tx)); err != nil {
 		t.Fatal(err)
 	}
@@ -341,6 +341,14 @@ func TestRecoveryAfterCommit(t *testing.T) {
 	if _, err = os.Stat(journal); !os.IsNotExist(err) {
 		t.Fatal("journal not cleared")
 	}
+	tx.Attempted[0].Rule.UDP = true
+	if err = save(journal, asJSON(tx)); err != nil {
+		t.Fatal(err)
+	}
+	if err = d.recover(r.path, true); err == nil {
+		t.Fatal("TCP ownership was used to change UDP")
+	}
+	tx.Attempted[0].Rule.UDP = false
 	tx.Attempted[0].Rule.Zone = "foreign"
 	if err = save(journal, asJSON(tx)); err != nil {
 		t.Fatal(err)

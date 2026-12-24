@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -24,7 +26,7 @@ type testManager struct {
 	previousUnit            string
 	active, enabled, loaded bool
 	fail                    string
-	starts, port            int
+	starts, port, udpPort   int
 }
 
 func (m *testManager) ctl(args ...string) (string, error) {
@@ -54,11 +56,23 @@ func (m *testManager) ctl(args ...string) (string, error) {
 		if e != nil {
 			return "", e
 		}
-		var cfg struct{ Inbounds []struct{ Port int } }
-		if json.Unmarshal(data, &cfg) != nil || len(cfg.Inbounds) != 1 || !m.loaded {
+		var cfg struct {
+			Inbounds []struct {
+				Port     int
+				Protocol string
+			}
+		}
+		if json.Unmarshal(data, &cfg) != nil || len(cfg.Inbounds) < 1 || len(cfg.Inbounds) > 2 || cfg.Inbounds[0].Protocol != "vless" || !m.loaded {
 			return "", errors.New("invalid unit or config")
 		}
 		m.port = cfg.Inbounds[0].Port
+		m.udpPort = 0
+		if len(cfg.Inbounds) == 2 {
+			if cfg.Inbounds[1].Protocol != "hysteria" {
+				return "", errors.New("unexpected UDP inbound")
+			}
+			m.udpPort = cfg.Inbounds[1].Port
+		}
 		m.starts++
 		m.active = true
 	case "stop":
@@ -76,7 +90,7 @@ func setup(t *testing.T) (deployment, request, *testManager, *fake) {
 	dir := t.TempDir()
 	m := &testManager{unit: filepath.Join(dir, unitName)}
 	fw := newFake()
-	svc := service{unit: m.unit, ctl: m.ctl, owns: func(pid, port int) bool { return m.active && pid == 38 && m.port == port }, label: func(string) error { return nil }}
+	svc := service{unit: m.unit, ctl: m.ctl, ownsUDP: func(pid, port int) bool { return m.active && pid == 38 && m.udpPort == port }, owns: func(pid, port int) bool { return m.active && pid == 38 && m.port == port }, label: func(string) error { return nil }}
 	d := deployment{
 		service: svc, fw: fw.cmd,
 		probe:   func(context.Context, string) error { return nil },
@@ -148,7 +162,7 @@ func TestHealthyRechecksListener(t *testing.T) {
 			checks++
 			return pid == 38 && port == 443 && checks != tc.miss
 		}
-		if err := d.service.healthy(443, tc.pid); err != nil || checks < tc.minChecks || (tc.minChecks == 1 && checks != 1) {
+		if err := d.service.healthy(selection{Port: 443}, tc.pid); err != nil || checks < tc.minChecks || (tc.minChecks == 1 && checks != 1) {
 			t.Fatalf("prior PID %d, missed observation %d, checks %d: %v", tc.pid, tc.miss, checks, err)
 		}
 	}
@@ -1474,5 +1488,222 @@ func TestAutoSNIDeployment(t *testing.T) {
 	}
 	if _, err := d.up(r); err == nil || !strings.Contains(err.Error(), "--rotate-sni") || verified != 6 {
 		t.Fatal("unhealthy current SNI should require explicit rotation", err)
+	}
+}
+
+func TestHy2Deployment(t *testing.T) {
+	d, r, m, fw := setup(t)
+	dir := filepath.Dir(r.path)
+	d.checkUpstream = func(_ context.Context, up upstream) error {
+		if up.protocol() != vless {
+			return errors.New("UDP was checked with TCP")
+		}
+		return nil
+	}
+	d.prepareVerify = mockVerification(func(context.Context, node) error { return nil })
+	r.tags = []string{"HK"}
+	r.port = tcpPort(t)
+	legacy := deployForTest(t, d, r)
+	r = request{options: options{path: r.path}, hy2: true}
+	fw.rules[fmt.Sprintf("--zone=public %d/udp permanent", legacy.Port)] = true
+	p := previewForTest(t, d, r, legacy)
+	if p.After.Hy2Mode != "same" || p.After.Hy2Port != legacy.Port || p.After.Revision != "" || len(p.Firewall) != 1 || p.Firewall[0].Protocol != "udp" || !strings.Contains(p.text(), "待生成") {
+		t.Fatal("incorrect initial preview")
+	}
+	same := deployForTest(t, d, r)
+	if same.Hy2.Fixed || same.Hy2.Port != same.Port || same.Hy2.Pin == "" || m.udpPort != same.Port {
+		t.Fatal("missing same-port listener")
+	}
+	r.hy2 = false
+	if got := deployForTest(t, d, r); got.id() != same.id() || m.starts != 2 {
+		t.Fatal("unexpected rotation or restart")
+	}
+	r.hy2Port = strconv.Itoa(same.Port)
+	fixed := deployForTest(t, d, r)
+	if !fixed.Hy2.Fixed || m.starts != 2 {
+		t.Fatal("numeric port must stay fixed even when equal")
+	}
+	r.hy2Port = ""
+	r.port = tcpPort(t)
+	p = previewForTest(t, d, r, fixed)
+	if len(p.LinkChanges) != 1 || !strings.Contains(p.LinkChanges[0], "HKVdirect") {
+		t.Fatal("fixed port link changes")
+	}
+	moved := deployForTest(t, d, r)
+	if moved.udpPort() != same.Port || moved.Hy2.Pin != same.Hy2.Pin || !reflect.DeepEqual(moved.Links, same.Links) {
+		t.Fatal("fixed port or identity changed")
+	}
+	occupied, err := net.ListenUDP("udp4", &net.UDPAddr{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+	r.hy2Port = strconv.Itoa(occupied.LocalAddr().(*net.UDPAddr).Port)
+	starts, writes := m.starts, fw.writes
+	if _, err := d.up(r); err == nil || !strings.Contains(err.Error(), "--hy2-port") || m.starts != starts || fw.writes != writes {
+		t.Fatal("occupied UDP changed deployment")
+	}
+	r.hy2Port = "same"
+	r.allowDirect = true
+	exit := testNode(t)
+	landing := testNode(t)
+	if err := landing.configureHy2(request{hy2: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := landing.prepareLinks(request{}); err != nil {
+		t.Fatal(err)
+	}
+	uri := landing.clientEntry(route{hy2, directRoute, "direct"}).link("")
+	hFile := filepath.Join(dir, "h.uri")
+	if err := save(hFile, []byte(uri)); err != nil {
+		t.Fatal(err)
+	}
+	r.upstreamFiles = []string{"TW-V=" + writeTestLink(t, dir, "v.uri", exit), "TW-H=" + hFile}
+	mixed := deployForTest(t, d, r)
+	if len(mixed.Links) != 6 || mixed.udpPort() != mixed.Port || !fw.rules[fmt.Sprintf("--zone=public %d/udp permanent", same.Port)] || fw.rules[fmt.Sprintf("--zone=public %d/udp", same.Port)] {
+		t.Fatal("route count or UDP ownership")
+	}
+	// A failure isolated to one of the two entries must never remove the exit.
+	oneBroken := d
+	oneBroken.prepareVerify = mockVerification(func(_ context.Context, c node) error {
+		if c.remote != nil && c.remote.Auth == mixed.Links["hy2/TW-V"].Auth {
+			return errForwarding
+		}
+		return nil
+	})
+	if removed, err := oneBroken.failedUpstreams("test", mixed); err == nil || len(removed) != 0 {
+		t.Fatal("entry-specific failure removed a healthy upstream")
+	}
+	out := filepath.Join(dir, "daily")
+	if err := export(r.path, "uri", out, ""); err != nil {
+		t.Fatal(err)
+	}
+	daily, err := readSmall(out)
+	if err != nil || strings.Count(daily, "vless://") != 2 || strings.Contains(daily, "toTWH") || strings.Contains(daily, "hysteria2://") {
+		t.Fatal("emergency in default export")
+	}
+	for i, path := range mixed.paths() {
+		out := filepath.Join(dir, fmt.Sprintf("link%d", i))
+		if err := exportProtocol(r.path, "uri", out, path.name, path.protocol); err != nil {
+			t.Fatal(err)
+		}
+		data, err := readSmall(out)
+		if err != nil || strings.Contains(data, landing.Hy2.Key) || strings.Contains(data, mixed.Upstreams[0].Auth) || strings.Contains(data, exit.UUID) {
+			t.Fatal("credential disclosure")
+		}
+		up, err := parseUpstream(strings.TrimSpace(data))
+		if err != nil || up.protocol() != path.protocol || up.Host != mixed.Host {
+			t.Fatal("entry link did not round trip")
+		}
+		parsed, _ := url.Parse(strings.TrimSpace(data))
+		want := []string{"HKVtoTWH-", "HKVtoTWV-", "HKVdirect-", "HKHtoTWH-", "HKHtoTWV-", "HKHdirect-"}[i]
+		suffix := strings.TrimPrefix(parsed.Fragment, want)
+		if len(suffix) != 4 || !strings.ContainsAny(suffix, suffixLetters) || !strings.ContainsAny(suffix, suffixDigits) {
+			t.Fatal("invalid name")
+		}
+	}
+	for _, format := range []string{"stash", "shadowrocket", "substore", "substore-jsonl", "universal"} {
+		file := out + "." + format
+		if err := export(r.path, format, file, ""); err != nil {
+			t.Fatal(err)
+		}
+		data, err := readSmall(file)
+		if err != nil || strings.Contains(data, "toTWH") || strings.Contains(data, "hysteria2") || !strings.Contains(data, "HKVtoTWV") {
+			t.Fatal("unexpected subscription set", format)
+		}
+		if err := exportProtocol(r.path, format, file+".pinned", "TW-H", hy2); err == nil {
+			t.Fatal("unverified pin support", format)
+		}
+	}
+	if err := exportProtocol(r.path, "json", out+".json", "TW-H", hy2); err != nil {
+		t.Fatal(err)
+	}
+	client, err := readSmall(out + ".json")
+	if err != nil || !strings.Contains(client, mixed.Hy2.Pin) || strings.Contains(client, mixed.Upstreams[0].Auth) || strings.Contains(client, landing.Hy2.Pin) || strings.Contains(client, "PRIVATE KEY") {
+		t.Fatal("exported upstream or lost trust")
+	}
+	r = request{options: options{path: r.path}, rotateHy2Password: "TW-H"}
+	p = previewForTest(t, d, r, mixed)
+	if len(p.LinkChanges) != 1 || !strings.Contains(p.LinkChanges[0], "HKHtoTWH") {
+		t.Fatal("password rotation scope")
+	}
+	rotated := deployForTest(t, d, r)
+	for k, l := range mixed.Links {
+		if l.Suffix != rotated.Links[k].Suffix || (l.Auth != rotated.Links[k].Auth) != (k == "hy2/TW-H") {
+			t.Fatal("unexpected credential change")
+		}
+	}
+	r.rotateHy2Password = ""
+	r.rotateHy2Cert = true
+	p = previewForTest(t, d, r, rotated)
+	if !p.PinChanged || len(p.LinkChanges) != 3 {
+		t.Fatal("certificate rotation scope")
+	}
+	reissued := deployForTest(t, d, r)
+	if reissued.Hy2.Pin == rotated.Hy2.Pin || !reflect.DeepEqual(reissued.Links, rotated.Links) {
+		t.Fatal("certificate renewal changed credentials")
+	}
+	r = request{options: options{path: r.path}, noHy2: true, noDirect: true, upstreamFiles: []string{"TW-H=" + hFile}}
+	only := deployForTest(t, d, r)
+	if only.Hy2 != nil || len(only.Upstreams) != 1 || only.Upstreams[0].protocol() != hy2 || m.udpPort != 0 {
+		t.Fatal("disabled remote Hy2")
+	}
+	if err := export(r.path, "uri", out+".empty", ""); err == nil || !strings.Contains(err.Error(), "日常") {
+		t.Fatal("implicitly expanded export")
+	}
+	if err := export(r.path, "uri", out+".explicit", "TW-H"); err != nil {
+		t.Fatal(err)
+	}
+	r = request{options: options{path: r.path}, rollback: true, revision: mixed.id()}
+	if got := deployForTest(t, d, r); got.id() != mixed.id() {
+		t.Fatal("lost Hy2 revision")
+	}
+	r.revision = legacy.id()
+	if got := deployForTest(t, d, r); got.id() != legacy.id() || m.udpPort != 0 {
+		t.Fatal("legacy rollback")
+	}
+}
+
+func TestHy2TrustAndRecovery(t *testing.T) {
+	d, r, m, fw := setup(t)
+	d.prepareVerify = mockVerification(func(context.Context, node) error { return nil })
+	r.hy2 = true
+	r.port = tcpPort(t)
+	before := deployForTest(t, d, r)
+	auth := before.Links["hy2/@direct"].Auth
+	for _, param := range []string{"insecure=1", "pinSHA256=bad", "sni=bad", "sni=test.example.com&sni=other.example.com", "insecure=1&pinSHA256=", "obfs=unknown"} {
+		_, err := parseUpstream("hy2://" + auth + "@example.com:443/?" + param)
+		if err == nil || strings.Contains(err.Error(), auth) {
+			t.Fatal("unsafe URI accepted or disclosed")
+		}
+	}
+	if up, err := parseUpstream("hy2://" + auth + "@example.com:443/"); err != nil || up.SNI != "example.com" || up.Pin != "" {
+		t.Fatal("CA upstream")
+	}
+	next := tcpPort(t)
+	fw.fail = fmt.Sprintf("--zone=public --add-port=%d/udp --permanent", next)
+	r.port = next
+	if _, err := d.up(r); err == nil {
+		t.Fatal("did not roll back")
+	}
+	s, err := load(r.path)
+	if err != nil || s.Revision != before.id() || m.port != before.Port || m.udpPort != before.Port || len(fw.rules) != 4 || checkPending(r.path) != nil {
+		t.Fatal("partial firewall rollback")
+	}
+	var status bytes.Buffer
+	if err := d.status(r.path, true, &status); err != nil || !strings.Contains(status.String(), "pin_sha256") || strings.Contains(status.String(), auth) {
+		t.Fatal("unsafe or incomplete status")
+	}
+	d.prepareVerify = mockVerification(func(context.Context, node) error { return errForwarding })
+	r.port = before.Port
+	r.rotateHy2Cert = true
+	if _, err := d.up(r); !errors.Is(err, errRestoredRoutes) || checkPending(r.path) != nil {
+		t.Fatal("failed exit locked out recovery", err)
+	}
+	d.prepareVerify = mockVerification(func(context.Context, node) error { return nil })
+	d.service.ownsUDP = func(int, int) bool { return false }
+	report, err := d.inspectCurrent(r.path, false)
+	if err == nil || len(report.Routes) != 2 || report.Routes[0].Status != "pass" || report.Routes[1].Reason != "entry_unavailable" {
+		t.Fatal("single entry failure masked the working path")
 	}
 }
