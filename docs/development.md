@@ -30,9 +30,9 @@ go vet ./...
 | [sni.go](../internal/app/sni.go)、[rank.go](../internal/probe/rank.go) 和 [verify.go](../internal/app/verify.go) | 从本机授权资产发现候选、并发测量和排序、经本机节点验证握手 |
 | [internal/app/hy2.go](../internal/app/hy2.go)、[proxy.go](../internal/app/proxy.go) 和 [links.go](../internal/app/links.go) | Hy2 证书与传输、SOCKS5/HTTP(S) 上游解析与探测、双入口线路身份、命名和客户端配置 |
 | [internal/app/node.go](../internal/app/node.go) | 身份、双端配置、链接与修订存储 |
-| [internal/app/transaction.go](../internal/app/transaction.go) 与 [maintenance.go](../internal/app/maintenance.go) | 变更记录、恢复、卸载与清理 |
-| [internal/app/](../internal/app/) | 同包的 `platform.go`、`install.go`、`systemd.go`、`firewall.go` 和平台相关文件负责主机操作 |
-| [internal/core/](../internal/core/) | 固定版本、架构对应的官方文件名、ZIP 与可执行文件摘要校验 |
+| [internal/app/transaction.go](../internal/app/transaction.go) 与 [maintenance.go](../internal/app/maintenance.go) | 变更记录、恢复、中断拆解（`--resolve-pending`）、两阶段完整清理（`uninstall --purge` / `--force`）、修订清理与结构化 JSON 报告 |
+| [internal/app/](../internal/app/) | 同包的 `platform.go`、`install.go`、`systemd.go`、`firewall.go` 和平台相关文件负责主机操作，含 `firewall-offline-cmd` 离线清理、历史端口审计与套接字释放复核 |
+| [internal/core/](../internal/core/) | 固定版本清单（`PinnedVersions`）、架构对应的官方文件名、ZIP 与可执行文件摘要校验 |
 | [internal/probe/](../internal/probe/) | 域名列表、DNS、TLS、HTTP/2 和本机端口检查 |
 | [bin/](../bin/) | 经固定摘要验证的两份官方 ZIP。完整包在这里额外放置外置核心版 CLI |
 | [scripts/release.sh](../scripts/release.sh)、[xrayctl.spec](../scripts/xrayctl.spec) 和 [SHA256SUMS](../SHA256SUMS) | 发布输入清单、交叉编译、打包、解压复核 |

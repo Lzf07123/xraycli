@@ -20,7 +20,7 @@ flowchart TD
 
 - 根包选择构建方式，将核心来源传入 [app.Run](../internal/app/cli.go)。这让 `go build .` 继续使用根目录下的 `bin/`，同时保留完整包的外置 ZIP 方式。
 - [internal/probe](../internal/probe/) 只负责检查候选项。是否复用旧值、是否排除当前端口或站点由 [selection.go](../internal/app/selection.go) 决定。
-- [internal/core](../internal/core/) 保存固定版本和两种架构的预期摘要，校验压缩包及其中的可执行文件。落盘权限、SELinux 标签和核心进程验证由 [install.go](../internal/app/install.go) 处理。
+- [internal/core](../internal/core/) 保存固定版本列表（`PinnedVersions`）和两种架构的预期摘要，校验压缩包及其中的可执行文件。落盘权限、SELinux 标签和核心进程验证由 [install.go](../internal/app/install.go) 处理。
 
 ## 一次部署的顺序
 
@@ -39,16 +39,16 @@ flowchart TD
 
 | 路径 | 用途 |
 | --- | --- |
-| `/usr/local/bin/xrayctl-core-26.11.9` | 固定版本的独立核心。已有文件摘要或权限不符时拒绝覆盖 |
+| `/usr/local/bin/xrayctl-core-<版本>` | 固定版本的独立核心（当前为 `26.11.9`，核心迁移后可能并存多个固定版本）。已有文件摘要或权限不符时拒绝覆盖 |
 | `/etc/systemd/system/xrayctl.service` | 托管单元，动态用户、失败重启、开机自启 |
 | `/var/lib/xrayctl/selection.json` | 端口、SNI、区域、两层规则的归属、当前及上一修订编号和可选的核心版本 |
-| `/var/lib/xrayctl/selection.json.lock` | Linux 文件锁使用的普通文件。关掉文件描述符即释放锁，文件本身保留 |
+| `/var/lib/xrayctl/selection.json.lock` | Linux 文件锁使用的普通文件。关掉文件描述符即释放锁；日常操作保留，仅 `uninstall --purge --apply` 在目录无其他残留时一并移除 |
 | `/var/lib/xrayctl/selection.json.pending` | 变更前后状态、原服务状态和已尝试写入的规则，不存储私钥 |
 | `/var/lib/xrayctl/server.json` | 当前服务端配置，供 systemd 读取 |
 | `/var/lib/xrayctl/revisions/<编号>/` | 含 `node.json`、`server.json`、`client.json` 和 `uri.txt`。修订目录权限为 `0700`，新建敏感文件权限为 `0600` |
 | `/var/lib/xrayctl/revisions/.pruning-<编号>/` | 已校验并进入清理流程的修订，清理中断时可能包含凭据 |
 
-历史修订中保留访问凭据和服务端私钥。请限制对修订目录及备份的访问，避免将真实配置纳入版本控制。使用 [prune](operations.md#清理与卸载) 管理历史修订。
+历史修订中保留访问凭据和服务端私钥。请限制对修订目录及备份的访问，避免将真实配置纳入版本控制。使用 [prune 或 uninstall --purge](operations.md#清理与卸载) 管理或彻底清理历史修订。
 
 ## 提交与恢复
 
@@ -60,7 +60,7 @@ flowchart TD
 | 已切换到新状态，或卸载已删除原状态文件 | 保留已提交的结果，只清理待恢复记录 |
 | 与新旧状态都不符 | 停止恢复，保留记录供排查 |
 
-状态、服务和规则均无需变更时，复查健康状态并跳过事务记录。若新旧状态相同但需补齐规则，仍以清除记录为完成标志。服务恢复失败时仍会尝试撤回新放行的端口，待服务恢复后再重新开放旧端口。
+状态、服务和规则均无需变更时，复查健康状态并跳过事务记录。若新旧状态相同但需补齐规则，仍以清除记录为完成标志。服务恢复失败时仍会尝试撤回新放行的端口，待服务恢复后再重新开放旧端口。卸载事务提交前会复核受管规则确已清除、单元已卸载且原主进程已释放 TCP/UDP 监听套接字；若中断卸载期间 firewalld 处于停止状态且仅涉及永久规则，恢复也会自动通过 `firewall-offline-cmd` 离线还原。使用 `uninstall --resolve-pending` 直接拆解中断事务时，会先验证并清理服务、新旧托管端口与新增文件，再将 `.pending` 原子切换为终态卸载记录后依次删除 `selection.json` 与 `.pending`，消除删文件窗口的断电不一致。
 
 首次部署在创建核心和修订前分别记录归属。准备阶段中断时只核对新增文件。激活后失败时先恢复服务与规则，再将记录切换到仅清理文件的阶段。修订按清理顺序的逆序写入，因而中断后可以核对剩余内容。清理不会移除原有修订和核心，文件校验失败时保留恢复记录。
 

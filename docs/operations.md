@@ -296,7 +296,7 @@ sudo /usr/local/bin/xrayctl recover
 
 确认后执行 `sudo /usr/local/bin/xrayctl recover --apply`，再用 `status` 核对结果。已提交的变更仅清理记录。未提交的变更会尝试恢复原服务和规则。首次部署失败还会核对并清理本次新增的修订和独立核心，保留原有文件及已启动的 firewalld。若本来没有节点，恢复后 `status` 提示没有部署记录是预期结果。
 
-恢复失败时保留记录，排除故障后可重试。请勿手工删除 `.pending`、锁或相关修订。断电、文件损坏或其他管理员并发更改都可能需要人工核对。[查看文件位置与恢复过程](Xray-CLI-设计方案.md#文件与权限)。
+恢复失败时保留记录，排除故障后可重试。请勿手工删除 `.pending`、锁或相关修订。断电、文件损坏或其他管理员并发更改都可能需要人工核对。若不再需要原节点、希望跳过旧服务重启直接彻底清理该中断变更及其关联端口，可先用 `sudo /usr/local/bin/xrayctl uninstall --resolve-pending [--purge]` 预览，确认后加 `--apply` 拆解。[查看文件位置与恢复过程](Xray-CLI-设计方案.md#文件与权限)。
 
 ## 清理与卸载
 
@@ -312,6 +312,31 @@ sudo /usr/local/bin/xrayctl recover
 | `sudo /usr/local/bin/xrayctl uninstall --resolve-pending [--purge]` | 校验 `selection.json.pending` 后直接拆解中断的变更及其关联服务与新旧托管端口，无需先运行 `recover` 重启故障旧服务 |
 | `sudo /usr/local/bin/xrayctl prune --all` | 仅限没有已部署节点时，清理所有可验证的修订及其中的凭据 |
 
+**一步完整清理示例**：
+
+```bash
+sudo /usr/local/bin/xrayctl uninstall --purge
+sudo /usr/local/bin/xrayctl uninstall --purge --json
+sudo /usr/local/bin/xrayctl uninstall --purge --apply
+```
+
+若需要连同 CLI 本体一并移除，完成上述清理后再按安装方式执行：RPM 安装使用 `sudo dnf remove xrayctl`，单文件安装删除 `/usr/local/bin/xrayctl`。
+
+**`uninstall --json` 与 `prune --json` 字段说明**（仅输出公开运维元数据，不含 UUID、私钥、Short ID、Hy2 密钥/密码或上游凭据）：
+
+| JSON 字段 | 含义 |
+| --- | --- |
+| `ok`、`applied`、`mode` | 检查或执行是否成功、是否已实际写入（`false` 为预览）、清理模式（`uninstall`、`remove_core`、`purge`） |
+| `pending_resolved` | 仅在使用 `--resolve-pending` 拆解 `.pending` 时为 `true` |
+| `firewall_mode` | `online`（`firewall-cmd`）、`offline`（`firewalld` 已停止，使用 `firewall-offline-cmd` 处理永久规则）或 `skipped`（无须操作防火墙） |
+| `service` | 托管单元名、`status`（`remove`、`removed`、`absent`）、卸载前运行/自启状态、`force_server_config` 及卸载后的 `ports_released` |
+| `firewall` | 逐条列出 `zone`、`port`、`protocol`（`tcp`/`udp`）、`layer`（`runtime`/`permanent`）、`managed` 和 `action`（`remove`/`removed`、`already_absent`、`keep_unmanaged`、`absent`、`skipped_offline`、`zone_removed`） |
+| `residual_ports` | 历史修订曾用但仍在 firewalld 中开放的端口列表（`source: historical_revision`、`action: audit_only`，仅审计提示、不自动删除） |
+| `files`、`cores`、`directories` | 涉及的单元/配置/状态文件、固定版本独立核心以及 `revisions/`、`.lock` 和 `/var/lib/xrayctl` 的清理或保留状态 |
+| `revisions` | `--purge` 模式下的 `planned`、`removed`、`resumed`、`skipped` 与 `skipped_items` |
+| `warnings`、`external`、`next_steps` | 保留的非托管规则/历史端口/异常文件告警、外部网络未验证标识（`unverified`）及后续人工核查建议 |
+| `prune --json` 字段 | 包含 `ok`、`applied`、`all`、`planned`、`removed`、`resumed`、`skipped`、`revisions`（修订号列表）和 `skipped_items` |
+
 **端口清理与审计语义**：
 - 清理逐条列出每个端口在 `runtime` 和 `permanent` 层的归属与动作（`remove`、`already_absent`、`keep_unmanaged`、`absent`、`skipped_offline`、`zone_removed`）。部署前已存在的非托管规则绝不会自动删除，但会显式输出警告提醒该端口仍对外开放。
 - 若 `firewalld` 当前未运行（退出码 252），清理**不会自动启动 `firewalld`**（避免意外激活永久策略阻断管理连接），而是通过 `/usr/bin/firewall-offline-cmd` 离线查询并移除受管的永久端口规则。
@@ -326,4 +351,4 @@ sudo /usr/local/bin/xrayctl recover
 
 仅需要在部署前选参时使用 `select`。默认会放行选中的端口，预览请加 `--dry-run`。已有部署时请使用 `up`。自定义 `--state` 路径必须由 root 管理，路径及父目录不能是符号链接，也不能允许其他用户写入。
 
-独立选参若使用了 `--state`，请在 `recover` 或 `uninstall` 时传入相同的路径。自定义路径仅处理相应选参文件和托管规则，不能用于卸载服务或核心。
+独立选参若使用了 `--state`，请在 `recover` 或 `uninstall` 时传入相同的路径。自定义路径仅处理相应选参文件、中断记录（支持 `--resolve-pending` 与 `--json`）和托管规则，不能用于 `--purge`、`--remove-core`、`--force` 或卸载全局服务。

@@ -15,7 +15,7 @@ sudo firewall-cmd --get-active-zones
 - 支持 `x86_64` 和 `aarch64`。系统按 `/etc/os-release` 的 `ID` 判断，接受 `rhel`、`rocky`、`almalinux`、`centos`、`ol`。
 - 需要 systemd 239 或更高版本和 firewalld。工具不会关闭 SELinux。启用 SELinux 时需要 `restorecon`。
 - **先确认永久规则允许 SSH 等管理连接。** 正式执行 `up` 或 `rollback` 时，若 firewalld 已停止，程序会执行 `systemctl start firewalld.service`，再检查状态和活动区域。启动失败或状态不是 `running` 时退出。启动时会加载[永久规则](https://firewalld.org/documentation/configuration/runtime-versus-permanent.html)，部署失败后防火墙仍会保持运行。工具不改变 firewalld 的开机自启设置。
-- `plan`、`--dry-run` 和独立选参 `select` 要求 firewalld 已在运行。需要预览时，确认管理连接可用后先执行 `sudo systemctl start firewalld.service`。
+- `plan`、`--dry-run` 和独立选参 `select` 要求 firewalld 已在运行。需要预览时，确认管理连接可用后先执行 `sudo systemctl start firewalld.service`。执行 `uninstall` / `uninstall --purge` 时若 firewalld 未运行，程序**不会**自动启动 firewalld，而是通过 `firewall-offline-cmd` 离线检查并清理受管的永久规则。
 - 管理命令需要 root 权限。帮助、`sni list` 和 `sni best` 只需相应的文件读取权限。目标站点检查依赖 DNS、IPv4 网络和系统 CA 证书。单文件程序只省去核心下载，仍会在线检查站点。
 - 仅有一个活动防火墙区域时会自动使用。首次部署有多个活动区域时，核对入站网卡绑定，再给 `plan` 和 `up` 加上相同的参数，例如 `--zone public`。
 
@@ -36,7 +36,7 @@ sha256sum -c "$package.sha256" &&
 /usr/local/bin/xrayctl version
 ```
 
-RPM 未做 GPG 签名。它将内嵌核心的 CLI 安装到 `/usr/local/bin/xrayctl`（会替换此前手动安装在同一路径的程序），并自动将 Bash、Zsh 和 Fish 补齐脚本安装到 `/usr/share/bash-completion/completions/xrayctl`、`/usr/share/zsh/site-functions/_xrayctl` 和 `/usr/share/fish/vendor_completions.d/xrayctl.fish`（弱依赖 `bash-completion`）。仅通过 RPM 安装时会自动配置系统级命令补齐；单文件程序和完整包不会自动修改系统或用户的 Shell 补齐文件，如需使用可自行通过 `xrayctl completion bash | zsh | fish` 导出。普通用户使用 `sudo xrayctl` 时，补齐进程仍以当前非 root 身份运行，可使用静态命令/参数/路径补齐；读取 `/var/lib/xrayctl` 的动态补齐（上游名称、标签、修订号与防火墙区域）需在 root Shell（如 `sudo -i`）下生效。安装包不含启动或卸载脚本。安装后用 `plan` 预览、`up` 部署。移除 RPM 会清理程序和补齐文件，保留已有服务、独立核心和节点状态，如需清理节点请在移除前查看[卸载说明](operations.md#清理与卸载)。
+RPM 未做 GPG 签名。它将内嵌核心的 CLI 安装到 `/usr/local/bin/xrayctl`（会替换此前手动安装在同一路径的程序），并自动将 Bash、Zsh 和 Fish 补齐脚本安装到 `/usr/share/bash-completion/completions/xrayctl`、`/usr/share/zsh/site-functions/_xrayctl` 和 `/usr/share/fish/vendor_completions.d/xrayctl.fish`（弱依赖 `bash-completion`）。仅通过 RPM 安装时会自动配置系统级命令补齐；单文件程序和完整包不会自动修改系统或用户的 Shell 补齐文件，如需使用可自行通过 `xrayctl completion bash | zsh | fish` 导出。普通用户使用 `sudo xrayctl` 时，补齐进程仍以当前非 root 身份运行，可使用静态命令/参数/路径补齐；读取 `/var/lib/xrayctl` 的动态补齐（上游名称、标签、修订号与防火墙区域）需在 root Shell（如 `sudo -i`）下生效。安装包不含启动或卸载脚本。安装后用 `plan` 预览、`up` 部署。移除 RPM 会清理程序和补齐文件，保留已有服务、独立核心和节点状态；如需完整清理节点与端口，请在执行 `sudo dnf remove xrayctl` 前先运行 `sudo /usr/local/bin/xrayctl uninstall --purge` 预览并加 `--apply` 执行，详见[清理与卸载](operations.md#清理与卸载)。
 
 ## 完整包
 
@@ -100,7 +100,7 @@ sudo /usr/local/bin/xrayctl status
 
 **从 v0.5、v0.6、v0.6.1、v0.7、v0.8、v0.9、v1.0、v1.1、v1.2、v1.3、v1.4 或 v1.5 更新到 v1.6** 时，将新版 CLI 安装到原管理程序路径，或在新目录解压完整包。先执行 `sudo /usr/local/bin/xrayctl status --json=false`。这些版本都使用 Xray-core 26.11.9，已有节点无需迁移核心、重启服务或重新导入链接。升级时 Hysteria2 默认关闭，启用前请查看[应急入口配置](operations.md#hysteria2-应急入口)。自动化脚本请留意 [status 的 zone_active 和 bundled_version 字段](operations.md#检查连接)。
 
-从 v0.6 起，写操作会留下普通文件 `selection.json.lock`。进程退出时内核自动释放锁，文件保留是正常现象。请统一使用新版管理节点，旧版会把该文件视为锁冲突。若同名路径是 v0.5 遗留的**目录**，请先检查是否仍有进程运行，并核对服务配置、选参状态及防火墙规则。新版不会接管旧目录，也无法恢复旧版没有记录的变更。
+从 v0.6 起，写操作会留下普通文件 `selection.json.lock`。进程退出时内核自动释放锁，日常操作中文件保留是正常现象；仅在执行 `uninstall --purge --apply` 且状态目录内无其他异常或未知残留时才会一并移除该锁文件与 `/var/lib/xrayctl`。请统一使用新版管理节点，旧版会把该文件视为锁冲突。若同名路径是 v0.5 遗留的**目录**，请先检查是否仍有进程运行，并核对服务配置、选参状态及防火墙规则。新版不会接管旧目录，也无法恢复旧版没有记录的变更。
 
 **从 v0.4 迁移** 时，如果已通过默认路径执行过 `select`，首次 `up` 可以复用选参状态，只需补充 `--host`。部署后统一使用 `up` 变更配置。
 
@@ -114,4 +114,4 @@ sudo /usr/local/bin/xrayctl up --upgrade-core
 sudo /usr/local/bin/xrayctl status --json=false
 ```
 
-迁移只使用当前 CLI 固定的目标版本，仍会完成常规部署检查。新核心将安装到独立路径，验证配置后切换服务并重启。单独迁移保留凭据、当前及上一配置修订和原核心文件。失败时会尝试恢复原服务，若提示有未完成的变更，请按[中断恢复](operations.md#恢复中断的变更)操作。`rollback` 只回滚节点配置，不能降级已成功迁移的核心。
+迁移只使用当前 CLI 固定的目标版本，仍会完成常规部署检查。新核心将安装到独立路径，验证配置后切换服务并重启。单独迁移保留凭据、当前及上一配置修订和原核心文件；后续执行 `uninstall --remove-core` 或 `uninstall --purge` 时会自动发现并校验清理全部固定版本的独立核心（含升级前保留的旧版本）。失败时会尝试恢复原服务，若提示有未完成的变更，请按[中断恢复](operations.md#恢复中断的变更)操作。`rollback` 只回滚节点配置，不能降级已成功迁移的核心。
