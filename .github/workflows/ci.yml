@@ -37,6 +37,8 @@ jobs:
           cd dist
           sha256sum -c *.sha256
           ./xrayctl-linux-amd64 help
+          ./xrayctl-linux-amd64 completion bash | bash -n
+          ./xrayctl-linux-amd64 __complete -- up -- | grep -q '^--host'
           test -x xrayctl-linux-arm64
           tar -xzf xrayctl-rhel-*.tar.gz
           cd xrayctl

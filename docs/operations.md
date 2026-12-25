@@ -31,6 +31,7 @@
 | `prune` | 预览可以删除的历史修订 |
 | `uninstall` | 预览卸载范围 |
 | `select` | 部署前独立选参并写入运行时和永久防火墙规则，不启动服务 |
+| `completion bash \| zsh \| fish` | 输出对应 Shell 的自动补齐脚本到标准输出（仅 RPM 安装自动配置到系统目录） |
 
 **`recover`、`prune`、`upstream prune` 和 `uninstall` 默认预览，添加 `--apply` 才执行。** `up`、`rollback`、`select`、上游增删改清和修改标签需要加 `--dry-run` 才仅预览。
 

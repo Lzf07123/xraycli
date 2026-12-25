@@ -36,7 +36,7 @@ sha256sum -c "$package.sha256" &&
 /usr/local/bin/xrayctl help
 ```
 
-RPM 未做 GPG 签名。它将内嵌核心的 CLI 安装到 `/usr/local/bin/xrayctl`，会替换此前手动安装在同一路径的程序。安装包不含启动或卸载脚本。安装后用 `plan` 预览、`up` 部署。移除 RPM 会保留已有服务、独立核心和节点状态，如需清理请在移除前查看[卸载说明](operations.md#清理与卸载)。
+RPM 未做 GPG 签名。它将内嵌核心的 CLI 安装到 `/usr/local/bin/xrayctl`（会替换此前手动安装在同一路径的程序），并自动将 Bash、Zsh 和 Fish 补齐脚本安装到 `/usr/share/bash-completion/completions/xrayctl`、`/usr/share/zsh/site-functions/_xrayctl` 和 `/usr/share/fish/vendor_completions.d/xrayctl.fish`（弱依赖 `bash-completion`）。仅通过 RPM 安装时会自动配置系统级命令补齐；单文件程序和完整包不会自动修改系统或用户的 Shell 补齐文件，如需使用可自行通过 `xrayctl completion bash | zsh | fish` 导出。安装包不含启动或卸载脚本。安装后用 `plan` 预览、`up` 部署。移除 RPM 会清理程序和补齐文件，保留已有服务、独立核心和节点状态，如需清理节点请在移除前查看[卸载说明](operations.md#清理与卸载)。
 
 ## 完整包
 

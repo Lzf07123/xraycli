@@ -19,24 +19,36 @@ Source0:        xrayctl-linux-amd64
 Source0:        xrayctl-linux-arm64
 %endif
 Source1:        Xray-core-LICENSE
+Source2:        xrayctl.bash
+Source3:        _xrayctl
+Source4:        xrayctl.fish
 Requires:       systemd >= 239
 Requires:       firewalld
 Requires:       ca-certificates
 Recommends:     policycoreutils
+Recommends:     bash-completion
 AutoReqProv:    no
 
 %description
 Manage Xray-core nodes on RHEL-compatible Linux. The static executable
-includes Xray-core for the target architecture. Installation only
-places the CLI and license on disk. Use xrayctl plan and xrayctl up to
-configure a node. Removing the RPM preserves any node and its state.
+includes Xray-core for the target architecture. Installation places the
+CLI, license, and shell completion scripts on disk without install
+scripts. Use xrayctl plan and xrayctl up to configure a node. Removing
+the RPM removes the packaged CLI and completion files while preserving
+any node and its state.
 
 %install
 install -D -m 0755 "%{SOURCE0}" "%{buildroot}/usr/local/bin/xrayctl"
 install -D -m 0644 "%{SOURCE1}" "%{buildroot}/usr/share/licenses/xrayctl/Xray-core-LICENSE"
+install -D -m 0644 "%{SOURCE2}" "%{buildroot}/usr/share/bash-completion/completions/xrayctl"
+install -D -m 0644 "%{SOURCE3}" "%{buildroot}/usr/share/zsh/site-functions/_xrayctl"
+install -D -m 0644 "%{SOURCE4}" "%{buildroot}/usr/share/fish/vendor_completions.d/xrayctl.fish"
 
 %files
 %defattr(-,root,root,-)
 /usr/local/bin/xrayctl
 %dir /usr/share/licenses/xrayctl
 %license /usr/share/licenses/xrayctl/Xray-core-LICENSE
+/usr/share/bash-completion/completions/xrayctl
+/usr/share/zsh/site-functions/_xrayctl
+/usr/share/fish/vendor_completions.d/xrayctl.fish

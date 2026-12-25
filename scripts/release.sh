@@ -57,6 +57,10 @@ if [[ ${1:-} == --rpm ]]; then
   export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(stat -c %Y SHA256SUMS)}"
   unzip -p "${assets[0]}" LICENSE > "$stage/Xray-core-LICENSE"
   unzip -p "${assets[1]}" LICENSE | cmp - "$stage/Xray-core-LICENSE"
+  go run -tags externalcore . completion bash > "$stage/xrayctl.bash"
+  go run -tags externalcore . completion zsh > "$stage/_xrayctl"
+  go run -tags externalcore . completion fish > "$stage/xrayctl.fish"
+  bash -n "$stage/xrayctl.bash"
   for cpu in x86_64 aarch64; do
     arch=amd64
     if [[ $cpu == aarch64 ]]; then arch=arm64; fi
@@ -70,7 +74,11 @@ if [[ ${1:-} == --rpm ]]; then
       cd "$stage"
       rpmkeys --checksig "$rpm"
       [[ $(rpm -qp --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}.rpm' "$rpm") == "$rpm" ]]
+      [[ -z $(rpm -qp --scripts "$rpm") ]]
       rpm2cpio "$rpm" | cpio --quiet -i --to-stdout ./usr/local/bin/xrayctl | cmp - "xrayctl-linux-$arch"
+      rpm2cpio "$rpm" | cpio --quiet -i --to-stdout ./usr/share/bash-completion/completions/xrayctl | cmp - xrayctl.bash
+      rpm2cpio "$rpm" | cpio --quiet -i --to-stdout ./usr/share/zsh/site-functions/_xrayctl | cmp - _xrayctl
+      rpm2cpio "$rpm" | cpio --quiet -i --to-stdout ./usr/share/fish/vendor_completions.d/xrayctl.fish | cmp - xrayctl.fish
       sha256sum -b "$rpm" > "$rpm.sha256"
     )
     downloads+=("$rpm" "$rpm.sha256")

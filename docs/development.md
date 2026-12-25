@@ -21,6 +21,7 @@ go vet ./...
 | --- | --- |
 | [main.go](../main.go) 和 `core_*.go` | 进程入口、架构选择、内嵌或外置核心来源，以及成品检查 |
 | [internal/app/cli.go](../internal/app/cli.go) | 子命令、默认值、参数解析、终端提示和命令分发 |
+| [internal/app/completion.go](../internal/app/completion.go) 和 [completion_spec.go](../internal/app/completion_spec.go) | Shell 自动补齐命令树、动态只读补齐引擎及 Bash/Zsh/Fish 适配器脚本 |
 | [internal/app/deploy.go](../internal/app/deploy.go) | 部署、回滚、状态检查和凭据导出 |
 | [internal/app/upstream.go](../internal/app/upstream.go) 和 [inventory.go](../internal/app/inventory.go) | 上游导入与单条变更、线路和标签查询、修订历史 |
 | [internal/app/plan.go](../internal/app/plan.go) | 部署与回滚的文本和 JSON 预览，按公开字段构造输出 |
@@ -93,7 +94,7 @@ bash scripts/release.sh
 | --- | --- |
 | `dist/xrayctl-linux-amd64`、`dist/xrayctl-linux-arm64` | 各自内嵌一种架构的核心 ZIP |
 | `dist/xrayctl-rhel-v1.6.tar.gz` | 启动脚本、两种架构的外置核心版 CLI、官方 ZIP、示例、源码、测试和文档 |
-| `dist/xrayctl-1.6-1.x86_64.rpm`、`dist/xrayctl-1.6-1.aarch64.rpm` | 本地使用 `--rpm` 构建的安装包，每个包包含对应架构的程序和 Xray-core 许可证 |
+| `dist/xrayctl-1.6-1.x86_64.rpm`、`dist/xrayctl-1.6-1.aarch64.rpm` | 本地使用 `--rpm` 构建的安装包，包含对应架构的程序、Xray-core 许可证以及 Bash/Zsh/Fish 自动补齐脚本 |
 | 同名 `.sha256` | 对应下载文件的校验值。完整包内还有覆盖解压文件的 `SHA256SUMS` |
 
 完整包用 `-tags externalcore` 构建 CLI，避免重复存放 ZIP。脚本只复制清单中的文件，保留 `internal/` 和 `docs/` 的相对路径。解压后可在包内重新执行构建。

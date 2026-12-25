@@ -45,6 +45,7 @@ const help = "xrayctl v1.6 · RHEL 系 VLESS + REALITY + Vision 与可选 Hyster
 	"  uninstall [--apply]                            预览或移除托管服务与规则，保留修订\n" +
 	"  prune [--apply]                                预览或清理非当前、非上一修订\n" +
 	"  select                                         仅选参并放行端口，部署前使用\n" +
+	"  completion bash | zsh | fish                   输出自动补齐脚本（RPM 安装已自动配置）\n" +
 	"每个命令可加 -h 查看参数。首次部署可用 --target 域名替代 --sni-file。"
 
 func (r *request) setTag(tag string) error {
@@ -103,37 +104,27 @@ func prompt(r *request) error {
 	return nil
 }
 
-// Run handles a single command using the core source selected at build time.
-func Run(args []string, source core.Source) error {
-	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
-		fmt.Println(help)
-		return nil
-	}
-	action := args[0]
-	if action == "sni" {
-		return runSNI(args[1:], os.Stdout)
-	}
-	if action == "upstream" || action == "tag" {
-		if len(args) == 1 || args[1] == "-h" || args[1] == "--help" {
-			if action == "upstream" {
-				fmt.Println("xrayctl upstream list [--json]\n  upstream add --name 名称 --file 文件 [--allow-direct]\n  upstream update --name 名称 --file 文件\n  upstream remove --name 名称\n  upstream clear")
-				fmt.Println("  upstream prune [--apply]  清理连续两次转发失败的上游，默认仅预览，保留直出和至少一条上游")
-				fmt.Println("链接文件支持 VLESS、Hysteria2、SOCKS5 和 HTTP/HTTPS 代理")
-				fmt.Println("首次添加上游默认关闭本机直出，加 --allow-direct 同时保留直出；clear 移除全部上游并恢复直连")
-			} else {
-				fmt.Println("xrayctl tag list [--json]\n  tag add --tag 标签\n  tag remove --tag 标签\n  tag set --tag 标签")
-				fmt.Println("可重复指定 --tag，使用 tag set --tag \"\" 清空")
-			}
-			fmt.Println("增删改命令添加 --dry-run 可预览变更，预览支持 --json")
-			return nil
-		}
-		action += " " + args[1]
-		args = args[1:]
-	}
+type cliOptions struct {
+	req            request
+	show           bool
+	nonInteractive bool
+	jsonOutput     bool
+	apply          bool
+	all            bool
+	removeCore     bool
+	direct         bool
+	query          bool
+	format         string
+	out            string
+	route          string
+	from           string
+	to             string
+	protocol       string
+}
+
+func buildCommandFlagSet(action string, opts *cliOptions) (*flag.FlagSet, bool) {
 	fs := flag.NewFlagSet(action, flag.ContinueOnError)
-	var r request
-	var show, nonInteractive, jsonOutput, apply, all, removeCore, direct, query bool
-	var format, out, route, from, to, protocol string
+	r := &opts.req
 	r.path = defaultState
 	switch action {
 	case "plan", "up", "select":
@@ -173,8 +164,8 @@ func Run(args []string, source core.Source) error {
 			fs.StringVar(&r.sniDir, "sni-dir", "", "--auto-sni 的授权资产目录，默认 "+defaultSNIDir)
 		}
 	case "list", "upstream list", "tag list", "history":
-		query = true
-		fs.BoolVar(&jsonOutput, "json", false, "以 JSON 列出配置，不输出凭据")
+		opts.query = true
+		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 列出配置，不输出凭据")
 	case "upstream add", "upstream update", "upstream remove", "upstream clear":
 		r.edit = action
 		if action != "upstream clear" {
@@ -202,44 +193,44 @@ func Run(args []string, source core.Source) error {
 		r.edit = action
 		fs.Func("tag", "入口标签，可重复指定，set 传单个空字符串清空", r.setTag)
 	case "diff":
-		fs.Func("from", "起始修订号，默认上一修订", revisionFlag(&from))
-		fs.Func("to", "目标修订号，默认当前修订", revisionFlag(&to))
-		fs.BoolVar(&jsonOutput, "json", false, "以 JSON 显示修订差异，不输出凭据")
+		fs.Func("from", "起始修订号，默认上一修订", revisionFlag(&opts.from))
+		fs.Func("to", "目标修订号，默认当前修订", revisionFlag(&opts.to))
+		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 显示修订差异，不输出凭据")
 	case "verify", "doctor":
-		fs.BoolVar(&jsonOutput, "json", false, "以 JSON 汇总本机检查与各条线路结果，公网入口和出口 IP 未验证")
+		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 汇总本机检查与各条线路结果，公网入口和出口 IP 未验证")
 	case "rollback":
 		r.rollback = true
 		fs.Func("revision", "要恢复的完整修订号，自动化重试时固定使用同一编号", revisionFlag(&r.revision))
 		fs.BoolVar(&r.dry, "dry-run", false, "预览回滚，不写入文件、服务或防火墙")
 	case "status":
-		fs.BoolVar(&jsonOutput, "json", true, "以 JSON 显示服务检查结果，--json=false 显示文本")
+		fs.BoolVar(&opts.jsonOutput, "json", true, "以 JSON 显示服务检查结果，--json=false 显示文本")
 	case "upstream prune":
-		fs.BoolVar(&apply, "apply", false, "重新检测并清理连续两次转发失败的上游，默认仅预览。实际移除会重启 "+unitName)
+		fs.BoolVar(&opts.apply, "apply", false, "重新检测并清理连续两次转发失败的上游，默认仅预览。实际移除会重启 "+unitName)
 	case "prune", "uninstall", "recover":
-		fs.BoolVar(&apply, "apply", false, "执行变更，默认仅预览")
+		fs.BoolVar(&opts.apply, "apply", false, "执行变更，默认仅预览")
 		if action == "prune" {
-			fs.BoolVar(&all, "all", false, "仅限无已部署节点时，清理全部可验证的修订")
+			fs.BoolVar(&opts.all, "all", false, "仅限无已部署节点时，清理全部可验证的修订")
 		}
 		if action == "uninstall" {
-			fs.BoolVar(&removeCore, "remove-core", false, "额外删除摘要匹配的独立核心")
+			fs.BoolVar(&opts.removeCore, "remove-core", false, "额外删除摘要匹配的独立核心")
 		}
 		if action == "recover" || action == "uninstall" {
 			fs.StringVar(&r.path, "state", defaultState, "独立 select 使用的状态文件")
 		}
 	case "export":
-		fs.StringVar(&protocol, "protocol", vless, "客户端入口协议 vless 或 hy2，默认不导出 Hy2 上游")
-		fs.BoolVar(&direct, "direct", false, "仅导出本机直出线路，与 --upstream 互斥")
+		fs.StringVar(&opts.protocol, "protocol", vless, "客户端入口协议 vless 或 hy2，默认不导出 Hy2 上游")
+		fs.BoolVar(&opts.direct, "direct", false, "仅导出本机直出线路，与 --upstream 互斥")
 		fs.Func("upstream", "按名称导出单条中转线路", func(name string) error {
-			if route != "" || !routeName.MatchString(name) {
+			if opts.route != "" || !routeName.MatchString(name) {
 				return errors.New("请指定一个有效的线路名称")
 			}
-			route = name
+			opts.route = name
 			return nil
 		})
-		fs.StringVar(&format, "format", "uri", "uri 或 stash（带握手提示的链接）、shadowrocket（原始链接）、substore（共用 JSON 源）、substore-jsonl（每条线路两行）、universal（Sub-Store 每条线路一行）、universal-script（配套脚本，仅需配置一次）、json（Xray 客户端）")
-		fs.StringVar(&out, "out", "", "保存至新文件，默认输出至终端")
+		fs.StringVar(&opts.format, "format", "uri", "uri 或 stash（带握手提示的链接）、shadowrocket（原始链接）、substore（共用 JSON 源）、substore-jsonl（每条线路两行）、universal（Sub-Store 每条线路一行）、universal-script（配套脚本，仅需配置一次）、json（Xray 客户端）")
+		fs.StringVar(&opts.out, "out", "", "保存至新文件，默认输出至终端")
 	default:
-		return errors.New(help)
+		return nil, false
 	}
 	if r.edit != "" {
 		fs.BoolVar(&r.dry, "dry-run", false, "预览变更，不写入文件、服务或防火墙")
@@ -248,12 +239,53 @@ func Run(args []string, source core.Source) error {
 		fs.BoolVar(&r.jsonPlan, "json", false, "以 JSON 输出预览，除 plan 外需同时指定 --dry-run")
 	}
 	if action == "up" || action == "rollback" {
-		fs.BoolVar(&show, "show-uri", false, "成功后在交互终端显示敏感的客户端链接")
+		fs.BoolVar(&opts.show, "show-uri", false, "成功后在交互终端显示敏感的客户端链接")
 		fs.StringVar(&r.archive, "archive", "", "安装目标核心时使用的官方 v"+core.Version+" 本地 ZIP")
 	}
 	if action == "up" {
-		fs.BoolVar(&nonInteractive, "non-interactive", false, "缺少首次参数时直接报错")
+		fs.BoolVar(&opts.nonInteractive, "non-interactive", false, "缺少首次参数时直接报错")
 		fs.BoolVar(&r.upgradeCore, "upgrade-core", false, "允许将已验证的旧核心迁移到内置版本 "+core.Version)
+	}
+	return fs, true
+}
+
+// Run handles a single command using the core source selected at build time.
+func Run(args []string, source core.Source) error {
+	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+		fmt.Println(help)
+		return nil
+	}
+	action := args[0]
+	if action == "completion" {
+		return runCompletion(args[1:], os.Stdout)
+	}
+	if action == "__complete" {
+		return runComplete(args[1:], os.Stdout)
+	}
+	if action == "sni" {
+		return runSNI(args[1:], os.Stdout)
+	}
+	if action == "upstream" || action == "tag" {
+		if len(args) == 1 || args[1] == "-h" || args[1] == "--help" {
+			if action == "upstream" {
+				fmt.Println("xrayctl upstream list [--json]\n  upstream add --name 名称 --file 文件 [--allow-direct]\n  upstream update --name 名称 --file 文件\n  upstream remove --name 名称\n  upstream clear")
+				fmt.Println("  upstream prune [--apply]  清理连续两次转发失败的上游，默认仅预览，保留直出和至少一条上游")
+				fmt.Println("链接文件支持 VLESS、Hysteria2、SOCKS5 和 HTTP/HTTPS 代理")
+				fmt.Println("首次添加上游默认关闭本机直出，加 --allow-direct 同时保留直出；clear 移除全部上游并恢复直连")
+			} else {
+				fmt.Println("xrayctl tag list [--json]\n  tag add --tag 标签\n  tag remove --tag 标签\n  tag set --tag 标签")
+				fmt.Println("可重复指定 --tag，使用 tag set --tag \"\" 清空")
+			}
+			fmt.Println("增删改命令添加 --dry-run 可预览变更，预览支持 --json")
+			return nil
+		}
+		action += " " + args[1]
+		args = args[1:]
+	}
+	var opts cliOptions
+	fs, ok := buildCommandFlagSet(action, &opts)
+	if !ok {
+		return errors.New(help)
 	}
 	if e := fs.Parse(args[1:]); e != nil {
 		if errors.Is(e, flag.ErrHelp) {
@@ -261,6 +293,9 @@ func Run(args []string, source core.Source) error {
 		}
 		return e
 	}
+	r := opts.req
+	show, nonInteractive, jsonOutput, apply, all, removeCore, direct, query := opts.show, opts.nonInteractive, opts.jsonOutput, opts.apply, opts.all, opts.removeCore, opts.direct, opts.query
+	format, out, route, from, to, protocol := opts.format, opts.out, opts.route, opts.from, opts.to, opts.protocol
 	if fs.NArg() != 0 || r.path == "" {
 		return errors.New("参数无效，请使用子命令 -h 查看说明")
 	}

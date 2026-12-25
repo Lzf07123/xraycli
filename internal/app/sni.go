@@ -133,17 +133,10 @@ func (d deployment) recommend(ctx context.Context, names []string, host, exclude
 	return probe.Result{}, err
 }
 
-func runSNI(args []string, out io.Writer) error {
-	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		_, err := fmt.Fprintln(out, "xrayctl sni list | best [--sni-dir 目录 | --sni-file 文件] 或 xrayctl sni check，best 和 check 支持 --json")
-		return err
-	}
-	action := args[0]
+func buildSNIFlagSet(action string, o *options, jsonOutput *bool) (*flag.FlagSet, bool) {
 	fs := flag.NewFlagSet("sni "+action, flag.ContinueOnError)
-	var o options
-	var jsonOutput bool
 	if action == "check" || action == "best" {
-		fs.BoolVar(&jsonOutput, "json", false, "以 JSON 输出各站点握手次数、平均耗时和证书到期时间")
+		fs.BoolVar(jsonOutput, "json", false, "以 JSON 输出各站点握手次数、平均耗时和证书到期时间")
 	}
 	switch action {
 	case "list", "best":
@@ -152,6 +145,21 @@ func runSNI(args []string, out io.Writer) error {
 	case "check":
 		fs.Usage = func() { fmt.Fprintln(fs.Output(), "xrayctl sni check [--json] · 只检查当前站点") }
 	default:
+		return nil, false
+	}
+	return fs, true
+}
+
+func runSNI(args []string, out io.Writer) error {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
+		_, err := fmt.Fprintln(out, "xrayctl sni list | best [--sni-dir 目录 | --sni-file 文件] 或 xrayctl sni check，best 和 check 支持 --json")
+		return err
+	}
+	action := args[0]
+	var o options
+	var jsonOutput bool
+	fs, ok := buildSNIFlagSet(action, &o, &jsonOutput)
+	if !ok {
 		return errors.New("请使用 sni list、sni best 或 sni check")
 	}
 	if err := fs.Parse(args[1:]); err != nil {
