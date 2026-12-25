@@ -66,7 +66,7 @@ subscriptions:
   # 示例 1：单节点或全节点直出订阅（仅有 1 台控制机时即可直连代理、派生协议并推送订阅）
   - name: direct-nodes          # [必填] 对应外部 Sub-Store 的本地订阅名或托管文件名
     backend: default            # [可选，默认继承 substore.defaultBackend]
-    targetKind: sub             # [可选，默认 sub] 可选值: sub (/api/sub/:name) | file (/api/file/:name)
+    targetKind: sub             # [可选，默认 sub] 可选值: sub (/api/sub/:name) | file (GET /api/wholeFile/:name + PATCH /api/file/:name)
     format: universal           # [可选，默认继承 substore.defaultFormat]
     enabled: true               # [可选，默认 true] false 时暂停该订阅的协议推导与推送
     emptyGuard: true            # [可选，覆盖 substore.emptyGuard]

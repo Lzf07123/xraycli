@@ -422,8 +422,44 @@ func (c *SubStoreClient) httpClient(timeout time.Duration) *http.Client {
 	return &http.Client{Timeout: timeout}
 }
 
-func subStoreEndpoint(backend SubStoreBackend, targetKind, name string) string {
-	base := strings.TrimRight(backend.BackendURL, "/")
+func normalizeSubStoreBaseURL(raw string) string {
+	base := strings.TrimRight(strings.TrimSpace(raw), "/")
+	for _, marker := range []string{
+		"/api/wholeFile/", "/api/wholeFiles",
+		"/api/file/", "/api/files",
+		"/api/sub/", "/api/subs",
+		"/api/wholeFile", "/api/file", "/api/sub",
+	} {
+		if idx := strings.Index(base, marker); idx >= 0 {
+			return strings.TrimRight(base[:idx], "/")
+		}
+	}
+	if strings.HasSuffix(base, "/api") {
+		return strings.TrimRight(strings.TrimSuffix(base, "/api"), "/")
+	}
+	return base
+}
+
+func subStoreInspectEndpoint(backend SubStoreBackend, targetKind, name string) string {
+	base := normalizeSubStoreBaseURL(backend.BackendURL)
+	if targetKind == "file" {
+		// In Sub-Store, GET /api/file/:name downloads rendered plain text;
+		// GET /api/wholeFile/:name returns the JSON metadata object.
+		return base + "/api/wholeFile/" + url.PathEscape(name)
+	}
+	return base + "/api/sub/" + url.PathEscape(name)
+}
+
+func subStoreListEndpoint(backend SubStoreBackend, targetKind string) string {
+	base := normalizeSubStoreBaseURL(backend.BackendURL)
+	if targetKind == "file" {
+		return base + "/api/wholeFiles"
+	}
+	return base + "/api/subs"
+}
+
+func subStorePatchEndpoint(backend SubStoreBackend, targetKind, name string) string {
+	base := normalizeSubStoreBaseURL(backend.BackendURL)
 	segment := "sub"
 	if targetKind == "file" {
 		segment = "file"
@@ -431,55 +467,202 @@ func subStoreEndpoint(backend SubStoreBackend, targetKind, name string) string {
 	return base + "/api/" + segment + "/" + url.PathEscape(name)
 }
 
-type subStoreEnvelope struct {
-	Status  string          `json:"status"`
-	Data    json.RawMessage `json:"data"`
-	Message string          `json:"message,omitempty"`
+type subStoreErrorDetail struct {
+	Code    string `json:"code,omitempty"`
+	Type    string `json:"type,omitempty"`
+	Message string `json:"message,omitempty"`
+	Details string `json:"details,omitempty"`
 }
 
-// Inspect performs a read-only GET against external Sub-Store, strictly checks
-// Content-Type (guarding against SPA HTML 200 responses), verifies status and
-// source=="local", and parses data into map[string]json.RawMessage for lossless patching.
-func (c *SubStoreClient) Inspect(ctx context.Context, backend SubStoreBackend, targetKind, name string) (SubStoreInspectResult, error) {
-	endpoint := subStoreEndpoint(backend, targetKind, name)
+type subStoreEnvelope struct {
+	Status  string               `json:"status"`
+	Data    json.RawMessage      `json:"data"`
+	Message string               `json:"message,omitempty"`
+	Error   *subStoreErrorDetail `json:"error,omitempty"`
+}
+
+func (e subStoreEnvelope) errorDetail() string {
+	if e.Error != nil {
+		if msg := strings.TrimSpace(e.Error.Message); msg != "" {
+			if code := strings.TrimSpace(e.Error.Code); code != "" {
+				return code + ": " + msg
+			}
+			return msg
+		}
+		if code := strings.TrimSpace(e.Error.Code); code != "" {
+			return code
+		}
+	}
+	return strings.TrimSpace(e.Message)
+}
+
+func looksLikeHTML(trimmed []byte) bool {
+	head := bytes.ToLower(trimmed[:min(len(trimmed), 512)])
+	return bytes.HasPrefix(head, []byte("<!doctype html")) ||
+		bytes.HasPrefix(head, []byte("<html")) ||
+		bytes.Contains(head, []byte("<html"))
+}
+
+func looksLikeRawSubStoreObject(trimmed []byte) bool {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &raw); err != nil || raw == nil {
+		return false
+	}
+	if _, hasName := raw["name"]; !hasName {
+		return false
+	}
+	for _, k := range []string{"source", "content", "type", "process", "url", "sourceType"} {
+		if _, ok := raw[k]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// decodeSubStoreResponse parses Sub-Store JSON responses resiliently:
+//   - Guards against frontend SPA HTML 200 responses.
+//   - Recognizes valid Sub-Store JSON envelopes even when a proxy or Sub-Store
+//     runtime sends Content-Type: text/plain (or duplicate Content-Type headers).
+//   - Extracts structured Sub-Store error objects ({status:"failed", error:{...}}).
+func decodeSubStoreResponse(resp *http.Response, body []byte, op string) (subStoreEnvelope, error) {
+	ct := strings.ToLower(strings.TrimSpace(strings.Join(resp.Header.Values("Content-Type"), ", ")))
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(body, []byte{0xef, 0xbb, 0xbf}))
+
+	// Try JSON parsing first whenever the body starts with '{', regardless of
+	// whether a reverse proxy / Sub-Store default header sent text/plain.
+	if len(trimmed) > 0 && trimmed[0] == '{' {
+		var env subStoreEnvelope
+		if err := json.Unmarshal(trimmed, &env); err == nil {
+			if env.Status == "success" {
+				if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+					return subStoreEnvelope{}, fmt.Errorf("外部 Sub-Store %s 返回异常状态码 HTTP %d", op, resp.StatusCode)
+				}
+				return env, nil
+			}
+			if env.Status != "" {
+				if detail := env.errorDetail(); detail != "" {
+					return subStoreEnvelope{}, fmt.Errorf("外部 Sub-Store %s 返回 status=%q（HTTP %d: %s）", op, env.Status, resp.StatusCode, detail)
+				}
+				return subStoreEnvelope{}, fmt.Errorf("外部 Sub-Store %s 返回 status=%q（HTTP %d）", op, env.Status, resp.StatusCode)
+			}
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 && looksLikeRawSubStoreObject(trimmed) {
+				return subStoreEnvelope{Status: "success", Data: trimmed}, nil
+			}
+			return subStoreEnvelope{}, fmt.Errorf("外部 Sub-Store %s 返回的 JSON 缺少 status 字段（HTTP %d）", op, resp.StatusCode)
+		}
+	}
+
+	if strings.Contains(ct, "text/html") || looksLikeHTML(trimmed) {
+		return subStoreEnvelope{}, fmt.Errorf("外部 Sub-Store 返回了 HTML 页面而非 JSON（HTTP %d），请求可能落到了前端 SPA，请核对 backendUrl 中的安全路径前缀 SUB_STORE_FRONTEND_BACKEND_PATH", resp.StatusCode)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return subStoreEnvelope{}, fmt.Errorf("外部 Sub-Store %s 返回错误状态码 HTTP %d（Content-Type: %s）", op, resp.StatusCode, ct)
+	}
+	return subStoreEnvelope{}, fmt.Errorf("外部 Sub-Store %s 返回了非 JSON 响应（HTTP %d, Content-Type: %s），请确认 backendUrl 为后端 API 根路径且 targetKind（sub/file）与 Sub-Store 资源类型匹配", op, resp.StatusCode, ct)
+}
+
+func (c *SubStoreClient) doGetRaw(ctx context.Context, backend SubStoreBackend, endpoint string) (*http.Response, []byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return SubStoreInspectResult{}, err
+		return nil, nil, err
 	}
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "xrayctl")
 	for k, v := range backend.Headers {
 		req.Header.Set(k, v)
 	}
 	resp, err := c.httpClient(backend.Timeout.Duration).Do(req)
 	if err != nil {
-		return SubStoreInspectResult{}, fmt.Errorf("连接外部 Sub-Store 失败（请检查网络与地址配置），%w", err)
+		return nil, nil, fmt.Errorf("连接外部 Sub-Store 失败（请检查网络与地址配置），%w", err)
 	}
 	defer resp.Body.Close()
-
 	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxMeshStateFileSize))
+	if err != nil {
+		return nil, nil, err
+	}
+	return resp, body, nil
+}
+
+func (c *SubStoreClient) findInList(ctx context.Context, backend SubStoreBackend, targetKind, name string) (map[string]json.RawMessage, bool, error) {
+	endpoint := subStoreListEndpoint(backend, targetKind)
+	resp, body, err := c.doGetRaw(ctx, backend, endpoint)
+	if err != nil {
+		return nil, false, err
+	}
+	env, err := decodeSubStoreResponse(resp, body, "GET")
+	if err != nil {
+		return nil, false, err
+	}
+	var items []map[string]json.RawMessage
+	if err := json.Unmarshal(env.Data, &items); err != nil {
+		return nil, false, fmt.Errorf("外部 Sub-Store 列表返回的 data 不是有效 JSON 数组")
+	}
+	for _, item := range items {
+		rawName, ok := item["name"]
+		if !ok {
+			continue
+		}
+		var itemName string
+		if json.Unmarshal(rawName, &itemName) == nil && itemName == name {
+			return item, true, nil
+		}
+	}
+	return nil, false, nil
+}
+
+// Inspect performs a read-only GET against external Sub-Store, verifies the
+// response envelope (guarding against SPA HTML 200 responses while tolerating
+// valid JSON returned with non-standard Content-Type headers), checks
+// source=="local", and parses data into map[string]json.RawMessage for lossless patching.
+func (c *SubStoreClient) Inspect(ctx context.Context, backend SubStoreBackend, targetKind, name string) (SubStoreInspectResult, error) {
+	endpoint := subStoreInspectEndpoint(backend, targetKind, name)
+	resp, body, err := c.doGetRaw(ctx, backend, endpoint)
 	if err != nil {
 		return SubStoreInspectResult{}, err
 	}
-	ct := strings.ToLower(resp.Header.Get("Content-Type"))
-	if !strings.Contains(ct, "application/json") {
-		if strings.Contains(ct, "text/html") || bytes.Contains(bytes.ToLower(body[:min(len(body), 512)]), []byte("<html")) {
-			return SubStoreInspectResult{}, fmt.Errorf("外部 Sub-Store 返回了 HTML 页面而非 JSON（HTTP %d），请求可能落到了前端 SPA，请核对 backendUrl 中的安全路径前缀 SUB_STORE_FRONTEND_BACKEND_PATH", resp.StatusCode)
-		}
-		return SubStoreInspectResult{}, fmt.Errorf("外部 Sub-Store 返回了非 JSON 响应（HTTP %d, Content-Type: %s）", resp.StatusCode, ct)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return SubStoreInspectResult{}, fmt.Errorf("外部 Sub-Store GET 返回错误状态码 HTTP %d", resp.StatusCode)
-	}
-	var env subStoreEnvelope
-	if err := json.Unmarshal(body, &env); err != nil {
-		return SubStoreInspectResult{}, fmt.Errorf("解析外部 Sub-Store JSON 响应失败，%w", err)
-	}
-	if env.Status != "success" {
-		return SubStoreInspectResult{}, fmt.Errorf("外部 Sub-Store 返回 status=%q（订阅 %s 可能尚未在 Sub-Store 创建）", env.Status, name)
-	}
+
 	var rawMap map[string]json.RawMessage
-	if err := json.Unmarshal(env.Data, &rawMap); err != nil || rawMap == nil {
-		return SubStoreInspectResult{}, fmt.Errorf("外部 Sub-Store 返回的 data 不是有效 JSON 对象")
+	env, envErr := decodeSubStoreResponse(resp, body, "GET")
+	if envErr == nil {
+		if err := json.Unmarshal(env.Data, &rawMap); err != nil || rawMap == nil {
+			return SubStoreInspectResult{}, fmt.Errorf("外部 Sub-Store 返回的 data 不是有效 JSON 对象")
+		}
+	} else {
+		// Fallback to list endpoint (/api/subs or /api/wholeFiles) when single-item
+		// GET hits a non-JSON 200 (e.g. legacy route), 404, or Sub-Store's missing-sub
+		// HTTP 500 bug, unless the response was clearly an SPA HTML page.
+		if strings.Contains(envErr.Error(), "HTML 页面") {
+			return SubStoreInspectResult{}, envErr
+		}
+		foundItem, found, listErr := c.findInList(ctx, backend, targetKind, name)
+		if listErr != nil {
+			// If targetKind=="file" and wholeFile/wholeFiles aren't implemented on a mock/older server,
+			// try GET /api/file/:name strictly if it returns a JSON object.
+			if targetKind == "file" {
+				legacyResp, legacyBody, lErr := c.doGetRaw(ctx, backend, subStorePatchEndpoint(backend, targetKind, name))
+				if lErr == nil {
+					if lEnv, lDecErr := decodeSubStoreResponse(legacyResp, legacyBody, "GET"); lDecErr == nil {
+						if json.Unmarshal(lEnv.Data, &rawMap) == nil && rawMap != nil {
+							envErr = nil
+						}
+					}
+				}
+			}
+			if envErr != nil {
+				return SubStoreInspectResult{}, envErr
+			}
+		} else if !found {
+			kindLabel, otherKind, otherLabel := "订阅", "file", "文件"
+			if targetKind == "file" {
+				kindLabel, otherKind, otherLabel = "文件", "sub", "订阅"
+			}
+			if _, foundOther, oErr := c.findInList(ctx, backend, otherKind, name); oErr == nil && foundOther {
+				return SubStoreInspectResult{}, fmt.Errorf("外部 Sub-Store 中不存在%s %q，但检测到同名的%s，请在 cluster.yaml 中设置 targetKind: %s", kindLabel, name, otherLabel, otherKind)
+			}
+			return SubStoreInspectResult{}, fmt.Errorf("外部 Sub-Store 中不存在%s %q（请先在 Sub-Store 创建同名的本地%s，或核对 targetKind=%s）", kindLabel, name, kindLabel, targetKind)
+		} else {
+			rawMap = foundItem
+		}
 	}
 
 	res := SubStoreInspectResult{
@@ -493,8 +676,12 @@ func (c *SubStoreClient) Inspect(ctx context.Context, backend SubStoreBackend, t
 			res.Source = src
 		}
 	}
-	if targetKind != "file" && res.Source != "" && res.Source != "local" {
-		return SubStoreInspectResult{}, fmt.Errorf("拒绝覆盖非本地订阅 %s（source=%q，仅允许 source=\"local\"）", name, res.Source)
+	if res.Source != "" && res.Source != "local" {
+		kindLabel := "订阅"
+		if targetKind == "file" {
+			kindLabel = "文件"
+		}
+		return SubStoreInspectResult{}, fmt.Errorf("拒绝覆盖非本地%s %s（source=%q，仅允许 source=\"local\"）", kindLabel, name, res.Source)
 	}
 	if rawProc, ok := rawMap["process"]; ok {
 		var procs []json.RawMessage
@@ -553,13 +740,14 @@ func (c *SubStoreClient) Push(ctx context.Context, backend SubStoreBackend, agg 
 		return false, err
 	}
 
-	endpoint := subStoreEndpoint(backend, agg.TargetKind, agg.Name)
+	endpoint := subStorePatchEndpoint(backend, agg.TargetKind, agg.Name)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, endpoint, bytes.NewReader(patchBody))
 	if err != nil {
 		return false, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "xrayctl")
 	for k, v := range backend.Headers {
 		req.Header.Set(k, v)
 	}
@@ -577,24 +765,7 @@ func (c *SubStoreClient) Push(ctx context.Context, backend SubStoreBackend, agg 
 	if err != nil {
 		return false, err
 	}
-	ct := strings.ToLower(resp.Header.Get("Content-Type"))
-	if !strings.Contains(ct, "application/json") {
-		err = fmt.Errorf("外部 Sub-Store PATCH 返回了非 JSON 响应（HTTP %d, Content-Type: %s）", resp.StatusCode, ct)
-		if meta != nil {
-			meta.LastError = err.Error()
-		}
-		return false, err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		err = fmt.Errorf("外部 Sub-Store PATCH 返回 HTTP %d", resp.StatusCode)
-		if meta != nil {
-			meta.LastError = err.Error()
-		}
-		return false, err
-	}
-	var env subStoreEnvelope
-	if err := json.Unmarshal(body, &env); err != nil || env.Status != "success" {
-		err = fmt.Errorf("外部 Sub-Store PATCH 未返回 success（status=%q）", env.Status)
+	if _, err := decodeSubStoreResponse(resp, body, "PATCH"); err != nil {
 		if meta != nil {
 			meta.LastError = err.Error()
 		}

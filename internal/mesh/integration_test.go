@@ -671,3 +671,150 @@ subscriptions:
 		t.Fatalf("expected roleByRegion TW->exit to be hot-reloaded before bootstrap, got %q", resp.Role)
 	}
 }
+
+func TestSubStoreRecognitionTextPlainJSONWholeFileAndFallback(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	subs := map[string]map[string]any{
+		"plain-ct-sub": {
+			"name":    "plain-ct-sub",
+			"source":  "local",
+			"content": "old",
+			"icon":    "https://example.com/icon.png",
+		},
+	}
+	files := map[string]map[string]any{
+		"direct-nodes": {
+			"name":    "direct-nodes",
+			"source":  "local",
+			"content": "vless://old",
+			"process": []map[string]any{{"type": "Quick Setting Operator"}},
+		},
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		// Real Sub-Store GET /api/file/:name returns rendered text/plain; charset=utf-8!
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/sec/api/file/"):
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			io.WriteString(w, "vless://rendered-plain-text\n")
+		// Real Sub-Store GET /api/wholeFile/:name returns JSON metadata!
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/sec/api/wholeFile/"):
+			name := strings.TrimPrefix(r.URL.Path, "/sec/api/wholeFile/")
+			obj, ok := files[name]
+			if !ok {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusNotFound)
+				json.NewEncoder(w).Encode(map[string]any{"status": "failed", "error": map[string]any{"code": "FILE_NOT_FOUND", "message": "File does not exist"}})
+				return
+			}
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": obj})
+		case r.Method == http.MethodGet && r.URL.Path == "/sec/api/wholeFiles":
+			list := make([]map[string]any, 0, len(files))
+			for _, f := range files {
+				list = append(list, f)
+			}
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": list})
+		case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/sec/api/file/"):
+			name := strings.TrimPrefix(r.URL.Path, "/sec/api/file/")
+			var next map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&next); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			files[name] = next
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": next})
+		// Simulate Sub-Store/proxy returning valid JSON with Content-Type: text/plain; charset=utf-8 (and BOM) + missing-sub HTTP 500.
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/sec/api/sub/"):
+			name := strings.TrimPrefix(r.URL.Path, "/sec/api/sub/")
+			obj, ok := subs[name]
+			if !ok {
+				// Official Sub-Store subscriptions.js crashes with 500 when sub is missing.
+				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+				w.WriteHeader(http.StatusInternalServerError)
+				io.WriteString(w, "TypeError: Cannot convert undefined or null to object")
+				return
+			}
+			w.Header().Add("Content-Type", "text/plain; charset=utf-8")
+			raw, _ := json.Marshal(map[string]any{"status": "success", "data": obj})
+			w.Write(append([]byte{0xef, 0xbb, 0xbf}, raw...))
+		case r.Method == http.MethodGet && r.URL.Path == "/sec/api/subs":
+			list := make([]map[string]any, 0, len(subs))
+			for _, s := range subs {
+				list = append(list, s)
+			}
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": list})
+		case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/sec/api/sub/"):
+			name := strings.TrimPrefix(r.URL.Path, "/sec/api/sub/")
+			var next map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&next); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			subs[name] = next
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": next})
+		default:
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			io.WriteString(w, "vless://not-json-at-all")
+		}
+	}))
+	defer srv.Close()
+
+	client := &SubStoreClient{}
+	// Also test backendUrl normalization when user appends /api or /api/subs.
+	backend := SubStoreBackend{
+		BackendURL: srv.URL + "/sec/api/subs",
+		Timeout:    Duration{5 * time.Second},
+	}
+
+	// 1. Valid JSON served with Content-Type: text/plain; charset=utf-8 + UTF-8 BOM must succeed for BOTH Inspect and Push!
+	inspSub, err := client.Inspect(ctx, backend, "sub", "plain-ct-sub")
+	if err != nil || inspSub.Source != "local" {
+		t.Fatalf("text/plain JSON envelope should be recognized: %+v (%v)", inspSub, err)
+	}
+	var subMeta SubPushMeta
+	pushed, err := client.Push(ctx, backend, AggregatedSubscription{
+		Name: "plain-ct-sub", TargetKind: "sub", Format: "uri",
+		Routes: []PublishedRoute{{DisplayName: "r1"}}, Content: []byte("vless://new\n"), SubRevision: "rev-1",
+	}, &subMeta, false)
+	if err != nil || !pushed {
+		t.Fatalf("PATCH with text/plain JSON response failed: pushed=%v err=%v", pushed, err)
+	}
+
+	// 2. targetKind="file" must GET /api/wholeFile/:name (avoiding GET /api/file/:name text/plain download) and PATCH /api/file/:name!
+	inspFile, err := client.Inspect(ctx, SubStoreBackend{BackendURL: srv.URL + "/sec/api/wholeFile/direct-nodes", Timeout: Duration{5 * time.Second}}, "file", "direct-nodes")
+	if err != nil || inspFile.Source != "local" || inspFile.ProcessCount != 1 {
+		t.Fatalf("file inspect via /api/wholeFile failed: %+v (%v)", inspFile, err)
+	}
+	var fileMeta SubPushMeta
+	pushed, err = client.Push(ctx, SubStoreBackend{BackendURL: srv.URL + "/sec", Timeout: Duration{5 * time.Second}}, AggregatedSubscription{
+		Name: "direct-nodes", TargetKind: "file", Format: "uri",
+		Routes: []PublishedRoute{{DisplayName: "r1"}}, Content: []byte("vless://updated-file\n"), SubRevision: "rev-f1",
+	}, &fileMeta, false)
+	if err != nil || !pushed {
+		t.Fatalf("file PATCH failed: pushed=%v err=%v", pushed, err)
+	}
+	mu.Lock()
+	gotFileContent := files["direct-nodes"]["content"]
+	mu.Unlock()
+	if gotFileContent != "vless://updated-file\n" {
+		t.Fatalf("file content not updated via PATCH /api/file/:name: %v", gotFileContent)
+	}
+
+	// 3. When targetKind="sub" misses and direct-nodes exists as a Sub-Store file, report actionable targetKind: file hint!
+	if _, err := client.Inspect(ctx, SubStoreBackend{BackendURL: srv.URL + "/sec", Timeout: Duration{5 * time.Second}}, "sub", "direct-nodes"); err == nil || !strings.Contains(err.Error(), "targetKind: file") {
+		t.Fatalf("expected targetKind: file hint when resource exists as file, got: %v", err)
+	}
+
+	// 4. Genuine non-JSON plain text on HTTP 200 must still be rejected cleanly!
+	if _, err := client.Inspect(ctx, SubStoreBackend{BackendURL: srv.URL + "/wrong-prefix", Timeout: Duration{5 * time.Second}}, "sub", "x"); err == nil || !strings.Contains(err.Error(), "非 JSON 响应") {
+		t.Fatalf("genuine plain-text 200 response must still fail, got: %v", err)
+	}
+}
