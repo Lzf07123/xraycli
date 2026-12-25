@@ -79,6 +79,46 @@ func prepareVerification(ctx context.Context, version, sni string) (routeVerifie
 	}, nil
 }
 
+// preflightCandidateUpstream checks a single candidate upstream in isolation
+// during mesh reconciliation so one bad peer never blocks healthy peers.
+func (d deployment) preflightCandidateUpstream(ctx context.Context, sni string, up upstream) (reason string, err error) {
+	if up.protocol() == hy2 {
+		if d.prepareVerify == nil {
+			return "", nil
+		}
+		verify, err := d.prepareVerify(ctx, core.Version, sni)
+		if err != nil {
+			return "preflight_failed_udp_sg", fmt.Errorf("Hy2 上游 %s 预检准备失败，%w", up.Name, err)
+		}
+		attempt, stop := context.WithTimeout(ctx, 15*time.Second)
+		defer stop()
+		if err := verify(attempt, node{SNI: sni, remote: &up}); err != nil {
+			return "preflight_failed_udp_sg", fmt.Errorf("Hy2 上游 %s QUIC 预检失败（请检查落地云安全组 UDP 放行与证书指纹）", up.Name)
+		}
+		return "", nil
+	}
+	if d.checkUpstream != nil {
+		if err := d.checkUpstream(withProbeTarget(ctx, sni), up); err != nil {
+			if up.isProxy() {
+				return "preflight_failed_proxy", fmt.Errorf("代理上游 %s 预检失败", up.Name)
+			}
+			return "preflight_failed_tcp", fmt.Errorf("上游 %s TCP 预检失败（请检查公网端口放行）", up.Name)
+		}
+	}
+	if up.isProxy() && d.prepareVerify != nil {
+		verify, err := d.prepareVerify(ctx, core.Version, sni)
+		if err != nil {
+			return "preflight_failed_proxy", err
+		}
+		attempt, stop := context.WithTimeout(ctx, 15*time.Second)
+		defer stop()
+		if err := verify(attempt, node{SNI: sni, remote: &up}); err != nil {
+			return "preflight_failed_proxy", fmt.Errorf("代理上游 %s 转发预检失败", up.Name)
+		}
+	}
+	return "", nil
+}
+
 // Exercise remote QUIC or proxy transport, authentication and trust before the
 // running entry is touched. A raw TCP/UDP dial alone cannot verify forwarding.
 func (d deployment) preflightRemotes(n node) error {
@@ -236,13 +276,50 @@ func (d deployment) verifyRoutes(version string, n node, failFast bool) ([]route
 }
 
 func (d deployment) verifyAvailable(version string, n node, failFast, tcp, udp bool) ([]routeResult, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
+	return d.verifyFiltered(version, n, failFast, tcp, udp, nil)
+}
+
+func (d deployment) verifyFiltered(version string, n node, failFast, tcp, udp bool, onlyRoutes []string) ([]routeResult, error) {
 	upstreams := make(map[string]upstream, len(n.Upstreams))
 	for _, up := range n.Upstreams {
 		upstreams[up.Name] = up
 	}
-	paths := n.paths()
+	allPaths := n.paths()
+	paths := allPaths
+	if len(onlyRoutes) > 0 {
+		want := make(map[string]bool, len(onlyRoutes))
+		for _, name := range onlyRoutes {
+			want[name] = true
+		}
+		var filtered []route
+		var controlAdded bool
+		for _, p := range allPaths {
+			if want[p.name] {
+				filtered = append(filtered, p)
+			} else if !controlAdded {
+				// Include at least one unchanged route as a healthy control.
+				filtered = append(filtered, p)
+				controlAdded = true
+			}
+		}
+		if len(filtered) > 0 {
+			paths = filtered
+		}
+	}
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	// Dynamic batch timeout scales with route count; concurrency up to 4 when checking larger sets.
+	batchTimeout := time.Minute
+	if scaled := time.Duration(len(paths)) * 15 * time.Second; scaled > batchTimeout {
+		batchTimeout = min(scaled, 5*time.Minute)
+	}
+	concurrency := 2
+	if len(paths) > 4 || len(onlyRoutes) > 0 {
+		concurrency = 4
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), batchTimeout)
+	defer cancel()
 	routes := make([]routeResult, len(paths))
 	for i, p := range paths {
 		up, isUp := upstreams[p.name]
@@ -266,7 +343,7 @@ func (d deployment) verifyAvailable(version string, n node, failFast, tcp, udp b
 		}
 		return routes, fmt.Errorf("无法开始线路验证，%w", err)
 	}
-	results, err := runChecks(ctx, len(routes), 2, failFast, func(ctx context.Context, i int) error {
+	results, err := runChecks(ctx, len(routes), concurrency, failFast, func(ctx context.Context, i int) error {
 		attempt, stop := context.WithTimeout(ctx, 15*time.Second)
 		defer stop()
 		if routes[i].Reason == "entry_unavailable" {

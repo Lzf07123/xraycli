@@ -23,6 +23,9 @@ func (r route) emergency() bool { return r.protocol == hy2 || r.exit == hy2 }
 func linkKey(protocol, name string) string { return protocol + "/" + name }
 
 func (n node) paths() []route {
+	if n.Mesh != nil && n.Mesh.NoProxy {
+		return nil
+	}
 	var paths []route
 	for _, protocol := range []string{vless, hy2} {
 		if protocol == hy2 && n.Hy2 == nil {
@@ -105,6 +108,23 @@ func (n node) linkBase(protocol, name string) string {
 			return "V"
 		}
 	}
+	// Cluster nodes use Layer 4 unified naming with xrayctl- prefix and Cluster NodeName.
+	if n.Mesh != nil && n.Mesh.NodeName != "" {
+		base := "xrayctl-" + n.Mesh.NodeName + code(protocol)
+		if name == directRoute {
+			return base + "direct"
+		}
+		for _, up := range n.Upstreams {
+			if up.Name == name {
+				exitLabel := up.PeerName
+				if exitLabel == "" {
+					exitLabel = region(name)
+				}
+				return base + "to" + exitLabel + code(up.protocol())
+			}
+		}
+		return ""
+	}
 	base := region(n.entryLabel()) + code(protocol)
 	if name == directRoute {
 		return base + "direct"
@@ -125,11 +145,12 @@ func (n node) linkName(protocol, name string) string {
 	return n.linkBase(protocol, name) + "-" + suffix
 }
 
-// Keep pure VLESS revisions on their original naming scheme. Once either
-// segment uses Hy2, persist link identities independently of names and ports.
+// Keep standalone pure VLESS revisions on their original naming scheme.
+// Mesh nodes and Hy2-enabled revisions always persist link identities
+// independently of names and ports.
 func (n *node) prepareLinks(r request) error {
 	paths := n.paths()
-	if n.Links == nil && n.Hy2 == nil {
+	if n.Mesh == nil && n.Links == nil && n.Hy2 == nil {
 		mixed := false
 		for _, p := range paths {
 			mixed = mixed || p.emergency()
@@ -137,6 +158,10 @@ func (n *node) prepareLinks(r request) error {
 		if !mixed {
 			return nil
 		}
+	}
+	if len(paths) == 0 && n.Mesh != nil && n.Mesh.NoProxy {
+		n.Links = nil
+		return nil
 	}
 	old := n.Links
 	n.Links = make(map[string]linkIdentity, len(paths))
@@ -149,6 +174,11 @@ func (n *node) prepareLinks(r request) error {
 	for _, p := range paths {
 		key := linkKey(p.protocol, p.name)
 		link := old[key]
+		if link.Suffix == "" && link.Auth == "" && r.restoredLinks != nil {
+			if restored, ok := r.restoredLinks[key]; ok {
+				link = restored
+			}
+		}
 		full := n.linkBase(p.protocol, p.name) + "-" + link.Suffix
 		if link.Suffix != "" && !taken[full] {
 			taken[full] = true

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -9,8 +10,10 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"time"
 
 	"xrayctl/internal/core"
+	"xrayctl/internal/mesh"
 )
 
 type uninstallOptions struct {
@@ -372,15 +375,21 @@ func (d deployment) uninstallWithOptions(opts uninstallOptions) error {
 
 	var unknownDirEntries []string
 	var revsDirExists bool
+	meshDir := meshDirForState(opts.path)
+	_, meshStatErr := os.Lstat(meshDir)
+	meshExists := meshStatErr == nil
 	if opts.purge && d.service.unit != "" && dirExists {
 		unknownDirEntries, revsDirExists, err = planStateDirCleanup(opts.path, dir, d.service.unit, revReport, &report)
 		if err != nil {
 			return err
 		}
+		if meshExists {
+			report.Directories = append(report.Directories, cleanupDirItem{Path: meshDir, Action: "remove_if_empty"})
+		}
 	}
 
 	hasWork := old.Schema != "" || hasPending || hasServiceWork || len(changes) > 0 || len(plannedCores) > 0 ||
-		(opts.purge && (len(plannedRevs) > 0 || revsDirExists || dirExists))
+		(opts.purge && (len(plannedRevs) > 0 || revsDirExists || dirExists || meshExists))
 	if !hasWork {
 		if opts.jsonOutput {
 			_, err := opts.out.Write(asJSON(report))
@@ -486,7 +495,40 @@ func (d deployment) uninstallWithOptions(opts uninstallOptions) error {
 	}
 
 	if opts.purge && d.service.unit != "" && dirExists && phase2Err == nil {
-		cleanupStateDirectories(opts.path, dir, &unlock, revReport, unknownDirEntries, &report)
+		// Clean up cluster state & mesh systemd units if joined.
+		if meshExists {
+			// Best-effort draining notification when purging a live member node.
+			if filepath.Dir(d.service.unit) == "/etc/systemd/system" {
+				if id, idErr := mesh.LoadAgentIdentity(meshDir); idErr == nil && !id.IsControlPlane && len(id.ControlPlanes) > 0 {
+					rt := defaultMeshRuntime(d, opts.path)
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					if dial, cleanup, dErr := rt.dialControlPlane(ctx, id.ControlPlanes[0]); dErr == nil {
+						if ag, agErr := mesh.NewNodeAgent(meshDir, dial); agErr == nil {
+							_ = ag.SendDraining(ctx)
+							ag.Close()
+						}
+						cleanup()
+					}
+					cancel()
+				}
+			}
+			ms := meshSystemd{unitDir: filepath.Dir(d.service.unit), ctl: d.service.ctl, label: d.service.label}
+			if _, rmErr := ms.removeUnits(); rmErr != nil {
+				report.Warnings = append(report.Warnings, fmt.Sprintf("部分集群托管单元移除告警（%v）", rmErr))
+			}
+			if err := os.RemoveAll(meshDir); err != nil {
+				phase2Err = errors.Join(phase2Err, fmt.Errorf("无法清理集群目录 %s，%w", meshDir, err))
+			} else {
+				for i := range report.Directories {
+					if report.Directories[i].Path == meshDir {
+						report.Directories[i].Action = "removed"
+					}
+				}
+			}
+		}
+		if phase2Err == nil {
+			cleanupStateDirectories(opts.path, dir, &unlock, revReport, unknownDirEntries, &report)
+		}
 	}
 
 	if phase2Err != nil {
@@ -627,9 +669,17 @@ func planStateDirCleanup(statePath, dir, managedUnit string, revReport *cleanupR
 		base + ".lock":    true,
 		"server.json":     true,
 		"revisions":       true,
+		"mesh":            true,
 	}
 	if managedUnit != "" && filepath.Dir(managedUnit) == dir {
 		allowed[filepath.Base(managedUnit)] = true
+		for _, u := range allMeshUnits {
+			allowed[u] = true
+		}
+	}
+	// If running on a joined node, best-effort note that purge will also tear down cluster state.
+	if _, err := mesh.LoadAgentIdentity(meshDirForState(statePath)); err == nil && !report.Applied {
+		report.Warnings = append(report.Warnings, "检测到本机已加入集群，--purge --apply 将同时移除集群守护单元与 "+meshDirForState(statePath)+" 目录")
 	}
 	var unknown []string
 	revsExists := false

@@ -38,19 +38,20 @@ const help = "xrayctl " + cliVersion + " · RHEL 系 VLESS + REALITY + Vision �
 	"  up --allow-direct | --no-direct               中转时启用或停用本机直出线路\n" +
 	"  up --hy2 [--hy2-port same|端口] | --no-hy2   启用或关闭应急 UDP 入口，省略保留原设置\n" +
 	"  up --force                                    覆盖与修订不一致的托管 server.json，可用 plan --force 预览\n" +
-	"  list [--json]                                 列出本机入口的全部可导出线路，不显示凭据\n" +
-	"  upstream list | add | update | remove | clear 管理上游（支持 VLESS、Hy2、SOCKS5、HTTP/HTTPS），clear 恢复直连\n" +
+	"  list [--cluster] [--json]                     列出本机或集群订阅的全部可导出线路，不显示凭据\n" +
+	"  upstream list | add | update | remove | clear | detach | policy | sync  管理静态与集群托管上游\n" +
 	"  upstream prune [--apply]                      预览或一键清理连续两次转发失败的上游\n" +
+	"  mesh init | token | join | leave | apply | rollout | nodes | node | sub | events | status  集群组网与声明式编排\n" +
 	"  tag list | add | remove | set                 管理入口标签，用 tag -h 查看参数\n" +
 	"  history [--json]                              列出本节点保留的完整修订，标出当前和上一修订\n" +
 	"  diff [--from 编号] [--to 编号] [--json]       比较本节点修订，默认从上一修订到当前修订\n" +
-	"  doctor [--json]                               一次检查修订、服务、监听、防火墙、SNI 和各条线路\n" +
+	"  doctor [--cluster] [--json]                   一次检查修订、服务、监听、防火墙、SNI、线路或全网集群收敛\n" +
 	"  sni list | best | check                       列出候选、推荐站点或检查当前 SNI，后两项支持 --json\n" +
 	"  verify [--json]                               验证各入口和目标 TLS 握手，汇总各条线路结果\n" +
 	"  plan [--json]                                 预览配置、服务与规则变更\n" +
 	"  up --upgrade-core                             迁移到内置核心版本\n" +
 	"  status [--json=false]                          检查服务、活动区域与防火墙规则\n" +
-	"  export [--protocol vless|hy2] [--direct | --upstream 名称]  默认仅导出日常线路，支持 --format uri|stash|shadowrocket|substore|substore-jsonl|universal|json 和 --out 文件\n" +
+	"  export [--cluster --sub 订阅名] [--protocol vless|hy2] [--direct | --upstream 名称]  导出本机或集群订阅线路\n" +
 	"  export --format universal-script              输出 Sub-Store 脚本，配合 universal 单行节点按客户端适配\n" +
 	"  rollback [--revision 修订号] [--dry-run]       回到指定修订，省略时切换到上一修订\n" +
 	"  recover [--apply]                              预览或恢复中断的变更\n" +
@@ -129,12 +130,17 @@ type cliOptions struct {
 	resolvePending bool
 	direct         bool
 	query          bool
+	cluster        bool
+	internal       bool
 	format         string
 	out            string
 	route          string
 	from           string
 	to             string
 	protocol       string
+	sub            string
+	nodeFilter     string
+	roleFilter     string
 }
 
 func buildCommandFlagSet(action string, opts *cliOptions) (*flag.FlagSet, bool) {
@@ -181,7 +187,13 @@ func buildCommandFlagSet(action string, opts *cliOptions) (*flag.FlagSet, bool) 
 	case "list", "upstream list", "tag list", "history":
 		opts.query = true
 		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 列出配置，不输出凭据")
-	case "upstream add", "upstream update", "upstream remove", "upstream clear":
+		if action == "list" {
+			fs.BoolVar(&opts.cluster, "cluster", false, "在控制机上按订阅列出全网集群线路，不输出凭据")
+			fs.StringVar(&opts.sub, "sub", "", "配合 --cluster 仅列出指定订阅")
+			fs.StringVar(&opts.nodeFilter, "node", "", "配合 --cluster 仅列出指定集群节点")
+			fs.StringVar(&opts.roleFilter, "role", "", "配合 --cluster 按入口角色过滤")
+		}
+	case "upstream add", "upstream update", "upstream remove", "upstream clear", "upstream detach":
 		r.edit = action
 		if action != "upstream clear" {
 			fs.Func("name", "上游名称，区分大小写，未命名上游使用 default", func(name string) error {
@@ -191,6 +203,9 @@ func buildCommandFlagSet(action string, opts *cliOptions) (*flag.FlagSet, bool) 
 				r.upstreamName = name
 				return nil
 			})
+		}
+		if action == "upstream clear" {
+			fs.BoolVar(&r.includeManaged, "include-managed", false, "同时清空集群自动托管的上游（默认仅清理静态上游）")
 		}
 		if action == "upstream add" || action == "upstream update" {
 			fs.Func("file", "只含一条上游链接的私有文件", func(path string) error {
@@ -204,6 +219,10 @@ func buildCommandFlagSet(action string, opts *cliOptions) (*flag.FlagSet, bool) 
 		if action == "upstream add" {
 			fs.BoolVar(&r.allowDirect, "allow-direct", false, "同时启用本机直出，首次添加上游默认关闭直出，已有上游时默认保留原设置")
 		}
+	case "upstream sync":
+		fs.BoolVar(&opts.apply, "apply", false, "执行本机集群协议与上游协调对账，默认仅预览")
+		fs.BoolVar(&opts.internal, "internal", false, "供后台 systemd 单元调用（遵循重启冷却窗口）")
+		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出协调预览或结果")
 	case "tag add", "tag remove", "tag set":
 		r.edit = action
 		fs.Func("tag", "入口标签，可重复指定，set 传单个空字符串清空", r.setTag)
@@ -213,6 +232,9 @@ func buildCommandFlagSet(action string, opts *cliOptions) (*flag.FlagSet, bool) 
 		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 显示修订差异，不输出凭据")
 	case "verify", "doctor":
 		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 汇总本机检查与各条线路结果，公网入口和出口 IP 未验证")
+		if action == "doctor" {
+			fs.BoolVar(&opts.cluster, "cluster", false, "在控制机上执行全网收敛、租约与 Sub-Store 一致性全局巡检")
+		}
 	case "rollback":
 		r.rollback = true
 		fs.Func("revision", "要恢复的完整修订号，自动化重试时固定使用同一编号", revisionFlag(&r.revision))
@@ -238,6 +260,8 @@ func buildCommandFlagSet(action string, opts *cliOptions) (*flag.FlagSet, bool) 
 			fs.StringVar(&r.path, "state", defaultState, "独立 select 使用的状态文件")
 		}
 	case "export":
+		fs.BoolVar(&opts.cluster, "cluster", false, "在控制机上导出集群订阅有效线路")
+		fs.StringVar(&opts.sub, "sub", "", "配合 --cluster 导出指定 Sub-Store 订阅切片")
 		fs.StringVar(&opts.protocol, "protocol", vless, "客户端入口协议 vless 或 hy2，默认不导出 Hy2 上游")
 		fs.BoolVar(&opts.direct, "direct", false, "仅导出本机直出线路，与 --upstream 互斥")
 		fs.Func("upstream", "按名称导出单条中转线路", func(name string) error {
@@ -290,19 +314,40 @@ func Run(args []string, source core.Source) error {
 	if action == "sni" {
 		return runSNI(args[1:], os.Stdout)
 	}
+	if action == "mesh" {
+		d := deployment{
+			service:       systemService(),
+			fw:            firewallCLI,
+			offlineFw:     offlineFirewallCLI,
+			probe:         probe.Check,
+			checkUpstream: probeUpstream,
+			measure:       probe.Measure,
+			prepareVerify: prepareVerification,
+			install:       func(path string, before func() error) error { return ensureCore(path, source, before) },
+			discardCore:   discardCore,
+			validate:      func(b bundle) error { return verifyConfigs(corePath, b) },
+		}
+		return runMeshCommand(args[1:], defaultMeshRuntime(d, defaultState))
+	}
 	if action == "upstream" || action == "tag" {
 		if len(args) == 1 || args[1] == "-h" || args[1] == "--help" {
 			if action == "upstream" {
-				fmt.Println("xrayctl upstream list [--json]\n  upstream add --name 名称 --file 文件 [--allow-direct]\n  upstream update --name 名称 --file 文件\n  upstream remove --name 名称\n  upstream clear")
+				fmt.Println("xrayctl upstream list [--json]\n  upstream add --name 名称 --file 文件 [--allow-direct]\n  upstream update --name 名称 --file 文件\n  upstream remove --name 名称\n  upstream detach --name 名称\n  upstream clear [--include-managed]\n  upstream policy show | set ...\n  upstream sync [--apply] [--json]")
 				fmt.Println("  upstream prune [--apply]  清理连续两次转发失败的上游，默认仅预览，保留直出和至少一条上游")
 				fmt.Println("链接文件支持 VLESS、Hysteria2、SOCKS5 和 HTTP/HTTPS 代理")
-				fmt.Println("首次添加上游默认关闭本机直出，加 --allow-direct 同时保留直出；clear 移除全部上游并恢复直连")
+				fmt.Println("首次添加上游默认关闭本机直出，加 --allow-direct 同时保留直出；clear 默认仅移除静态上游并恢复直连")
 			} else {
 				fmt.Println("xrayctl tag list [--json]\n  tag add --tag 标签\n  tag remove --tag 标签\n  tag set --tag 标签")
 				fmt.Println("可重复指定 --tag，使用 tag set --tag \"\" 清空")
 			}
 			fmt.Println("增删改命令添加 --dry-run 可预览变更，预览支持 --json")
 			return nil
+		}
+		if action == "upstream" && args[1] == "policy" {
+			if err := checkPlatform(); err != nil {
+				return err
+			}
+			return runUpstreamPolicyCommand(args[2:], defaultState, os.Stdout)
 		}
 		action += " " + args[1]
 		args = args[1:]
@@ -344,6 +389,15 @@ func Run(args []string, source core.Source) error {
 			return errors.New("--direct 与 --upstream 互斥")
 		}
 		route = directRoute
+	}
+	if action == "export" && opts.cluster && (direct || route != "") {
+		return errors.New("export --cluster 与 --direct / --upstream 互斥，请使用 --sub 指定订阅")
+	}
+	if action == "export" && !opts.cluster && opts.sub != "" {
+		return errors.New("--sub 需配合 --cluster 使用")
+	}
+	if action == "list" && !opts.cluster && (opts.sub != "" || opts.nodeFilter != "" || opts.roleFilter != "") {
+		return errors.New("--sub、--node、--role 需配合 --cluster 使用")
 	}
 	if action == "export" && strings.EqualFold(format, "universal-script") {
 		if route != "" || protocol == hy2 {
@@ -390,6 +444,9 @@ func Run(args []string, source core.Source) error {
 		return showDiff(path, from, to, jsonOutput, os.Stdout)
 	}
 	if query {
+		if action == "list" && opts.cluster {
+			return showClusterList(path, opts.sub, opts.nodeFilter, opts.roleFilter, jsonOutput, os.Stdout)
+		}
 		return showInventory(path, action, jsonOutput, os.Stdout)
 	}
 	r.path = path
@@ -425,6 +482,9 @@ func Run(args []string, source core.Source) error {
 		d.service = service{}
 	}
 	if diagnostic {
+		if action == "doctor" && opts.cluster {
+			return runClusterDoctor(path, jsonOutput, os.Stdout)
+		}
 		if action == "doctor" || jsonOutput {
 			result, checkErr := d.inspectCurrent(path, action == "doctor")
 			return result.write(os.Stdout, jsonOutput, checkErr)
@@ -438,6 +498,23 @@ func Run(args []string, source core.Source) error {
 	switch action {
 	case "status":
 		return d.status(path, jsonOutput, os.Stdout)
+	case "upstream sync":
+		res, err := d.reconcileMeshNode(path, apply, !opts.internal, nil)
+		if jsonOutput {
+			_, werr := os.Stdout.Write(asJSON(res))
+			return errors.Join(err, werr)
+		}
+		if err != nil {
+			return err
+		}
+		if !apply {
+			fmt.Fprintf(os.Stdout, "协调预览 · 节点 %s · gen=%d · Hy2=%s · 托管上游 %d 条 %v · 变更=%t\n仅预览，添加 --apply 执行对账。\n",
+				res.NodeName, res.DesiredGen, res.Hy2Action, len(res.ManagedUpstreams), res.ManagedUpstreams, res.Changed)
+			return nil
+		}
+		fmt.Fprintf(os.Stdout, "协调完成 · 节点 %s · applied_gen=%d · 状态 %s · 托管上游 %d 条\n",
+			res.NodeName, res.AppliedGen, res.Phase, len(res.ManagedUpstreams))
+		return nil
 	case "recover":
 		return d.recover(path, apply)
 	case "prune":
@@ -464,6 +541,19 @@ func Run(args []string, source core.Source) error {
 			out:            os.Stdout,
 		})
 	case "export":
+		if opts.cluster {
+			protoFilter := ""
+			formatExplicit := ""
+			fs.Visit(func(f *flag.Flag) {
+				if f.Name == "protocol" {
+					protoFilter = protocol
+				}
+				if f.Name == "format" {
+					formatExplicit = format
+				}
+			})
+			return exportCluster(path, opts.sub, formatExplicit, protoFilter, out, os.Stdout)
+		}
 		return exportProtocol(path, format, out, route, protocol)
 	case "select":
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

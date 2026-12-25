@@ -21,6 +21,7 @@ flowchart TD
 - 根包选择构建方式，将核心来源传入 [app.Run](../internal/app/cli.go)。这让 `go build .` 继续使用根目录下的 `bin/`，同时保留完整包的外置 ZIP 方式。
 - [internal/probe](../internal/probe/) 只负责检查候选项。是否复用旧值、是否排除当前端口或站点由 [selection.go](../internal/app/selection.go) 决定。
 - [internal/core](../internal/core/) 保存固定版本列表（`PinnedVersions`）和两种架构的预期摘要，校验压缩包及其中的可执行文件。落盘权限、SELinux 标签和核心进程验证由 [install.go](../internal/app/install.go) 处理。
+- [internal/mesh](../internal/mesh/) 实现集群自动发现、Ed25519 Cluster CA 与 TLS Bootstrapping、YAML 声明式编译器（`ClusterSpec`）、节点本机协调器、可观测三代版本/6 项 Conditions/环形事件流，以及外部 Sub-Store 按订阅双层去重与无损 `GET → Merge → PATCH` 推送。详见[集群自动发现与声明式编排设计方案](集群自动发现与声明式编排设计方案.md)。
 
 ## 一次部署的顺序
 
@@ -47,6 +48,8 @@ flowchart TD
 | `/var/lib/xrayctl/server.json` | 当前服务端配置，供 systemd 读取 |
 | `/var/lib/xrayctl/revisions/<编号>/` | 含 `node.json`、`server.json`、`client.json` 和 `uri.txt`。修订目录权限为 `0700`，新建敏感文件权限为 `0600` |
 | `/var/lib/xrayctl/revisions/.pruning-<编号>/` | 已校验并进入清理流程的修订，清理中断时可能包含凭据 |
+| `/var/lib/xrayctl/mesh/` | 集群状态目录（未入群单机不创建）。控制机存放 root 私有 `ca.key.json`、`tokens.json`、`substore.secret.yaml`、`subscriptions/` 及共享 `cluster.yaml`、`revoked.json`、`events.jsonl`；全部集群节点在 `agent/` 存放低权限守护状态，在 `local_policy.json` 与 `tombstones.json` 存放本机策略和 7 天墓碑 |
+| `/etc/systemd/system/xrayctl-mesh.service`、`xrayctl-mesh-issuer.{socket,service}`、`xrayctl-sync.{service,path,timer}` | 集群控制面/心跳守护、按需 Root 证书签发器与事件/定时协调器单元（`uninstall --purge --apply` 会自动停用并彻底清理） |
 
 历史修订中保留访问凭据和服务端私钥。请限制对修订目录及备份的访问，避免将真实配置纳入版本控制。使用 [prune 或 uninstall --purge](operations.md#清理与卸载) 管理或彻底清理历史修订。
 
@@ -72,7 +75,7 @@ flowchart TD
 
 `prune --apply` 持有状态锁，校验完整修订后在同一目录内原子改名为 `.pruning-<编号>`，同步父目录后才开始删除。依次移除链接、客户端配置、服务端配置，最后移除 `node.json` 和空目录。重试时只接受按此顺序删除后可能剩下的文件，并从 `node.json` 重建预期内容逐项比对。遇到未知文件、非普通文件或内容差异会跳过。当前和上一修订始终受到保护。
 
-`uninstall --purge --apply` 采用两阶段清理：第一阶段先通过事务机制卸载托管服务、核验原主进程释放 TCP/UDP 监听套接字，并移除受管的 firewalld 规则（`firewalld` 停止时改用 `/usr/bin/firewall-offline-cmd` 离线清理受管永久规则而不启动防火墙；支持 `--force` 精确哈希清理漂移的 `server.json` 与 `--resolve-pending` 直接拆解中断事务）；仅在卸载提交并删除 `selection.json` 后，第二阶段才依次清理所有可验证修订、所有固定版本的独立核心（`core.PinnedVersions`），以及在确认目录无任何跳过或未知项且仅剩锁文件时的空 `revisions/`、`selection.json.lock` 与 `/var/lib/xrayctl/`。对当前端口的非托管规则和历史修订遗留端口只做审计告警，绝不越权删除。
+`uninstall --purge --apply` 采用两阶段清理：第一阶段先通过事务机制卸载托管服务、核验原主进程释放 TCP/UDP 监听套接字，并移除受管的 firewalld 规则（`firewalld` 停止时改用 `/usr/bin/firewall-offline-cmd` 离线清理受管永久规则而不启动防火墙；支持 `--force` 精确哈希清理漂移的 `server.json` 与 `--resolve-pending` 直接拆解中断事务）；仅在卸载提交并删除 `selection.json` 后，第二阶段才依次清理所有可验证修订、所有固定版本的独立核心（`core.PinnedVersions`）、已加入集群的托管单元与 `/var/lib/xrayctl/mesh/` 目录（成员节点会先尝试通告控制机 `draining`），以及在确认目录无任何跳过或未知项且仅剩锁文件时的空 `revisions/`、`selection.json.lock` 与 `/var/lib/xrayctl/`。对当前端口的非托管规则和历史修订遗留端口只做审计告警，绝不越权删除。
 
 ## 设计参考
 

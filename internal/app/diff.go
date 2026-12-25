@@ -172,6 +172,30 @@ func compareRevisions(a, b node) (revisionDiff, error) {
 		}
 		add("display_names", names(a), names(b))
 	}
+	if (a.Mesh == nil) != (b.Mesh == nil) || (a.Mesh != nil && b.Mesh != nil && *a.Mesh != *b.Mesh) {
+		meshView := func(m *meshNodeConfig) any {
+			if m == nil {
+				return nil
+			}
+			return object{
+				"cluster_id":   m.ClusterID,
+				"node_id":      m.NodeID,
+				"node_name":    m.NodeName,
+				"control_port": m.ControlPort,
+				"no_proxy":     m.NoProxy,
+				"has_exit":     m.ExitUUID != "",
+				"has_hy2_exit": m.ExitHy2Auth != "",
+			}
+		}
+		credsChanged := a.Mesh != nil && b.Mesh != nil &&
+			(a.Mesh.ControlUUID != b.Mesh.ControlUUID || a.Mesh.ExitUUID != b.Mesh.ExitUUID || a.Mesh.ExitHy2Auth != b.Mesh.ExitHy2Auth)
+		d.Changes = append(d.Changes, configChange{
+			Field:              "mesh",
+			Before:             meshView(a.Mesh),
+			After:              meshView(b.Mesh),
+			CredentialsChanged: credsChanged,
+		})
+	}
 	byName := make(map[string]upstream, len(b.Upstreams))
 	for _, up := range b.Upstreams {
 		byName[up.Name] = up
@@ -207,7 +231,7 @@ func (d revisionDiff) writeText(out io.Writer) error {
 		return err
 	}
 	labels := map[string]string{"hy2": "Hy2 入口", "links": "客户端链接", "host": "入口地址", "port": "端口", "sni": "SNI", "zone": "区域", "tags": "标签",
-		"direct": "直出模式", "retired_default": "保留已停用的默认身份", "mlkem_hint": "握手提示", "display_names": "显示名", "upstream": "上游"}
+		"direct": "直出模式", "retired_default": "保留已停用的默认身份", "mlkem_hint": "握手提示", "display_names": "显示名", "upstream": "上游", "mesh": "集群配置"}
 	for _, c := range d.Changes {
 		label := labels[c.Field]
 		if c.Name != "" {

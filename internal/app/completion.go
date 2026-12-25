@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"xrayctl/internal/mesh"
 )
 
 type compDirective int
@@ -111,7 +113,7 @@ func completeWithEnv(args []string, env completionEnv) ([]compItem, compDirectiv
 		return nil, compDirNoFileComp
 	}
 	rest := preceding[1:]
-	if len(cmd.Subcmds) > 0 {
+	for len(cmd.Subcmds) > 0 {
 		if len(rest) == 0 {
 			return filterCommands(cmd.Subcmds, toComplete), compDirNoFileComp | compDirKeepOrder
 		}
@@ -400,6 +402,12 @@ func completeDynamicValue(
 		return filterItems(env.zoneItems(), eqPrefix, valPrefix), compDirNoFileComp | compDirKeepOrder
 	case "sni":
 		return filterItems(env.sniItems(values), eqPrefix, valPrefix), compDirNoFileComp | compDirKeepOrder
+	case "mesh-node":
+		return filterItems(env.meshNodeItems(), eqPrefix, valPrefix), compDirNoFileComp | compDirKeepOrder
+	case "mesh-sub":
+		return filterItems(env.meshSubItems(), eqPrefix, valPrefix), compDirNoFileComp | compDirKeepOrder
+	case "mesh-token":
+		return filterItems(env.meshTokenItems(), eqPrefix, valPrefix), compDirNoFileComp | compDirKeepOrder
 	default:
 		return nil, compDirNoFileComp
 	}
@@ -631,4 +639,63 @@ func completionActiveZones(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 	return parseActiveZones(string(out), false)
+}
+
+func (env completionEnv) meshNodeItems() []compItem {
+	if env.statePath == "" {
+		return nil
+	}
+	cpSrv, err := mesh.NewControlPlaneServer(meshDirForState(env.statePath), nil)
+	if err != nil {
+		return nil
+	}
+	st := cpSrv.StateSnapshot()
+	var items []compItem
+	for _, rec := range st.Nodes {
+		items = append(items, compItem{
+			Value: rec.NodeName,
+			Desc:  fmt.Sprintf("%s · %s · %s", rec.Role, rec.Region, rec.LeaseState),
+		})
+	}
+	slices.SortFunc(items, func(a, b compItem) int { return strings.Compare(a.Value, b.Value) })
+	return items
+}
+
+func (env completionEnv) meshSubItems() []compItem {
+	if env.statePath == "" {
+		return nil
+	}
+	spec, err := mesh.LoadClusterSpecFile(filepath.Join(meshDirForState(env.statePath), "cluster.yaml"))
+	if err != nil {
+		return nil
+	}
+	items := make([]compItem, 0, len(spec.Subscriptions))
+	for _, sub := range spec.Subscriptions {
+		items = append(items, compItem{
+			Value: sub.Name,
+			Desc:  fmt.Sprintf("%s · %s", sub.TargetKind, sub.Format),
+		})
+	}
+	return items
+}
+
+func (env completionEnv) meshTokenItems() []compItem {
+	if env.statePath == "" {
+		return nil
+	}
+	store, err := mesh.LoadTokenStore(filepath.Join(meshDirForState(env.statePath), "tokens.json"))
+	if err != nil {
+		return nil
+	}
+	now := time.Now().UTC()
+	var items []compItem
+	for _, rec := range store.Tokens {
+		if rec.Status(now) == "active" {
+			items = append(items, compItem{
+				Value: rec.ID,
+				Desc:  fmt.Sprintf("角色 %s · 已用 %d/%d", strings.Join(rec.AllowedRoles, ","), rec.UsedCount, rec.MaxUses),
+			})
+		}
+	}
+	return items
 }

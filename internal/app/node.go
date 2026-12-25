@@ -21,11 +21,23 @@ import (
 	"strconv"
 	"strings"
 
+	"xrayctl/internal/mesh"
 	"xrayctl/internal/probe"
 )
 
 const flow = "xtls-rprx-vision"
 const mlkemParam = "support-x25519mlkem768"
+
+type meshNodeConfig struct {
+	ClusterID   string `json:"cluster_id"`
+	NodeID      string `json:"node_id"`
+	NodeName    string `json:"node_name"`
+	ControlPort int    `json:"control_port,omitempty"`
+	ControlUUID string `json:"control_uuid,omitempty"`
+	ExitUUID    string `json:"exit_uuid,omitempty"`
+	ExitHy2Auth string `json:"exit_hy2_auth,omitempty"`
+	NoProxy     bool   `json:"no_proxy,omitempty"`
+}
 
 type node struct {
 	Host, UUID, Private, ShortID string
@@ -49,6 +61,7 @@ type node struct {
 	NameSuffix    bool                    `json:",omitempty"`
 	Hy2           *hy2Listener            `json:",omitempty"`
 	Links         map[string]linkIdentity `json:",omitempty"`
+	Mesh          *meshNodeConfig         `json:",omitempty"`
 	// A verification client may dial an upstream directly, without the local entry.
 	remote *upstream
 }
@@ -285,7 +298,7 @@ func (n node) render() (bundle, error) {
 	if err := n.checkRoutes(); err != nil {
 		return bundle{}, err
 	}
-	if len(n.Upstreams) == 0 && n.Hy2 == nil {
+	if len(n.Upstreams) == 0 && n.Hy2 == nil && n.Mesh == nil {
 		users = []object{{"id": n.UUID, "flow": flow}}
 		outbounds = []object{{"protocol": "freedom"}}
 	} else {
@@ -304,14 +317,49 @@ func (n node) render() (bundle, error) {
 			outbounds = append(outbounds, outbound)
 			rules = append(rules, object{"user": emails, "outboundTag": tag})
 		}
-		for i, up := range n.Upstreams {
-			if up.Public != "" && up.Public == public {
-				return bundle{}, errors.New("上游使用了当前入口的 REALITY 公钥")
+		if n.Mesh == nil || !n.Mesh.NoProxy {
+			for i, up := range n.Upstreams {
+				if up.Public != "" && up.Public == public {
+					return bundle{}, errors.New("上游使用了当前入口的 REALITY 公钥")
+				}
+				addRoute(up.Name, "exit-"+strconv.Itoa(i+1), up.outbound())
 			}
-			addRoute(up.Name, "exit-"+strconv.Itoa(i+1), up.outbound())
+			if n.directMode() != directOff {
+				addRoute(directRoute, "direct", object{"protocol": "freedom"})
+			}
 		}
-		if n.directMode() != directOff {
-			addRoute(directRoute, "direct", object{"protocol": "freedom"})
+		if n.Mesh != nil {
+			// Control-over-REALITY restricted tunnel: only forwards exact virtual host+port to loopback CTRL_PORT.
+			if n.Mesh.ControlPort > 0 && n.Mesh.ControlUUID != "" {
+				users = append(users, object{"id": n.Mesh.ControlUUID, "flow": flow, "email": mesh.ControlUserEmail})
+				outbounds = append(outbounds, object{
+					"tag":      "mesh-ctrl",
+					"protocol": "freedom",
+					"settings": object{
+						"redirect": fmt.Sprintf("127.0.0.1:%d", n.Mesh.ControlPort),
+						"finalRules": []object{
+							{"action": "allow", "ip": []string{"127.0.0.1/32"}, "port": n.Mesh.ControlPort},
+						},
+					},
+				})
+				rules = append(rules, object{
+					"user":        []string{mesh.ControlUserEmail},
+					"domain":      []string{"full:" + mesh.ControlDomain},
+					"port":        strconv.Itoa(mesh.ControlVirtualPort),
+					"outboundTag": "mesh-ctrl",
+				})
+			}
+			// Cluster-dedicated forced-direct exit credential (loop-free by design, excluded from client exports).
+			if !n.Mesh.NoProxy && n.Mesh.ExitUUID != "" {
+				users = append(users, object{"id": n.Mesh.ExitUUID, "flow": flow, "email": mesh.ExitUserEmail})
+				exitEmails := []string{mesh.ExitUserEmail}
+				if n.Hy2 != nil && n.Mesh.ExitHy2Auth != "" {
+					hyUsers = append(hyUsers, object{"auth": n.Mesh.ExitHy2Auth, "email": mesh.ExitHy2UserEmail})
+					exitEmails = append(exitEmails, mesh.ExitHy2UserEmail)
+				}
+				outbounds = append(outbounds, object{"tag": "mesh-exit", "protocol": "freedom"})
+				rules = append(rules, object{"user": exitEmails, "outboundTag": "mesh-exit"})
+			}
 		}
 		server["routing"] = object{"rules": rules}
 	}
@@ -327,16 +375,29 @@ func (n node) render() (bundle, error) {
 	server["inbounds"] = inbounds
 	var links strings.Builder
 	paths := n.paths()
-	first := paths[0]
-	for _, p := range paths {
-		if !p.emergency() {
-			if links.Len() == 0 {
-				first = p
+	var clientCfg []byte
+	if len(paths) == 0 {
+		// Pure control-plane node (--role none): valid minimal client config without leaking control credentials.
+		clientCfg = asJSON(object{
+			"log": log,
+			"inbounds": []object{{
+				"listen": "127.0.0.1", "port": 10808, "protocol": "socks", "settings": object{"udp": true},
+			}},
+			"outbounds": []object{{"protocol": "blackhole"}},
+		})
+	} else {
+		first := paths[0]
+		for _, p := range paths {
+			if !p.emergency() {
+				if links.Len() == 0 {
+					first = p
+				}
+				links.WriteString(n.clientEntry(p).link(public))
 			}
-			links.WriteString(n.clientEntry(p).link(public))
 		}
+		clientCfg = n.clientEntry(first).clientConfig(public)
 	}
-	b := bundle{asJSON(server), n.clientEntry(first).clientConfig(public), []byte(links.String())}
+	b := bundle{asJSON(server), clientCfg, []byte(links.String())}
 	if len(b.uri) > maxStateFileSize || len(b.server) > maxStateFileSize || len(asJSON(n)) > maxStateFileSize {
 		return bundle{}, errors.New("修订文件超过 64 KiB，请减少标签或上游数量")
 	}

@@ -113,6 +113,152 @@ func editPreviewFlags() []flagSpec {
 	}
 }
 
+var meshRoleEnums = []compItem{
+	{Value: "entry", Desc: "入口中转机"},
+	{Value: "exit", Desc: "纯落地机"},
+	{Value: "relay", Desc: "双向互备节点"},
+	{Value: "none", Desc: "纯控制机（无代理业务）"},
+}
+
+var meshMemberRoleEnums = []compItem{
+	{Value: "auto", Desc: "按 cluster.yaml roleByRegion 自动赋角色"},
+	{Value: "entry", Desc: "入口中转机"},
+	{Value: "exit", Desc: "纯落地机"},
+	{Value: "relay", Desc: "双向互备节点"},
+}
+
+var meshLevelEnums = []compItem{
+	{Value: "info", Desc: "常规事件"},
+	{Value: "warn", Desc: "告警事件"},
+	{Value: "error", Desc: "错误事件"},
+}
+
+func meshSubcommands() []cmdSpec {
+	return []cmdSpec{
+		{Name: "init", Desc: "初始化集群控制面与 Cluster CA", Flags: []flagSpec{
+			{Name: "role", Desc: "控制机兼任角色", Kind: compEnum, Enums: meshRoleEnums},
+			{Name: "name", Desc: "显式指定集群识别编号（如 HK01）", Kind: compString},
+			{Name: "dry-run", Desc: "仅预览初始化结果", Kind: compBool},
+			{Name: "json", Desc: "以 JSON 输出结果", Kind: compBool},
+		}},
+		{Name: "token", Desc: "签发与管理短期入群口令", Subcmds: []cmdSpec{
+			{Name: "create", Desc: "签发短期入群口令", Flags: []flagSpec{
+				{Name: "role", Desc: "允许角色边界", Kind: compEnum, Enums: meshMemberRoleEnums},
+				{Name: "name", Desc: "为单个节点预指定集群识别编号", Kind: compString},
+				{Name: "ttl", Desc: "口令有效期（如 30m、2h）", Kind: compString},
+				{Name: "uses", Desc: "口令最大使用次数", Kind: compInt},
+				{Name: "print-join-command", Desc: "输出复制即用 heredoc 加入命令", Kind: compBool},
+				{Name: "out", Desc: "将加入口令保存至 0600 新文件", Kind: compFile},
+				{Name: "json", Desc: "以 JSON 输出口令元数据", Kind: compBool},
+			}},
+			{Name: "list", Desc: "查看活跃加入口令（不显示 secret）", Flags: []flagSpec{
+				{Name: "json", Desc: "以 JSON 列出令牌元数据", Kind: compBool},
+			}},
+			{Name: "revoke", Desc: "立即作废指定令牌", Flags: []flagSpec{
+				{Name: "id", Desc: "要作废的令牌 ID", Kind: compDynamic, Dynamic: "mesh-token"},
+				{Name: "json", Desc: "以 JSON 输出结果", Kind: compBool},
+			}},
+		}},
+		{Name: "join", Desc: "使用加入口令完成 TLS Bootstrapping 加入集群", Flags: []flagSpec{
+			{Name: "token-stdin", Desc: "从标准输入读取加入口令", Kind: compBool, Exclusive: []string{"file"}},
+			{Name: "file", Desc: "从 0600 文件读取加入口令", Kind: compFile, Exclusive: []string{"token-stdin"}},
+			{Name: "role", Desc: "请求加入角色", Kind: compEnum, Enums: meshMemberRoleEnums},
+			{Name: "name", Desc: "显式请求集群识别编号", Kind: compString},
+			{Name: "dry-run", Desc: "仅预览加入参数", Kind: compBool},
+			{Name: "json", Desc: "以 JSON 输出结果", Kind: compBool},
+		}},
+		{Name: "leave", Desc: "平滑通告下线并退出集群，恢复单机独立代理", Flags: []flagSpec{
+			{Name: "apply", Desc: "执行退群与清理", Kind: compBool},
+			{Name: "force", Desc: "控制机失联时强制清理本机集群状态", Kind: compBool},
+			{Name: "json", Desc: "以 JSON 输出结果", Kind: compBool},
+		}},
+		{Name: "apply", Desc: "编译校验并应用声明式 cluster.yaml", Flags: []flagSpec{
+			{Name: "f", Desc: "ClusterSpec YAML 配置文件路径", Kind: compFile},
+			{Name: "dry-run", Desc: "预览全网变更与订阅切片", Kind: compBool},
+			{Name: "wait", Desc: "等待全网节点收敛与 Sub-Store 推送完成", Kind: compBool},
+			{Name: "timeout", Desc: "等待收敛超时时间（如 2m）", Kind: compString},
+			{Name: "json", Desc: "以 JSON 输出结果", Kind: compBool},
+		}},
+		{Name: "spec", Desc: "查看声明式配置或导出示例模板", Subcmds: []cmdSpec{
+			{Name: "show", Desc: "查看当前 cluster.yaml 或生效拓扑", Flags: []flagSpec{
+				{Name: "effective", Desc: "显示编译后的生效 NodeSpec/拓扑", Kind: compBool},
+				{Name: "json", Desc: "以 JSON 输出配置", Kind: compBool},
+			}},
+			{Name: "init-template", Desc: "输出带完整注释的 YAML 示例模板", Flags: []flagSpec{
+				{Name: "secret", Desc: "输出 substore.secret.example.yaml 模板", Kind: compBool},
+				{Name: "out", Desc: "保存至新文件", Kind: compFile},
+			}},
+		}},
+		{Name: "rollout", Desc: "查看全网配置生效收敛进度", Subcmds: []cmdSpec{
+			{Name: "status", Desc: "汇总全网收敛比例与各订阅覆盖缺口", Flags: []flagSpec{
+				{Name: "json", Desc: "以 JSON 输出收敛状态", Kind: compBool},
+			}},
+		}},
+		{Name: "nodes", Desc: "列出全网节点编号、角色、版本与收敛状态", Flags: []flagSpec{
+			{Name: "json", Desc: "以 JSON 输出节点列表", Kind: compBool},
+		}},
+		{Name: "node", Desc: "查看节点详情或在线调整角色", Subcmds: []cmdSpec{
+			{Name: "describe", Desc: "展开节点 6 项 Conditions 与近期事件", Flags: []flagSpec{
+				{Name: "node", Desc: "集群节点编号", Kind: compDynamic, Dynamic: "mesh-node"},
+				{Name: "json", Desc: "以 JSON 输出节点详情", Kind: compBool},
+			}},
+			{Name: "set-role", Desc: "在线调整节点数据面角色", Flags: []flagSpec{
+				{Name: "node", Desc: "集群节点编号", Kind: compDynamic, Dynamic: "mesh-node"},
+				{Name: "role", Desc: "新角色", Kind: compEnum, Enums: meshRoleEnums},
+				{Name: "json", Desc: "以 JSON 输出结果", Kind: compBool},
+			}},
+		}},
+		{Name: "events", Desc: "检索有界脱敏集群事件时间线", Flags: []flagSpec{
+			{Name: "node", Desc: "按节点编号过滤", Kind: compDynamic, Dynamic: "mesh-node"},
+			{Name: "level", Desc: "按日志级别过滤", Kind: compEnum, Enums: meshLevelEnums},
+			{Name: "since", Desc: "仅显示最近时长内事件（如 1h）", Kind: compString},
+			{Name: "json", Desc: "以 JSON 输出事件流", Kind: compBool},
+		}},
+		{Name: "status", Desc: "查看本机集群身份、证书到期与守护进程状态", Flags: []flagSpec{
+			{Name: "json", Desc: "以 JSON 输出集群状态", Kind: compBool},
+		}},
+		{Name: "policy", Desc: "管理本机集群逃生开关", Subcmds: []cmdSpec{
+			{Name: "local", Desc: "查看或开关本机协议冻结", Flags: []flagSpec{
+				{Name: "freeze-protocols", Desc: "冻结本机协议变更", Kind: compBool, Exclusive: []string{"unfreeze-protocols"}},
+				{Name: "unfreeze-protocols", Desc: "解除本机协议冻结", Kind: compBool, Exclusive: []string{"freeze-protocols"}},
+				{Name: "json", Desc: "以 JSON 输出本机策略", Kind: compBool},
+			}},
+		}},
+		{Name: "sub", Desc: "管理外部 Sub-Store 私有凭据与无损推送", Subcmds: []cmdSpec{
+			{Name: "set", Desc: "安全导入 0600 substore.secret.yaml 凭据", Flags: []flagSpec{
+				{Name: "file", Desc: "0600 私有凭据文件路径", Kind: compFile},
+				{Name: "json", Desc: "以 JSON 输出导入结果", Kind: compBool},
+			}},
+			{Name: "test", Desc: "只读 GET 校验 Sub-Store 后端契约", Flags: []flagSpec{
+				{Name: "sub", Desc: "仅测试指定订阅名", Kind: compDynamic, Dynamic: "mesh-sub"},
+				{Name: "json", Desc: "以 JSON 输出测试结果", Kind: compBool},
+			}},
+			{Name: "status", Desc: "查看各订阅指纹与推送状态", Flags: []flagSpec{
+				{Name: "json", Desc: "以 JSON 输出订阅状态", Kind: compBool},
+			}},
+			{Name: "sync", Desc: "预览或立即无损推送订阅至外部 Sub-Store", Flags: []flagSpec{
+				{Name: "sub", Desc: "仅同步指定订阅名", Kind: compDynamic, Dynamic: "mesh-sub"},
+				{Name: "apply", Desc: "执行无损推送", Kind: compBool},
+				{Name: "force", Desc: "强制忽略指纹缓存推送", Kind: compBool},
+				{Name: "json", Desc: "以 JSON 输出结果", Kind: compBool},
+			}},
+			{Name: "clear", Desc: "预览或清理本地 Sub-Store 凭据与状态", Flags: []flagSpec{
+				{Name: "apply", Desc: "执行清理", Kind: compBool},
+				{Name: "json", Desc: "以 JSON 输出结果", Kind: compBool},
+			}},
+		}},
+		{Name: "rotate-exit", Desc: "预览或轮换本机集群专用出口凭据 (mesh-exit)", Flags: []flagSpec{
+			{Name: "apply", Desc: "执行凭据轮换", Kind: compBool},
+			{Name: "json", Desc: "以 JSON 输出结果", Kind: compBool},
+		}},
+		{Name: "revoke", Desc: "吊销失陷节点证书并从全网摘除", Flags: []flagSpec{
+			{Name: "node", Desc: "要吊销的节点编号", Kind: compDynamic, Dynamic: "mesh-node"},
+			{Name: "apply", Desc: "执行证书吊销与全网摘除", Kind: compBool},
+			{Name: "json", Desc: "以 JSON 输出结果", Kind: compBool},
+		}},
+	}
+}
+
 func completionCommands() []cmdSpec {
 	selectFlags := append(sharedSelectFlags(false),
 		flagSpec{Name: "dry-run", Desc: "仅预览，保留现有文件、服务与防火墙", Kind: compBool},
@@ -121,10 +267,14 @@ func completionCommands() []cmdSpec {
 	return []cmdSpec{
 		{Name: "up", Desc: "部署或更新节点并配置服务与防火墙", Flags: deployFlags(true)},
 		{Name: "plan", Desc: "预览配置、服务与防火墙变更", Flags: deployFlags(false)},
-		{Name: "list", Desc: "列出当前入口和全部可导出线路", Flags: []flagSpec{
+		{Name: "list", Desc: "列出当前入口或集群订阅的全部可导出线路", Flags: []flagSpec{
+			{Name: "cluster", Desc: "在控制机上按订阅列出全网集群线路", Kind: compBool},
+			{Name: "sub", Desc: "配合 --cluster 按订阅名过滤", Kind: compDynamic, Dynamic: "mesh-sub"},
+			{Name: "node", Desc: "配合 --cluster 按集群节点编号过滤", Kind: compDynamic, Dynamic: "mesh-node"},
+			{Name: "role", Desc: "配合 --cluster 按入口角色过滤", Kind: compEnum, Enums: meshRoleEnums},
 			{Name: "json", Desc: "以 JSON 列出配置，不输出凭据", Kind: compBool},
 		}},
-		{Name: "upstream", Desc: "管理服务端中转上游", Subcmds: []cmdSpec{
+		{Name: "upstream", Desc: "管理静态与集群自动托管中转上游", Subcmds: []cmdSpec{
 			{Name: "list", Desc: "列出全部中转上游", Flags: []flagSpec{
 				{Name: "json", Desc: "以 JSON 列出上游，不输出凭据", Kind: compBool},
 			}},
@@ -140,11 +290,44 @@ func completionCommands() []cmdSpec {
 			{Name: "remove", Desc: "删除指定名称的上游", Flags: append([]flagSpec{
 				{Name: "name", Desc: "要删除的已有上游名称", Kind: compDynamic, Dynamic: "upstream"},
 			}, editPreviewFlags()...)},
-			{Name: "clear", Desc: "清空全部上游并恢复直连", Flags: editPreviewFlags()},
+			{Name: "detach", Desc: "将单条集群托管上游剥离转为静态接管", Flags: append([]flagSpec{
+				{Name: "name", Desc: "要剥离的托管上游名称", Kind: compDynamic, Dynamic: "upstream"},
+			}, editPreviewFlags()...)},
+			{Name: "clear", Desc: "清空静态上游（加 --include-managed 含托管上游）", Flags: append([]flagSpec{
+				{Name: "include-managed", Desc: "同时清空集群自动托管的上游", Kind: compBool},
+			}, editPreviewFlags()...)},
 			{Name: "prune", Desc: "预览或清理连续两次转发失败的上游", Flags: []flagSpec{
 				{Name: "apply", Desc: "重新检测并实际移除故障上游", Kind: compBool},
 			}},
+			{Name: "policy", Desc: "管理本机集群上游覆盖策略", Subcmds: []cmdSpec{
+				{Name: "show", Desc: "查看本机上游覆盖策略", Flags: []flagSpec{
+					{Name: "json", Desc: "以 JSON 输出本机策略", Kind: compBool},
+				}},
+				{Name: "set", Desc: "设置本机上游覆盖策略", Flags: []flagSpec{
+					{Name: "auto", Desc: "启停本机集群上游自动同步", Kind: compEnum, Enums: []compItem{{Value: "on", Desc: "启用"}, {Value: "off", Desc: "停用"}}},
+					{Name: "match-role", Desc: "匹配落地角色", Kind: compString, Repeatable: true},
+					{Name: "match-region", Desc: "匹配地区缩写", Kind: compString, Repeatable: true},
+					{Name: "exclude-region", Desc: "排除地区缩写", Kind: compString, Repeatable: true},
+					{Name: "exclude-self-region", Desc: "是否排除同地区节点", Kind: compEnum, Enums: []compItem{{Value: "true", Desc: "排除同地区"}, {Value: "false", Desc: "允许同地区"}}},
+					{Name: "match-tag", Desc: "匹配辅助标签", Kind: compString, Repeatable: true},
+					{Name: "exclude-tag", Desc: "排除辅助标签", Kind: compString, Repeatable: true},
+					{Name: "include-peer", Desc: "仅包含指定对端节点", Kind: compDynamic, Dynamic: "mesh-node", Repeatable: true},
+					{Name: "exclude-peer", Desc: "排除指定对端节点", Kind: compDynamic, Dynamic: "mesh-node", Repeatable: true},
+					{Name: "protocols", Desc: "允许协议列表（vless 或 vless,hy2）", Kind: compString},
+					{Name: "max-upstreams", Desc: "托管上游数量上限 (1-32)", Kind: compInt},
+					{Name: "allow-direct", Desc: "覆盖启用本机直出", Kind: compBool, Exclusive: []string{"no-direct"}},
+					{Name: "no-direct", Desc: "覆盖停用本机直出", Kind: compBool, Exclusive: []string{"allow-direct"}},
+					{Name: "dry-run", Desc: "仅预览策略变更", Kind: compBool},
+					{Name: "json", Desc: "以 JSON 输出结果", Kind: compBool},
+				}},
+			}},
+			{Name: "sync", Desc: "预览或立即执行本机集群协议与上游协调对账", Flags: []flagSpec{
+				{Name: "apply", Desc: "执行协调对账", Kind: compBool},
+				{Name: "internal", Desc: "后台 systemd 单元模式", Kind: compBool},
+				{Name: "json", Desc: "以 JSON 输出结果", Kind: compBool},
+			}},
 		}},
+		{Name: "mesh", Desc: "集群自动发现、协议编排与声明式上游维护", Subcmds: meshSubcommands()},
 		{Name: "tag", Desc: "管理节点入口标签", Subcmds: []cmdSpec{
 			{Name: "list", Desc: "列出当前入口标签", Flags: []flagSpec{
 				{Name: "json", Desc: "以 JSON 列出入口标签", Kind: compBool},
@@ -167,7 +350,8 @@ func completionCommands() []cmdSpec {
 			{Name: "to", Desc: "目标修订号，默认当前修订", Kind: compDynamic, Dynamic: "revision"},
 			{Name: "json", Desc: "以 JSON 输出修订差异", Kind: compBool},
 		}},
-		{Name: "doctor", Desc: "一键诊断修订、服务、防火墙、SNI 和各条线路", Flags: []flagSpec{
+		{Name: "doctor", Desc: "一键诊断修订、服务、防火墙、SNI、线路或全网集群收敛", Flags: []flagSpec{
+			{Name: "cluster", Desc: "在控制机上执行全网收敛与 Sub-Store 一致性全局巡检", Kind: compBool},
 			{Name: "json", Desc: "以 JSON 输出诊断汇总", Kind: compBool},
 		}},
 		{Name: "sni", Desc: "列出、优选或复测授权 SNI 站点", Subcmds: []cmdSpec{
@@ -190,7 +374,9 @@ func completionCommands() []cmdSpec {
 		{Name: "status", Desc: "检查服务、监听、活动区域与防火墙规则", Flags: []flagSpec{
 			{Name: "json", Desc: "以 JSON 显示检查结果（默认开启，传 --json=false 显示文本）", Kind: compBool, DefaultTrue: true},
 		}},
-		{Name: "export", Desc: "导出客户端链接或 JSON 配置", Flags: []flagSpec{
+		{Name: "export", Desc: "导出本机或集群订阅客户端链接与 JSON 配置", Flags: []flagSpec{
+			{Name: "cluster", Desc: "在控制机上导出集群订阅有效线路", Kind: compBool},
+			{Name: "sub", Desc: "配合 --cluster 导出指定 Sub-Store 订阅切片", Kind: compDynamic, Dynamic: "mesh-sub"},
 			{Name: "protocol", Desc: "客户端入口协议", Kind: compEnum, Enums: []compItem{
 				{Value: vless, Desc: "VLESS + REALITY 日常入口"},
 				{Value: hy2, Desc: "Hysteria2 应急 UDP 入口"},

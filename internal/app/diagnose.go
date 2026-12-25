@@ -171,6 +171,9 @@ func (d deployment) inspectCurrent(path string, full bool) (diagnosis, error) {
 	r.Routes, routeErr = d.verifyAvailable(s.version(), n, false, listening, udpListening)
 	r.check("routes", routeErr == nil, "本机线路转发", "检查核心文件、DNS 和未通过的线路")
 	err = errors.Join(err, routeErr)
+	if full {
+		err = errors.Join(err, d.appendLocalMeshChecks(path, &r))
+	}
 	return r, err
 }
 

@@ -4,7 +4,7 @@
 
 ## 从源码运行
 
-Go 模块使用 Go 1.22 及以上版本，只依赖标准库。以下命令从仓库根目录执行。查看帮助和运行模拟测试不需要 root。真实管理命令只在[支持的系统](installation.md#检查服务器)上执行。
+Go 模块使用 Go 1.22 及以上版本，除用于严格解析集群声明式 YAML 的单一零传递依赖库 `gopkg.in/yaml.v3` 外其余均仅依赖标准库。以下命令从仓库根目录执行。查看帮助和运行模拟测试不需要 root。真实管理命令只在[支持的系统](installation.md#检查服务器)上执行。
 
 ```bash
 go run . help
@@ -32,6 +32,9 @@ go vet ./...
 | [internal/app/node.go](../internal/app/node.go) | 身份、双端配置、链接与修订存储 |
 | [internal/app/transaction.go](../internal/app/transaction.go) 与 [maintenance.go](../internal/app/maintenance.go) | 变更记录、恢复、中断拆解（`--resolve-pending`）、两阶段完整清理（`uninstall --purge` / `--force`）、修订清理与结构化 JSON 报告 |
 | [internal/app/](../internal/app/) | 同包的 `platform.go`、`install.go`、`systemd.go`、`firewall.go` 和平台相关文件负责主机操作，含 `firewall-offline-cmd` 离线清理、历史端口审计与套接字释放复核 |
+| [internal/mesh/](../internal/mesh/) | 集群 Ed25519 CA 与 TLS Bootstrapping、YAML 声明式编译器、本机协调与墓碑、可观测三代版本/Conditions/事件环、控制面服务端/客户端与外部 Sub-Store 无损推送 |
+| [internal/app/mesh_cli.go](../internal/app/mesh_cli.go)、[mesh_reconcile.go](../internal/app/mesh_reconcile.go)、[mesh_systemd.go](../internal/app/mesh_systemd.go) 与 [mesh_cluster_ops.go](../internal/app/mesh_cluster_ops.go) | `mesh` 子命令、`upstream policy/sync`、`list/export/doctor --cluster`、本机协调接入与集群 systemd 单元管理 |
+| [cluster.example.yaml](../cluster.example.yaml) 与 [substore.secret.example.yaml](../substore.secret.example.yaml) | 带完整注释的集群声明式部署与外部 Sub-Store 私有凭据示例模板 |
 | [internal/core/](../internal/core/) | 固定版本清单（`PinnedVersions`）、架构对应的官方文件名、ZIP 与可执行文件摘要校验 |
 | [internal/probe/](../internal/probe/) | 域名列表、DNS、TLS、HTTP/2 和本机端口检查 |
 | [bin/](../bin/) | 经固定摘要验证的两份官方 ZIP。完整包在这里额外放置外置核心版 CLI |

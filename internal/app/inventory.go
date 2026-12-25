@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"xrayctl/internal/mesh"
 )
 
 // Inventory reads the saved configuration even when systemd or firewalld is down.
@@ -34,6 +36,8 @@ func showInventory(path, action string, jsonOutput bool, out io.Writer) error {
 	// Match export's display names, including when reading a legacy revision.
 	n.useCurrentLinkFormat()
 	routes := n.routeSummary()
+	// Enrich mesh-managed upstreams with live peer_status when mesh state is present.
+	enrichPeerStatus(path, routes.Upstreams)
 	var data any
 	var text strings.Builder
 	switch action {
@@ -48,11 +52,18 @@ func showInventory(path, action string, jsonOutput bool, out io.Writer) error {
 			text.WriteString("没有上游\n")
 		}
 		for _, up := range routes.Upstreams {
+			src := ""
+			if up.Source == "mesh" {
+				src = " [mesh]"
+				if up.PeerStatus != "" {
+					src = fmt.Sprintf(" [mesh:%s]", up.PeerStatus)
+				}
+			}
 			if up.Protocol == socks || up.Protocol == httpProxy {
-				fmt.Fprintf(&text, "%s · %s:%d · %s · 认证 %s · UDP %s · %s\n", up.Name, up.Host, up.Port, displayProtocol(up.Protocol, up.TLS), up.Auth, up.UDP, up.DisplayName)
+				fmt.Fprintf(&text, "%s%s · %s:%d · %s · 认证 %s · UDP %s · %s\n", up.Name, src, up.Host, up.Port, displayProtocol(up.Protocol, up.TLS), up.Auth, up.UDP, up.DisplayName)
 				continue
 			}
-			fmt.Fprintf(&text, "%s · %s:%d · %s · %s\n", up.Name, up.Host, up.Port, up.Protocol, up.DisplayName)
+			fmt.Fprintf(&text, "%s%s · %s:%d · %s · %s\n", up.Name, src, up.Host, up.Port, up.Protocol, up.DisplayName)
 		}
 	case "tag list":
 		tags := n.tagList()
@@ -146,4 +157,50 @@ func showHistory(dir string, s selection, current node, jsonOutput bool, out io.
 		}
 	}
 	return errors.Join(issues, err)
+}
+
+func enrichPeerStatus(statePath string, upstreams publicRoutes) {
+	hasMesh := false
+	for _, up := range upstreams {
+		if up.Source == "mesh" && up.PeerID != "" {
+			hasMesh = true
+			break
+		}
+	}
+	if !hasMesh {
+		return
+	}
+	meshDir := meshDirForState(statePath)
+	// Prefer authoritative control-plane lease state if available.
+	if cpSrv, err := mesh.NewControlPlaneServer(meshDir, nil); err == nil {
+		st := cpSrv.StateSnapshot()
+		if len(st.Nodes) > 0 {
+			for i := range upstreams {
+				if upstreams[i].Source == "mesh" && upstreams[i].PeerID != "" {
+					if rec, ok := st.Nodes[upstreams[i].PeerID]; ok {
+						upstreams[i].PeerStatus = string(rec.LeaseState)
+					} else {
+						upstreams[i].PeerStatus = string(mesh.LeaseRemoved)
+					}
+				}
+			}
+			return
+		}
+	}
+	// On member nodes, check whether peer is still in latest desired spec.
+	if spec, err := mesh.LoadAgentSpec(meshDir); err == nil && spec.NodeID != "" {
+		active := map[string]bool{}
+		for _, du := range spec.Upstreams {
+			active[du.PeerID] = true
+		}
+		for i := range upstreams {
+			if upstreams[i].Source == "mesh" && upstreams[i].PeerID != "" {
+				if active[upstreams[i].PeerID] {
+					upstreams[i].PeerStatus = string(mesh.LeaseReady)
+				} else {
+					upstreams[i].PeerStatus = "PendingRemoval"
+				}
+			}
+		}
+	}
 }

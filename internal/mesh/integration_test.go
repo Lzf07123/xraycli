@@ -1,0 +1,539 @@
+package mesh
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestControlPlaneEndToEndWithUnixIssuerAndLease(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	meshDir := t.TempDir()
+	ca, err := GenerateClusterCA()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFileAtomic(filepath.Join(meshDir, "ca.key.json"), MarshalPrettyJSON(ca), 0600); err != nil {
+		t.Fatal(err)
+	}
+	srvCert, srvKey, err := IssueServerCertificate(ca)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	nowMu := sync.Mutex{}
+	nowVal := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return nowVal
+	}
+	advance := func(d time.Duration) {
+		nowMu.Lock()
+		nowVal = nowVal.Add(d)
+		nowMu.Unlock()
+	}
+
+	// Start real on-demand RootIssuer over Unix socket.
+	sockPath := filepath.Join(meshDir, "issuer.sock")
+	rootIssuer := &RootIssuer{MeshDir: meshDir, Now: nowFn}
+	go func() {
+		_ = ServeIssuerUnixSocket(ctx, sockPath, nil, rootIssuer, 0)
+	}()
+	// Wait briefly for socket creation.
+	for range 50 {
+		if _, err := os.Stat(sockPath); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	issuerClient := NewUnixSocketIssuerClient(sockPath)
+
+	cpSrv, err := NewControlPlaneServer(meshDir, issuerClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cpSrv.Now = nowFn
+
+	// Register control plane itself as HK01 (entry).
+	cpPub, _, cpKeyPEM, cpNodeID, err := GenerateNodeKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cpClientCert, cpExp, err := IssueNodeCertificate(ca, cpPub, cpNodeID, "HK01", RoleEntry, CertValidity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cpEndpoint := ControlPlaneEndpoint{
+		Host: "203.0.113.10", Port: 54433, SNI: "hk.example.com",
+		PublicKey: "CP_PUBKEY", ShortID: "0102030405060708", ControlUUID: "11111111-1111-4111-8111-111111111111",
+		CACertHash: ca.CACertHash,
+	}
+	if err := cpSrv.InitState(ClusterState{
+		ClusterID:     ca.ClusterID,
+		ControlPlanes: []ControlPlaneEndpoint{cpEndpoint},
+		NextSeq:       map[string]int{"HK": 2},
+		UsedNames:     map[string]bool{"HK01": true},
+		Nodes: map[string]ClusterNodeRecord{
+			cpNodeID: {
+				NodeID: cpNodeID, NodeName: "HK01", Region: "HK", Role: RoleEntry,
+				IsControlPlane: true, LeaseState: LeaseReady, JoinedAt: nowFn(), LastHeartbeat: nowFn(), StateGen: 1,
+				Status: NodeStatus{NodeID: cpNodeID, NodeName: "HK01", Region: "HK", Role: RoleEntry, Host: "203.0.113.10", Port: 54433, SNI: "hk.example.com", CertExpiresAt: cpExp},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	spec, err := ParseClusterSpec([]byte(ClusterExampleYAML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cpSrv.ApplySpec(spec); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start TLS 1.3 loopback ControlPlaneServer.
+	ln, err := ListenAndServeControlPlane(ctx, 0, srvCert, srvKey, ca.CertPEM, cpSrv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	dialCP := func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp4", ln.Addr().String())
+	}
+
+	// 1. Without any active bootstrap tokens, /v1/bootstrap MUST be closed (403).
+	bootClient, err := NewBootstrapClient(ca.CACertHash, dialCP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bootClient.Close()
+	_, privTW, _, idTW, _ := GenerateNodeKeyPair()
+	csrTW, _ := CreateNodeCSR(privTW, idTW, "", RoleAuto)
+	if _, err := bootClient.Bootstrap(ctx, BootstrapRequest{Token: "abc123.secretsecretsecret", CSRPEM: csrTW, Region: "TW"}); err == nil || !strings.Contains(err.Error(), "关闭") {
+		t.Fatalf("bootstrap should be closed when no active tokens exist, got: %v", err)
+	}
+
+	// 2. Create token for 3 nodes with --role auto (resolves via roleByRegion: TW->exit, JP->exit, US->exit).
+	tokensPath := filepath.Join(meshDir, "tokens.json")
+	var tstore TokenStore
+	plainTok, _, err := tstore.CreateToken([]string{RoleAuto}, "", 2*time.Hour, 3, nowFn())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveTokenStore(tokensPath, tstore); err != nil {
+		t.Fatal(err)
+	}
+
+	// Join 3 worker nodes: TW01, JP01, US01.
+	type worker struct {
+		dir    string
+		id     string
+		name   string
+		client *ControlClient
+		agent  *NodeAgent
+	}
+	joinWorker := func(region, host string, tags []string) worker {
+		t.Helper()
+		_, priv, keyPEM, nodeID, err := GenerateNodeKeyPair()
+		if err != nil {
+			t.Fatal(err)
+		}
+		csr, err := CreateNodeCSR(priv, nodeID, "", RoleAuto)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := bootClient.Bootstrap(ctx, BootstrapRequest{
+			Token: plainTok, CSRPEM: csr, RequestedRole: RoleAuto,
+			Region: region, Tags: tags, Host: host, Port: 54433, SNI: strings.ToLower(region) + ".example.com",
+		})
+		if err != nil {
+			t.Fatalf("bootstrap %s failed: %v", region, err)
+		}
+		if resp.Role != RoleExit {
+			t.Fatalf("expected auto role exit for %s, got %s", region, resp.Role)
+		}
+		wDir := t.TempDir()
+		if err := SaveAgentIdentity(wDir, AgentIdentity{
+			ClusterID:     resp.ClusterID,
+			NodeID:        resp.NodeID,
+			NodeName:      resp.NodeName,
+			Role:          resp.Role,
+			ControlPlanes: []ControlPlaneEndpoint{cpEndpoint},
+			PrivateKeyPEM: keyPEM,
+			ClientCertPEM: resp.ClientCertPEM,
+			CACertPEM:     resp.CACertPEM,
+			JoinedAt:      nowFn(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		ag, err := NewNodeAgent(wDir, dialCP)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ag.Now = nowFn
+		t.Cleanup(ag.Close)
+		mc, err := NewMTLSClient(resp.ClientCertPEM, keyPEM, resp.CACertPEM, dialCP)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(mc.Close)
+		return worker{dir: wDir, id: resp.NodeID, name: resp.NodeName, client: mc, agent: ag}
+	}
+
+	tw := joinWorker("TW", "203.0.113.21", nil)
+	jp := joinWorker("JP", "203.0.113.22", nil)
+	us := joinWorker("US", "203.0.113.23", []string{"residential"})
+	if tw.name != "TW01" || jp.name != "JP01" || us.name != "US01" {
+		t.Fatalf("unexpected allocated names: %s %s %s", tw.name, jp.name, us.name)
+	}
+
+	// Token exhausted after 3 uses -> 4th node rejected!
+	_, privExtra, _, idExtra, _ := GenerateNodeKeyPair()
+	csrExtra, _ := CreateNodeCSR(privExtra, idExtra, "", RoleAuto)
+	if _, err := bootClient.Bootstrap(ctx, BootstrapRequest{Token: plainTok, CSRPEM: csrExtra, Region: "SG"}); err == nil {
+		t.Fatal("4th join with uses=3 token should have failed")
+	}
+
+	// Unauthenticated heartbeat rejected (401).
+	if _, err := bootClient.Heartbeat(ctx, HeartbeatRequest{Status: NodeStatus{NodeID: tw.id}}); err == nil {
+		t.Fatal("unauthenticated heartbeat must fail")
+	}
+
+	// Spoofed NodeID heartbeat rejected (403).
+	if _, err := tw.client.Heartbeat(ctx, HeartbeatRequest{Status: NodeStatus{NodeID: jp.id}}); err == nil {
+		t.Fatal("spoofed NodeID heartbeat must fail")
+	}
+
+	// 3. Workers report verified exit endpoints & HK01 reports applied routes; verify Publish-After-Verify!
+	for _, tc := range []struct {
+		w    worker
+		host string
+		uuid string
+	}{
+		{tw, "203.0.113.21", "aaaaaaaa-1111-4111-8111-111111111111"},
+		{jp, "203.0.113.22", "bbbbbbbb-2222-4222-8222-222222222222"},
+		{us, "203.0.113.23", "cccccccc-3333-4333-8333-333333333333"},
+	} {
+		_ = SaveAgentStatus(tc.w.dir, NodeStatus{
+			NodeID: tc.w.id, NodeName: tc.w.name, Role: RoleExit, Host: tc.host, Port: 54433, SNI: "exit.example.com",
+			ExitEndpoints: []ExitEndpoint{{Protocol: ProtoVLESS, Host: tc.host, Port: 54433, SNI: "exit.example.com", UUID: tc.uuid, PublicKey: "EXITPUB", ShortID: "0102030405060708"}},
+			SyncPhase:     PhaseConverged,
+		})
+		specChanged, _, err := tc.w.agent.Step(ctx)
+		if err != nil {
+			t.Fatalf("heartbeat %s failed: %v", tc.w.name, err)
+		}
+		if !specChanged {
+			t.Fatalf("expected initial spec change for %s", tc.w.name)
+		}
+	}
+
+	// Simulate HK01 sync FAILED (AppliedGen stays 0, PublishedRoutes empty) -> daily-main must have 0 published routes & missing=3!
+	cpClient, err := NewMTLSClient(cpClientCert, cpKeyPEM, ca.CertPEM, dialCP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cpClient.Close()
+	if _, err := cpClient.Heartbeat(ctx, HeartbeatRequest{Status: NodeStatus{
+		NodeID: cpNodeID, NodeName: "HK01", Region: "HK", Role: RoleEntry, Host: "203.0.113.10", Port: 54433, SNI: "hk.example.com",
+		AppliedGen: 0, SyncPhase: PhaseFailed, SyncError: "verify_failed",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	compiled := cpSrv.CompiledSnapshot()
+	st := cpSrv.StateSnapshot()
+	recs := make([]ClusterNodeRecord, 0, len(st.Nodes))
+	for _, r := range st.Nodes {
+		recs = append(recs, r)
+	}
+	aggDaily, err := AggregateSubscription(compiled.Subscriptions["daily-main"], recs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(aggDaily.Routes) != 0 || len(aggDaily.MissingRoutes) != 3 {
+		t.Fatalf("Publish-After-Verify violated: got %d published, %d missing", len(aggDaily.Routes), len(aggDaily.MissingRoutes))
+	}
+	rollout := BuildRolloutSummary(compiled, recs, nil)
+	if rollout.Converged || rollout.FailedCnt != 1 {
+		t.Fatalf("expected rollout not converged with 1 failed node, got %+v", rollout)
+	}
+
+	// 4. Node Lease state machine: advance 2m while JP01/US01 keep heartbeating -> only TW01 enters Suspect (still in compiled upstreams!).
+	advance(2 * time.Minute)
+	_, _, _ = jp.agent.Step(ctx)
+	_, _, _ = us.agent.Step(ctx)
+	cpSrv.TickLeases(nowFn())
+	if st := cpSrv.StateSnapshot(); st.Nodes[tw.id].LeaseState != LeaseSuspect {
+		t.Fatalf("expected TW01 Suspect after 2m, got %s", st.Nodes[tw.id].LeaseState)
+	}
+	if len(cpSrv.CompiledSnapshot().NodeSpecs[cpNodeID].Upstreams) != 3 {
+		t.Fatal("Suspect node must NOT be removed from entry upstreams")
+	}
+
+	// Advance past 15m offlineGrace while JP01/US01 keep heartbeating -> only TW01 removed from upstreams!
+	advance(14 * time.Minute)
+	_, _, _ = jp.agent.Step(ctx)
+	_, _, _ = us.agent.Step(ctx)
+	cpSrv.TickLeases(nowFn())
+	if st := cpSrv.StateSnapshot(); st.Nodes[tw.id].LeaseState != LeaseRemoved {
+		t.Fatalf("expected TW01 Removed after 16m, got %s", st.Nodes[tw.id].LeaseState)
+	}
+	if len(cpSrv.CompiledSnapshot().NodeSpecs[cpNodeID].Upstreams) != 2 {
+		t.Fatalf("expected 2 upstreams after TW01 offline, got %d", len(cpSrv.CompiledSnapshot().NodeSpecs[cpNodeID].Upstreams))
+	}
+
+	// TW01 recovers via heartbeat -> immediately back to Ready!
+	if _, _, err := tw.agent.Step(ctx); err != nil {
+		t.Fatalf("TW01 recovery heartbeat failed: %v", err)
+	}
+	if st := cpSrv.StateSnapshot(); st.Nodes[tw.id].LeaseState != LeaseReady {
+		t.Fatalf("expected TW01 Ready after recovery, got %s", st.Nodes[tw.id].LeaseState)
+	}
+
+	// 5. Auto mTLS certificate renewal when within 30 days of expiry (advance 340 days).
+	advance(340 * 24 * time.Hour)
+	_, renewed, err := jp.agent.Step(ctx)
+	if err != nil || !renewed {
+		t.Fatalf("expected JP01 cert auto-renewal at 340d, renewed=%v err=%v", renewed, err)
+	}
+
+	// 6. Graceful draining (US01 leaves) immediately removes US01.
+	if err := us.agent.SendDraining(ctx); err != nil {
+		t.Fatalf("US01 draining failed: %v", err)
+	}
+	if st := cpSrv.StateSnapshot(); st.Nodes[us.id].LeaseState != LeaseRemoved {
+		t.Fatalf("expected US01 Removed immediately on draining, got %s", st.Nodes[us.id].LeaseState)
+	}
+
+	// 7. Revoke JP01 -> CRL rejects subsequent heartbeats with 403!
+	if _, err := cpSrv.RevokeNode("JP01", "compromised"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := jp.agent.Step(ctx); err == nil || !strings.Contains(err.Error(), "吊销") {
+		t.Fatalf("revoked node JP01 heartbeat must fail with revocation error, got: %v", err)
+	}
+}
+
+func TestSubStoreLosslessPushDedupAndGuards(t *testing.T) {
+	ctx := context.Background()
+
+	// Overlapping routes in one subscription must naturally deduplicate to 1 route!
+	overlapYAML := `
+apiVersion: xrayctl/v1
+kind: ClusterSpec
+subscriptions:
+  - name: daily-main
+    format: universal
+    routes:
+      - kind: relay
+        entry:
+          regions: [HK]
+          protocol: vless
+        exit:
+          regions: [TW]
+          protocol: vless
+      - kind: relay
+        entry:
+          nodes: [HK01]
+          protocol: vless
+        exit:
+          nodes: [TW01]
+          protocol: vless
+  - name: direct-sub
+    format: uri
+    routes:
+      - kind: direct
+        entry:
+          regions: [HK]
+          protocol: vless
+`
+	spec, err := ParseClusterSpec([]byte(overlapYAML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hkID, twID := "aaaa1111bbbb2222", "cccc1111dddd2222"
+	records := []ClusterNodeRecord{
+		{
+			NodeID: hkID, NodeName: "HK01", Region: "HK", Role: RoleEntry, LeaseState: LeaseReady,
+			Status: NodeStatus{
+				NodeID: hkID, NodeName: "HK01", Region: "HK", Role: RoleEntry,
+				PublishedRoutes: []PublishedRoute{
+					{
+						EntryNodeID: hkID, EntryNodeName: "HK01", EntryRole: RoleEntry, EntryProtocol: ProtoVLESS,
+						ExitKind: "mesh", ExitKey: twID, ExitNodeName: "TW01", ExitProtocol: ProtoVLESS,
+						UpstreamName: "TW01", DisplayName: "xrayctl-HK01VtoTW01V-m3Q8",
+						Host: "203.0.113.10", Port: 54433, SNI: "hk.example.com", UUID: "11111111-1111-4111-8111-111111111111", PublicKey: "PUB1", ShortID: "0102030405060708",
+					},
+					{
+						EntryNodeID: hkID, EntryNodeName: "HK01", EntryRole: RoleEntry, EntryProtocol: ProtoVLESS,
+						ExitKind: "direct", ExitKey: DirectRoute, ExitProtocol: "direct",
+						UpstreamName: DirectRoute, DisplayName: "xrayctl-HK01Vdirect-A7k2",
+						Host: "203.0.113.10", Port: 54433, SNI: "hk.example.com", UUID: "22222222-2222-4222-8222-222222222222", PublicKey: "PUB1", ShortID: "0102030405060708",
+					},
+				},
+			},
+		},
+		{
+			NodeID: twID, NodeName: "TW01", Region: "TW", Role: RoleExit, LeaseState: LeaseReady,
+			Status: NodeStatus{
+				NodeID: twID, NodeName: "TW01", Region: "TW", Role: RoleExit,
+				ExitEndpoints: []ExitEndpoint{{Protocol: ProtoVLESS, Host: "203.0.113.20", Port: 54433, SNI: "tw.example.com", UUID: "33333333-3333-4333-8333-333333333333", PublicKey: "PUB2", ShortID: "0102030405060708"}},
+			},
+		},
+	}
+	compiled, err := Compile(spec, "cl1", records, nil, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aggDaily, err := AggregateSubscription(compiled.Subscriptions["daily-main"], records)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(aggDaily.Routes) != 1 {
+		t.Fatalf("overlapping rules must deduplicate to 1 route, got %d", len(aggDaily.Routes))
+	}
+
+	// Mock external Sub-Store server verifying lossless GET -> replace content -> PATCH.
+	var mu sync.Mutex
+	var patchCount atomic.Int32
+	stored := map[string]map[string]any{
+		"daily-main": {
+			"name":             "daily-main",
+			"source":           "local",
+			"displayName":      "主力订阅",
+			"display-name":     "主力订阅",
+			"tag":              []string{"prod"},
+			"subscriptionTags": []string{"vip"},
+			"icon":             "https://icon.example.com/hk.png",
+			"content":          "old-content",
+			"process": []map[string]any{
+				{"type": "Quick Setting Operator", "args": map[string]any{"script": "if (proxy._xrayctl) {}"}},
+			},
+		},
+		"remote-sub": {
+			"name":    "remote-sub",
+			"source":  "remote",
+			"url":     "https://other.example.com/sub",
+			"content": "",
+		},
+	}
+	mockSubStore := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Custom-Auth") != "secret-hdr" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/spa/") {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			io.WriteString(w, "<!doctype html><html><body>Sub-Store SPA</body></html>")
+			return
+		}
+		name := strings.TrimPrefix(r.URL.Path, "/secret-api/api/sub/")
+		mu.Lock()
+		defer mu.Unlock()
+		obj, ok := stored[name]
+		if !ok {
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(map[string]any{"status": "failed", "message": "not found"})
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": obj})
+		case http.MethodPatch:
+			patchCount.Add(1)
+			var next map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&next); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			stored[name] = next
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": next})
+		}
+	}))
+	defer mockSubStore.Close()
+
+	client := &SubStoreClient{}
+	backend := SubStoreBackend{
+		BackendURL: mockSubStore.URL + "/secret-api",
+		Timeout:    Duration{5 * time.Second},
+		Headers:    map[string]string{"X-Custom-Auth": "secret-hdr"},
+	}
+
+	// Inspect detects universal-script without modifying anything.
+	insp, err := client.Inspect(ctx, backend, "sub", "daily-main")
+	if err != nil || !insp.HasUniversalScript || insp.ProcessCount != 1 {
+		t.Fatalf("inspect failed: %+v (%v)", insp, err)
+	}
+
+	// First push patches content while preserving process, displayName, tag, icon!
+	var meta SubPushMeta
+	pushed, err := client.Push(ctx, backend, aggDaily, &meta, false)
+	if err != nil || !pushed || patchCount.Load() != 1 {
+		t.Fatalf("first push failed: pushed=%v patches=%d err=%v", pushed, patchCount.Load(), err)
+	}
+	mu.Lock()
+	gotObj := stored["daily-main"]
+	mu.Unlock()
+	if gotObj["displayName"] != "主力订阅" || gotObj["icon"] != "https://icon.example.com/hk.png" {
+		t.Fatalf("metadata lost on PATCH: %+v", gotObj)
+	}
+	procs, _ := gotObj["process"].([]any)
+	if len(procs) != 1 {
+		t.Fatalf("process pipeline lost on PATCH: %+v", gotObj["process"])
+	}
+	if !strings.Contains(gotObj["content"].(string), "xrayctl-HK01VtoTW01V-m3Q8") {
+		t.Fatalf("content not updated: %v", gotObj["content"])
+	}
+
+	// Second push with unchanged sub_revision skips API call (patchCount remains 1).
+	pushed, err = client.Push(ctx, backend, aggDaily, &meta, false)
+	if err != nil || pushed || patchCount.Load() != 1 {
+		t.Fatalf("unchanged revision should skip PATCH: pushed=%v patches=%d err=%v", pushed, patchCount.Load(), err)
+	}
+
+	// EmptyGuard blocks clearing remote when 0 routes exist.
+	emptyAgg := aggDaily
+	emptyAgg.Routes = nil
+	emptyAgg.Content = nil
+	emptyAgg.SubRevision = "empty-rev"
+	if pushed, err := client.Push(ctx, backend, emptyAgg, &meta, false); err == nil || pushed || !meta.EmptyGuarded {
+		t.Fatalf("emptyGuard failed to block 0-route push: pushed=%v meta=%+v err=%v", pushed, meta, err)
+	}
+
+	// Remote source subscription refused.
+	if _, err := client.Inspect(ctx, backend, "sub", "remote-sub"); err == nil || !strings.Contains(err.Error(), "local") {
+		t.Fatalf("remote subscription must be rejected: %v", err)
+	}
+
+	// SPA HTML 200 response rejected with actionable path error.
+	spaBackend := backend
+	spaBackend.BackendURL = mockSubStore.URL + "/spa"
+	if _, err := client.Inspect(ctx, spaBackend, "sub", "daily-main"); err == nil || !strings.Contains(err.Error(), "SUB_STORE_FRONTEND_BACKEND_PATH") {
+		t.Fatalf("SPA HTML response must fail with actionable hint: %v", err)
+	}
+
+	// Verify DisplayName disambiguation across two distinct nodes with identical DisplayName.
+	colliding := []PublishedRoute{
+		{EntryNodeID: "bbbb0001", DisplayName: "xrayctl-HK01Vdirect-A7k2"},
+		{EntryNodeID: "aaaa0001", DisplayName: "xrayctl-HK01Vdirect-A7k2"},
+	}
+	DisambiguateDisplayNames(colliding)
+	if colliding[1].DisplayName != "xrayctl-HK01Vdirect-A7k2" || colliding[0].DisplayName != "xrayctl-HK01Vdirect-A7k2-bbbb" {
+		t.Fatalf("disambiguation mismatch: %+v", colliding)
+	}
+}

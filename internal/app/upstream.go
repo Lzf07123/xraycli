@@ -33,6 +33,19 @@ type upstream struct {
 	User                       string `json:",omitempty"`
 	Pass                       string `json:",omitempty"`
 	TLS                        bool   `json:",omitempty"`
+	Source                     string `json:",omitempty"` // "" (static) | "mesh"
+	PeerID                     string `json:",omitempty"` // Immutable remote NodeID
+	PeerName                   string `json:",omitempty"` // Remote cluster NodeName, e.g. TW01
+	PeerGen                    uint64 `json:",omitempty"` // Remote state generation
+}
+
+func (up upstream) isManaged() bool { return up.Source == "mesh" }
+
+func (up upstream) sourceKind() string {
+	if up.isManaged() {
+		return "mesh"
+	}
+	return "static"
 }
 
 const (
@@ -161,8 +174,25 @@ func (n node) editUpstream(action, name, path string) ([]upstream, error) {
 	if action != "upstream add" && index < 0 {
 		return nil, errors.New("没有该上游，请用 upstream list 查看名称")
 	}
+	if index >= 0 && n.Upstreams[index].isManaged() && (action == "upstream update" || action == "upstream remove") {
+		peerRef := n.Upstreams[index].PeerName
+		if peerRef == "" {
+			peerRef = name
+		}
+		return nil, fmt.Errorf("上游 %s 由集群自动托管，不能直接手工修改或删除；请使用 upstream policy set --exclude-peer %s 或 upstream detach --name %s", name, peerRef, name)
+	}
 	// The plan and rollback still need the unmodified current revision.
 	routes := slices.Clone(n.Upstreams)
+	if action == "upstream detach" {
+		if !routes[index].isManaged() {
+			return nil, fmt.Errorf("上游 %s 已经是静态上游，无需 detach", name)
+		}
+		routes[index].Source = ""
+		routes[index].PeerID = ""
+		routes[index].PeerName = ""
+		routes[index].PeerGen = 0
+		return routes, nil
+	}
 	if action == "upstream remove" {
 		if len(routes) == 1 && n.directMode() != directOriginal {
 			return nil, errors.New("删除最后一条上游会恢复原入口凭据的直出权限，请确认后用 upstream clear")
@@ -401,6 +431,9 @@ func (n node) checkRoutes() error {
 			if n.Hy2 != nil && ((up.Host == n.Host || isSelfAddr(up.Host)) && up.Port == n.Hy2.Port || up.Pin != "" && up.Pin == n.Hy2.Pin) {
 				return errors.New("Hy2 上游不能指向当前入口")
 			}
+			if n.Mesh != nil && n.Mesh.ExitHy2Auth != "" && up.Auth == n.Mesh.ExitHy2Auth {
+				return errors.New("上游不能使用本机集群出口凭据")
+			}
 			for _, link := range n.Links {
 				if link.Auth == up.Auth {
 					return errors.New("上游不能使用本机入口凭据")
@@ -413,6 +446,9 @@ func (n node) checkRoutes() error {
 		default:
 			if (up.Host == n.Host || isSelfAddr(up.Host)) && up.Port == n.Port || up.UUID == n.UUID {
 				return errors.New("上游不能指向当前入口")
+			}
+			if n.Mesh != nil && ((n.Mesh.ControlUUID != "" && up.UUID == n.Mesh.ControlUUID) || (n.Mesh.ExitUUID != "" && up.UUID == n.Mesh.ExitUUID)) {
+				return errors.New("上游不能使用本机集群控制或出口凭据")
 			}
 		}
 	}

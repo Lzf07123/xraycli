@@ -21,6 +21,9 @@ type routeEndpoint struct {
 	Auth        string `json:"auth,omitempty"`
 	TLS         bool   `json:"tls,omitempty"`
 	UDP         string `json:"udp,omitempty"`
+	Source      string `json:"source,omitempty"`
+	PeerID      string `json:"peer_id,omitempty"`
+	PeerStatus  string `json:"peer_status,omitempty"`
 }
 
 type publicRoutes []routeEndpoint
@@ -55,6 +58,7 @@ func (n node) routeSummary() routeSummary {
 			Protocol: up.protocol(), Name: up.Name, Host: up.Host, Port: up.Port,
 			DisplayName: n.routeDisplayName(up.Name),
 			Auth:        up.authMode(), TLS: up.TLS, UDP: up.udpCapability(),
+			Source: up.sourceKind(), PeerID: up.PeerID,
 		})
 	}
 	if n.AllowDirect || len(n.Upstreams) == 0 {

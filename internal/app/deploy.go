@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"xrayctl/internal/core"
+	"xrayctl/internal/mesh"
 	"xrayctl/internal/probe"
 )
 
@@ -46,15 +47,23 @@ type request struct {
 	jsonPlan                                            bool
 	hy2, noHy2, rotateHy2Cert                           bool
 	hy2Port, hy2Cert, hy2Key, hy2SNI, rotateHy2Password string
+	includeManaged                                      bool
+	restoredLinks                                       map[string]linkIdentity
+	meshConfig                                          *meshNodeConfig
+	clearMesh                                           bool
+	meshSync                                            bool
+	meshUpstreams                                       []upstream
+	meshUpstreamsSet                                    bool
+	verifyOnlyRoutes                                    []string
 }
 
 func (r request) validateEdit() error {
 	switch r.edit {
-	case "upstream add", "upstream update", "upstream remove":
+	case "upstream add", "upstream update", "upstream remove", "upstream detach":
 		if r.upstreamName == "" {
 			return errors.New("请用 --name 指定上游名称")
 		}
-		if r.edit != "upstream remove" && r.upstreamFile == "" {
+		if (r.edit == "upstream add" || r.edit == "upstream update") && r.upstreamFile == "" {
 			return errors.New("请用 --file 指定上游链接文件")
 		}
 	case "tag add", "tag remove", "tag set":
@@ -122,14 +131,33 @@ func (d deployment) prepareTargetNode(dir string, old selection, prior serviceSt
 			return current, nil, nil
 		}
 	}
+	if r.clearMesh {
+		n.Mesh = nil
+	} else if r.meshConfig != nil {
+		cp := *r.meshConfig
+		n.Mesh = &cp
+	}
 	clearUpstreams := r.edit == "upstream clear"
-	if prune || clearUpstreams || r.upstreamName != "" {
+	if prune || clearUpstreams || r.upstreamName != "" || r.meshUpstreamsSet {
 		if prune {
 			n.Upstreams = slices.DeleteFunc(slices.Clone(current.Upstreams), func(up upstream) bool {
 				return slices.Contains(removed, up.Name)
 			})
+		} else if r.meshUpstreamsSet {
+			n.Upstreams, err = sortedUpstreams(slices.Clone(r.meshUpstreams))
 		} else if clearUpstreams {
-			n.Upstreams = nil
+			if r.includeManaged {
+				n.Upstreams = nil
+			} else {
+				// Preserve cluster-managed upstreams by default; only remove static upstreams.
+				var kept []upstream
+				for _, up := range current.Upstreams {
+					if up.isManaged() {
+						kept = append(kept, up)
+					}
+				}
+				n.Upstreams = kept
+			}
 		} else {
 			n.Upstreams, err = current.editUpstream(r.edit, r.upstreamName, r.upstreamFile)
 		}
@@ -139,10 +167,13 @@ func (d deployment) prepareTargetNode(dir string, old selection, prior serviceSt
 		n.RetiredDefault = len(n.Upstreams) != 0 && !n.hasUpstream(defaultRoute) &&
 			(current.RetiredDefault || current.hasUpstream(defaultRoute))
 	}
-	if r.noDirect && len(n.Upstreams) == 0 {
+	if r.noDirect && len(n.Upstreams) == 0 && (n.Mesh == nil || !n.Mesh.NoProxy) {
 		return empty, nil, errors.New("--no-direct 需要至少一个上游，不能关闭唯一出口")
 	}
 	n.AllowDirect = len(n.Upstreams) > 0 && !r.noDirect && (n.AllowDirect || r.allowDirect)
+	if n.Mesh != nil && n.Mesh.NoProxy {
+		n.AllowDirect = false
+	}
 	if !r.rollback && !prune {
 		n.useCurrentLinkFormat()
 	}
@@ -315,8 +346,10 @@ func (d deployment) up(r request) (node, error) {
 	if e != nil {
 		return empty, e
 	}
-	if e = d.preflightUpstreams(n); e != nil {
-		return empty, e
+	if !r.meshSync {
+		if e = d.preflightUpstreams(n); e != nil {
+			return empty, e
+		}
 	}
 	s.Revision, s.Previous = n.id(), old.Previous
 	// Preserve the original selection format for the legacy core.
@@ -327,7 +360,16 @@ func (d deployment) up(r request) (node, error) {
 		s.Previous = old.Revision
 	}
 	verify := func() error {
+		if n.Mesh != nil && n.Mesh.NoProxy {
+			return nil
+		}
 		if r.autoSNI || len(n.Upstreams) > 0 || n.Hy2 != nil || r.rollback && current.Hy2 != nil {
+			if len(r.verifyOnlyRoutes) > 0 {
+				if _, err := d.verifyFiltered(core.Version, n, true, true, n.Hy2 != nil, r.verifyOnlyRoutes); err != nil {
+					return fmt.Errorf("本机线路验证失败，%w", err)
+				}
+				return nil
+			}
 			if _, err := d.verifyRoutes(core.Version, n, true); err != nil {
 				return fmt.Errorf("本机线路验证失败，%w", err)
 			}
@@ -369,10 +411,36 @@ func (d deployment) up(r request) (node, error) {
 	if e = d.apply(r.path, old, s, prior, changes, prepare, update); e != nil {
 		return empty, e
 	}
+	if !r.meshSync && n.Mesh != nil {
+		notifyMeshAfterLocalEdit(r.path, n)
+	}
 	if prune {
 		return n, r.reportPrune(removed, len(n.Upstreams))
 	}
 	return n, nil
+}
+
+// notifyMeshAfterLocalEdit refreshes agent/status.json and sync.trigger after
+// manual node mutations (e.g. tag set, up --rotate-port, up --host, upstream add)
+// so the cluster observes updated region, tags, ports, and static upstreams promptly.
+func notifyMeshAfterLocalEdit(statePath string, updated node) {
+	meshDir := meshDirForState(statePath)
+	id, err := mesh.LoadAgentIdentity(meshDir)
+	if err != nil {
+		return
+	}
+	spec, _ := mesh.LoadAgentSpec(meshDir)
+	prevSt, _ := mesh.LoadAgentStatus(meshDir)
+	phase := prevSt.SyncPhase
+	if phase == "" {
+		phase = mesh.PhaseConverged
+	}
+	st := buildNodeStatus(updated, id, spec, prevSt.AppliedGen, prevSt.AppliedHash, phase, "converged", "", nil, 0, false, true, "", time.Now().UTC())
+	_ = mesh.SaveAgentStatus(meshDir, st)
+	_ = mesh.TouchSyncTrigger(meshDir, "local-node-updated")
+	if id.IsControlPlane {
+		publishControlPlaneSubscriptions(meshDir, id.NodeID, &st, nil, false, "")
+	}
 }
 
 // Journal only files absent before a first deployment. Existing cores and
@@ -405,8 +473,10 @@ func (d deployment) prepareFiles(r request, n node, b bundle, t *transaction) er
 			break // All Hy2 clients share the same transport, differing only by password.
 		}
 	}
-	if err := d.preflightRemotes(n); err != nil {
-		return err
+	if !r.meshSync {
+		if err := d.preflightRemotes(n); err != nil {
+			return err
+		}
 	}
 	if t.Old.Revision == "" {
 		if _, err := revisionDir(dir, t.Next.Revision, false); os.IsNotExist(err) {
@@ -488,6 +558,20 @@ func (d deployment) status(path string, jsonOutput bool, out io.Writer) error {
 		if routes.DirectDisplayName != "" {
 			status["direct_display_name"] = routes.DirectDisplayName
 		}
+		if id, mErr := mesh.LoadAgentIdentity(meshDirForState(path)); mErr == nil {
+			mSpec, _ := mesh.LoadAgentSpec(meshDirForState(path))
+			mSt, _ := mesh.LoadAgentStatus(meshDirForState(path))
+			status["mesh"] = object{
+				"cluster_id":       id.ClusterID,
+				"node_id":          id.NodeID,
+				"node_name":        id.NodeName,
+				"role":             id.Role,
+				"is_control_plane": id.IsControlPlane,
+				"applied_gen":      mSt.AppliedGen,
+				"desired_gen":      mSpec.DesiredGen,
+				"sync_phase":       mSt.SyncPhase,
+			}
+		}
 		_, e = out.Write(asJSON(status))
 	} else {
 		yes := func(v bool) string {
@@ -514,6 +598,14 @@ func (d deployment) status(path string, jsonOutput bool, out io.Writer) error {
 		}
 		if e == nil {
 			_, e = fmt.Fprintln(out, routes.description())
+		}
+		if e == nil {
+			if id, mErr := mesh.LoadAgentIdentity(meshDirForState(path)); mErr == nil {
+				mSpec, _ := mesh.LoadAgentSpec(meshDirForState(path))
+				mSt, _ := mesh.LoadAgentStatus(meshDirForState(path))
+				_, e = fmt.Fprintf(out, "集群 · %s · 节点 %s (%s) · applied=%d/desired=%d · %s\n",
+					id.ClusterID, id.NodeName, id.Role, mSt.AppliedGen, mSpec.DesiredGen, mSt.SyncPhase)
+			}
 		}
 	}
 	if e != nil {

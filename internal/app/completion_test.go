@@ -97,7 +97,37 @@ func TestCompletionSpecMatchesFlagSets(t *testing.T) {
 					t.Fatalf("%s in completion spec is not handled by buildSNIFlagSet", action)
 				}
 				checkLeaf(action, sub, fs)
+			case "mesh":
+				if len(sub.Subcmds) > 0 {
+					for _, leaf := range sub.Subcmds {
+						leafAction := sub.Name + " " + leaf.Name
+						var mOpts meshCLIOptions
+						fs, ok := buildMeshFlagSet(leafAction, &mOpts)
+						if !ok {
+							t.Fatalf("mesh %s in completion spec is not handled by buildMeshFlagSet", leafAction)
+						}
+						checkLeaf("mesh "+leafAction, leaf, fs)
+					}
+				} else {
+					var mOpts meshCLIOptions
+					fs, ok := buildMeshFlagSet(sub.Name, &mOpts)
+					if !ok {
+						t.Fatalf("mesh %s in completion spec is not handled by buildMeshFlagSet", sub.Name)
+					}
+					checkLeaf(action, sub, fs)
+				}
 			default:
+				if cmd.Name == "upstream" && sub.Name == "policy" {
+					for _, leaf := range sub.Subcmds {
+						var pOpts upstreamPolicyCLIOptions
+						fs, ok := buildUpstreamPolicyFlagSet(leaf.Name, &pOpts)
+						if !ok {
+							t.Fatalf("upstream policy %s not handled by buildUpstreamPolicyFlagSet", leaf.Name)
+						}
+						checkLeaf("upstream policy "+leaf.Name, leaf, fs)
+					}
+					continue
+				}
 				var opts cliOptions
 				fs, ok := buildCommandFlagSet(action, &opts)
 				if !ok {
@@ -212,7 +242,7 @@ func TestCompleteStaticParsingAndExclusions(t *testing.T) {
 
 	// Subcommands.
 	for parent, want := range map[string][]string{
-		"upstream":   {"list", "add", "update", "remove", "clear", "prune"},
+		"upstream":   {"list", "add", "update", "remove", "detach", "clear", "prune", "policy", "sync"},
 		"tag":        {"list", "add", "remove", "set"},
 		"sni":        {"list", "best", "check"},
 		"completion": {"bash", "zsh", "fish"},

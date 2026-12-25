@@ -11,13 +11,14 @@
 | `plan` 或 `up --dry-run` | 预览参数差异、服务动作和防火墙变更，支持 `--json` |
 | `up --force` | [覆盖已改动的托管服务端配置](#自动化部署与重试)。先用 `plan --force` 预览 |
 | `up` | 安装或更新节点，复用身份，补齐服务和防火墙状态 |
-| `list` | [列出当前入口和全部可导出线路](#节点管理)，不输出凭据 |
-| `upstream list` / `add` / `update` / `remove` / `clear` | [查询、按名称增删改上游或清空恢复直连](#节点管理) |
+| `list [--cluster]` | [列出当前入口或集群订阅的全部可导出线路](#节点管理)，不输出凭据 |
+| `upstream list` / `add` / `update` / `remove` / `detach` / `clear` / `policy` / `sync` | [查询、按名称增删改静态上游，或管理集群自动托管上游策略与协调对账](#节点管理) |
 | `upstream prune [--apply]` | [一键清理不可用上游](#一键清理不可用上游)，默认预览，连续两次转发失败才移除 |
+| `mesh init \| token \| join \| leave \| apply \| rollout \| nodes \| node \| sub \| events \| status` | [集群自动发现、声明式协议编排、可观测闭环与外部 Sub-Store 无损推送](#集群自动发现与声明式编排) |
 | `tag list` / `add` / `remove` / `set` | [查询、追加、删除或替换入口标签](#节点管理) |
 | `history` | [查看本节点保留的修订](#节点管理)，标出当前和上一修订 |
 | `diff [--from 编号] [--to 编号]` | [比较已保存的配置](#比较修订)，默认从上一修订到当前修订，支持 `--json` |
-| `doctor` | [一次诊断本机节点](#一键诊断)，支持 `--json` |
+| `doctor [--cluster]` | [一次诊断本机节点或全网集群收敛与 Sub-Store 一致性](#一键诊断)，支持 `--json` |
 | `sni list` / `sni best` | 离线列出授权候选，或实际检测并推荐站点。支持 [授权目录或清单](installation.md#自动优选-sni) |
 | `sni check` | 复测当前 SNI 的目标 TLS 握手，显示成功次数、平均耗时和证书到期时间 |
 | `up --auto-sni` | 首次自动优选，已有节点默认保留当前 SNI。提交前验证本机 REALITY 转发 |
@@ -25,7 +26,7 @@
 | `up --allow-direct` / `up --no-direct` | 保留上游，开启或关闭入口服务器的本机直出线路 |
 | `verify` | 汇总各条线路的本机转发和目标 TLS 握手结果，支持 `--json`。公网入口和出口 IP 仍需单独检查 |
 | `status` | 查询本机服务、监听、活动区域和规则，默认输出 JSON |
-| `export` | 默认仅导出日常线路，`--protocol vless` 或 `--protocol hy2` 选择入口，`--upstream 名称` 或 `--direct` 选择出口 |
+| `export` | 默认仅导出日常线路；支持 `--cluster [--sub 订阅名]` 在控制机按订阅导出，或用 `--protocol` / `--upstream` / `--direct` 选择单机线路 |
 | `rollback` | 切换到上一修订，自动化重试用 `--revision` 固定目标。加 `--dry-run` 仅预览 |
 | `recover` | 预览如何处理未完成的变更 |
 | `prune` | 预览可以删除的历史修订，支持 `--all` 和 `--json` |
@@ -346,6 +347,41 @@ sudo /usr/local/bin/xrayctl uninstall --purge --apply
 **清理中断后**，重新执行对应的预览或 `--apply` 命令即可幂等续清。`--purge` 在卸载提交后才开始删除修订与核心，中断后重跑 `uninstall --purge --apply` 会自动续清剩余 `.pruning-*` 修订、核心和空目录，无需 `recover`。
 
 清理会跳过手工改动、存在链接、含额外文件或没有清理标记的残缺目录，并在存在异常或未知文件时自动保留对应目录与 `.lock` 同时列出保留原因。清理不会移除 `/etc/xrayctl/sni.d/` 用户资产、其他 Xray 服务或 CLI 本体；如需移除 CLI，请另行执行 `sudo dnf remove xrayctl` 或删除 `/usr/local/bin/xrayctl`。再次部署会生成新凭据。
+
+## 集群自动发现与声明式编排
+
+未入群单机 100% 沿用传统单节点用法；需要多机自动发现、跨节点协议编排与外部 Sub-Store 同步时，可使用 K8s 风格的控制面模型（详见[集群自动发现与声明式编排设计方案](集群自动发现与声明式编排设计方案.md)，仓库根目录提供完整注释模板 [cluster.example.yaml](../cluster.example.yaml) 与 [substore.secret.example.yaml](../substore.secret.example.yaml)，亦可通过 `xrayctl mesh spec init-template` 导出）。
+
+**五步端到端运维流**：
+
+```bash
+# 1. 控制机（兼任入口）初始化基础 VLESS + 地区 tag 并建群（单机即可直接代理）
+sudo /usr/local/bin/xrayctl up --host hk.example.com --auto-sni --tag HK
+sudo /usr/local/bin/xrayctl mesh init --role entry
+
+# 2. 导入 0600 私有 Sub-Store 凭据，预览并应用声明式 cluster.yaml
+sudo /usr/local/bin/xrayctl mesh sub set --file /root/substore.secret.yaml
+sudo /usr/local/bin/xrayctl mesh apply -f /etc/xrayctl/cluster.yaml --dry-run
+sudo /usr/local/bin/xrayctl mesh apply -f /etc/xrayctl/cluster.yaml --wait
+sudo /usr/local/bin/xrayctl mesh sub test
+
+# 3. 签发复制即用短期入群口令（--role auto 按 roleByRegion 自动赋角色）
+sudo /usr/local/bin/xrayctl mesh token create --role auto --ttl 2h --uses 5 --print-join-command
+
+# 4. 新节点仅需初始化基础 VLESS + 地区 tag，粘贴加入口令回车即自动编号、派生协议与挂载上游
+sudo /usr/local/bin/xrayctl up --host tw.example.com --auto-sni --tag TW
+
+# 5. 查看全网收敛状态、节点详情、事件与全局巡检
+sudo /usr/local/bin/xrayctl mesh rollout status
+sudo /usr/local/bin/xrayctl mesh node describe HK01
+sudo /usr/local/bin/xrayctl doctor --cluster
+```
+
+**托管上游与本机覆盖**：
+- 集群托管上游在 `upstream list [--json]` 中标记 `source: "mesh"`、`peer_id` 与 `peer_status`，禁止直接 `upstream update` / `remove`；可通过 `upstream policy set --exclude-peer TW01` 排除、`upstream detach --name TW01` 转为静态接管，或 `mesh policy local --freeze-protocols` 冻结单机协议变更。
+- `upstream clear` 默认仅清理静态上游、保留托管上游；如需连同托管上游一并清除请显式加 `--include-managed`。
+- `list --cluster [--sub 订阅名] [--node 编号] [--role 角色]` 与 `export --cluster [--sub 订阅名] [--format 格式]` 在控制机按订阅查看或导出已验证生效的集群线路。
+- 退群恢复单机独立模式：`sudo /usr/local/bin/xrayctl mesh leave --apply`；彻底卸载时 `uninstall --purge --apply` 会自动清理集群守护单元与 `/var/lib/xrayctl/mesh/` 目录。
 
 ## 独立选参
 

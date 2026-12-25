@@ -5,7 +5,7 @@ export LC_ALL=C
 shopt -s globstar
 assets=(bin/Xray-linux-64.zip bin/Xray-linux-arm64-v8a.zip)
 # One manifest drives verification, staging and packaging, including nested Go packages.
-sources=(README.md docs/*.md go.mod domains.example.txt *.go internal/**/*.go scripts/release.sh scripts/xrayctl.spec)
+sources=(README.md LICENSE docs/*.md go.mod go.sum domains.example.txt cluster.example.yaml substore.secret.example.yaml *.go internal/**/*.go scripts/release.sh scripts/xrayctl.spec)
 manifest=(xrayctl "${assets[@]}" "${sources[@]}")
 if [[ ${1:-} == --update-checksums ]]; then
   sha256sum -b "${manifest[@]}" > SHA256SUMS
@@ -57,6 +57,7 @@ if [[ ${1:-} == --rpm ]]; then
   export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(stat -c %Y SHA256SUMS)}"
   unzip -p "${assets[0]}" LICENSE > "$stage/Xray-core-LICENSE"
   unzip -p "${assets[1]}" LICENSE | cmp - "$stage/Xray-core-LICENSE"
+  cp LICENSE "$stage/LICENSE"
   go run -tags externalcore . completion bash > "$stage/xrayctl.bash"
   go run -tags externalcore . completion zsh > "$stage/_xrayctl"
   go run -tags externalcore . completion fish > "$stage/xrayctl.fish"
@@ -78,6 +79,7 @@ if [[ ${1:-} == --rpm ]]; then
       [[ $(rpm -qp --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}.rpm' "$rpm") == "$rpm" ]]
       [[ -z $(rpm -qp --scripts "$rpm") ]]
       rpm2cpio "$rpm" | cpio --quiet -i --to-stdout ./usr/local/bin/xrayctl | cmp - "xrayctl-linux-$arch"
+      rpm2cpio "$rpm" | cpio --quiet -i --to-stdout ./usr/share/licenses/xrayctl/LICENSE | cmp - LICENSE
       rpm2cpio "$rpm" | cpio --quiet -i --to-stdout ./usr/share/bash-completion/completions/xrayctl | cmp - xrayctl.bash
       rpm2cpio "$rpm" | cpio --quiet -i --to-stdout ./usr/share/zsh/site-functions/_xrayctl | cmp - _xrayctl
       rpm2cpio "$rpm" | cpio --quiet -i --to-stdout ./usr/share/fish/vendor_completions.d/xrayctl.fish | cmp - xrayctl.fish

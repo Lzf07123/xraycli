@@ -1,0 +1,771 @@
+package app
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"xrayctl/internal/mesh"
+)
+
+func meshDirForState(statePath string) string {
+	return filepath.Join(filepath.Dir(statePath), "mesh")
+}
+
+type meshSyncMeta struct {
+	LastRestartAt time.Time `json:"last_restart_at,omitempty"`
+	AutoRevisions []string  `json:"auto_revisions,omitempty"`
+}
+
+func loadMeshSyncMeta(meshDir string) meshSyncMeta {
+	data, err := os.ReadFile(filepath.Join(meshDir, "sync_meta.json"))
+	if err != nil {
+		return meshSyncMeta{}
+	}
+	var m meshSyncMeta
+	_ = json.Unmarshal(data, &m)
+	return m
+}
+
+func saveMeshSyncMeta(meshDir string, m meshSyncMeta) error {
+	return mesh.WriteFileAtomic(filepath.Join(meshDir, "sync_meta.json"), mesh.MarshalPrettyJSON(m), 0600)
+}
+
+// buildLocalNodeSnapshot converts an active internal/app node into a mesh.LocalNodeSnapshot.
+func buildLocalNodeSnapshot(n node, id mesh.AgentIdentity, lastRestart time.Time) mesh.LocalNodeSnapshot {
+	reg, _, _ := mesh.ExtractRegionAndTags(n.tagList())
+	snap := mesh.LocalNodeSnapshot{
+		NodeID:        id.NodeID,
+		NodeName:      id.NodeName,
+		Region:        reg,
+		Role:          id.Role,
+		Port:          n.Port,
+		AllowDirect:   n.AllowDirect,
+		Links:         make(map[string]mesh.TombstoneLink, len(n.Links)),
+		LastRestartAt: lastRestart,
+	}
+	if n.Hy2 != nil {
+		snap.Hy2Enabled = true
+		snap.Hy2Port = n.Hy2.Port
+		snap.Hy2SelfSigned = n.Hy2.Pin != ""
+		if exp, err := n.Hy2.checkCertificate(); err == nil {
+			snap.Hy2ExpiresAt = exp
+		}
+	}
+	for k, v := range n.Links {
+		snap.Links[k] = mesh.TombstoneLink{Suffix: v.Suffix, Auth: v.Auth}
+	}
+	for _, up := range n.Upstreams {
+		snap.Upstreams = append(snap.Upstreams, mesh.LocalUpstreamSnapshot{
+			Name:     up.Name,
+			Host:     up.Host,
+			Port:     up.Port,
+			Protocol: up.protocol(),
+			UUID:     up.UUID,
+			SNI:      up.SNI,
+			Public:   up.Public,
+			ShortID:  up.ShortID,
+			Auth:     up.Auth,
+			Pin:      up.Pin,
+			Source:   up.Source,
+			PeerID:   up.PeerID,
+			PeerName: up.PeerName,
+			PeerGen:  up.PeerGen,
+		})
+	}
+	return snap
+}
+
+// buildExitEndpoints exports ONLY cluster-dedicated mesh-exit credentials.
+func buildExitEndpoints(n node) []mesh.ExitEndpoint {
+	if n.Mesh == nil || n.Mesh.NoProxy || n.Mesh.ExitUUID == "" {
+		return nil
+	}
+	pub, err := n.publicKey()
+	if err != nil {
+		return nil
+	}
+	eps := []mesh.ExitEndpoint{{
+		Protocol:  mesh.ProtoVLESS,
+		Host:      n.Host,
+		Port:      n.Port,
+		SNI:       n.SNI,
+		UUID:      n.Mesh.ExitUUID,
+		PublicKey: pub,
+		ShortID:   n.ShortID,
+	}}
+	if n.Hy2 != nil && n.Mesh.ExitHy2Auth != "" {
+		eps = append(eps, mesh.ExitEndpoint{
+			Protocol: mesh.ProtoHy2,
+			Host:     n.Host,
+			Port:     n.Hy2.Port,
+			SNI:      n.Hy2.SNI,
+			Auth:     n.Mesh.ExitHy2Auth,
+			Pin:      n.Hy2.Pin,
+		})
+	}
+	return eps
+}
+
+// buildPublishedRoutes extracts ONLY client-facing connection parameters from
+// a verified active revision. Never includes private keys or third-party proxy passwords.
+func buildPublishedRoutes(n node, id mesh.AgentIdentity) []mesh.PublishedRoute {
+	if n.Mesh != nil && n.Mesh.NoProxy {
+		return nil
+	}
+	pub, err := n.publicKey()
+	if err != nil {
+		return nil
+	}
+	upByName := make(map[string]upstream, len(n.Upstreams))
+	for _, up := range n.Upstreams {
+		upByName[up.Name] = up
+	}
+	var routes []mesh.PublishedRoute
+	for _, p := range n.paths() {
+		client := n.clientEntry(p)
+		pr := mesh.PublishedRoute{
+			EntryNodeID:   id.NodeID,
+			EntryNodeName: id.NodeName,
+			EntryRole:     id.Role,
+			EntryProtocol: p.protocol,
+			ExitProtocol:  p.exit,
+			UpstreamName:  p.name,
+			DisplayName:   client.displayName(),
+			Emergency:     p.emergency(),
+			Host:          n.Host,
+		}
+		if p.name == directRoute {
+			pr.ExitKind = "direct"
+			pr.ExitKey = directRoute
+		} else if up, ok := upByName[p.name]; ok {
+			if up.isManaged() {
+				pr.ExitKind = "mesh"
+				pr.ExitKey = up.PeerID
+				pr.ExitNodeName = up.PeerName
+			} else {
+				pr.ExitKind = "static"
+				pr.ExitKey = up.Name
+				pr.ExitNodeName = up.Name
+			}
+		}
+		if p.protocol == hy2 && n.Hy2 != nil {
+			pr.Port = n.Hy2.Port
+			pr.SNI = n.Hy2.SNI
+			pr.Auth = client.remote.Auth
+			pr.Pin = n.Hy2.Pin
+		} else {
+			pr.Port = n.Port
+			pr.SNI = n.SNI
+			pr.UUID = client.UUID
+			pr.PublicKey = pub
+			pr.ShortID = n.ShortID
+			pr.MLKEMHint = n.MLKEMHint
+		}
+		routes = append(routes, pr)
+	}
+	return routes
+}
+
+func buildStaticUpstreamNames(n node) []string {
+	var names []string
+	for _, up := range n.Upstreams {
+		if !up.isManaged() {
+			names = append(names, up.Name)
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
+// buildNodeStatus constructs the sanitized NodeStatus uploaded to the control plane.
+func buildNodeStatus(
+	n node,
+	id mesh.AgentIdentity,
+	spec mesh.NodeSpec,
+	appliedGen uint64,
+	appliedHash string,
+	phase mesh.SyncPhase,
+	specReason, specMsg string,
+	upstreamIssues []string,
+	hy2FallbackPort int,
+	hy2Frozen bool,
+	localHealthOK bool,
+	localHealthMsg string,
+	now time.Time,
+) mesh.NodeStatus {
+	reg, _, auxTags := mesh.ExtractRegionAndTags(n.tagList())
+	pub, _ := n.publicKey()
+	_, certExp, _ := mesh.NeedsCertRenewal(id.ClientCertPEM, now)
+	pubRoutes := buildPublishedRoutes(n, id)
+
+	var hy2Exp time.Time
+	var hy2Port int
+	var hy2SNI, hy2Pin string
+	var hy2Enabled, hy2SelfSigned bool
+	if n.Hy2 != nil {
+		hy2Enabled = true
+		hy2Port = n.Hy2.Port
+		hy2SNI = n.Hy2.SNI
+		hy2Pin = n.Hy2.Pin
+		hy2SelfSigned = n.Hy2.Pin != ""
+		hy2Exp, _ = n.Hy2.checkCertificate()
+	}
+
+	readyManaged := 0
+	for _, up := range n.Upstreams {
+		if up.isManaged() {
+			readyManaged++
+		}
+	}
+
+	conds := mesh.BuildConditions(mesh.ConditionInput{
+		Now:              now,
+		LeaseState:       mesh.LeaseReady,
+		CertExpiresAt:    certExp,
+		DesiredGen:       spec.DesiredGen,
+		DesiredHash:      spec.DesiredHash,
+		SeenGen:          spec.DesiredGen,
+		AppliedGen:       appliedGen,
+		AppliedHash:      appliedHash,
+		SpecReason:       specReason,
+		SpecMessage:      specMsg,
+		VLESSPort:        n.Port,
+		VLESSListening:   localHealthOK,
+		Hy2Desired:       spec.Hy2.Enabled,
+		Hy2Enabled:       hy2Enabled,
+		Hy2Port:          hy2Port,
+		Hy2Listening:     hy2Enabled && localHealthOK,
+		Hy2ExpiresAt:     hy2Exp,
+		Hy2FallbackPort:  hy2FallbackPort,
+		Hy2Frozen:        hy2Frozen,
+		UpstreamsDesired: len(spec.Upstreams),
+		UpstreamsReady:   readyManaged,
+		UpstreamIssues:   upstreamIssues,
+		LocalHealthOK:    localHealthOK,
+		LocalHealthMsg:   localHealthMsg,
+		PublishedCount:   len(pubRoutes),
+		NoProxy:          n.Mesh != nil && n.Mesh.NoProxy,
+	})
+
+	return mesh.NodeStatus{
+		NodeID:          id.NodeID,
+		NodeName:        id.NodeName,
+		Region:          reg,
+		Tags:            auxTags,
+		Role:            id.Role,
+		Host:            n.Host,
+		Port:            n.Port,
+		SNI:             n.SNI,
+		PublicKey:       pub,
+		ShortID:         n.ShortID,
+		Hy2Enabled:      hy2Enabled,
+		Hy2Port:         hy2Port,
+		Hy2SNI:          hy2SNI,
+		Hy2Pin:          hy2Pin,
+		Hy2SelfSigned:   hy2SelfSigned,
+		Hy2ExpiresAt:    hy2Exp,
+		ExitEndpoints:   buildExitEndpoints(n),
+		StaticUpstreams: buildStaticUpstreamNames(n),
+		SeenGen:         spec.DesiredGen,
+		SeenHash:        spec.DesiredHash,
+		AppliedGen:      appliedGen,
+		AppliedHash:     appliedHash,
+		ActiveRevision:  n.id(),
+		SyncPhase:       phase,
+		SyncError:       mesh.SanitizeMessage(specMsg),
+		CertExpiresAt:   certExp,
+		Conditions:      conds,
+		PublishedRoutes: pubRoutes,
+		UpdatedAt:       now.UTC(),
+	}
+}
+
+type meshSyncResult struct {
+	Applied          bool              `json:"applied"`
+	NodeName         string            `json:"node_name"`
+	DesiredGen       uint64            `json:"desired_gen"`
+	AppliedGen       uint64            `json:"applied_gen"`
+	Phase            mesh.SyncPhase    `json:"phase"`
+	Hy2Action        string            `json:"hy2_action"`
+	Hy2FallbackPort  int               `json:"hy2_fallback_port,omitempty"`
+	ManagedUpstreams []string          `json:"managed_upstreams"`
+	AddedOrChanged   []string          `json:"added_or_changed,omitempty"`
+	RemovedManaged   []string          `json:"removed_managed,omitempty"`
+	IsolatedPeers    []string          `json:"isolated_peers,omitempty"`
+	Warnings         []string          `json:"warnings,omitempty"`
+	Changed          bool              `json:"changed"`
+	SubStorePushed   []string          `json:"substore_pushed,omitempty"`
+	SubStoreErrors   map[string]string `json:"substore_errors,omitempty"`
+	ActiveRevision   string            `json:"active_revision,omitempty"`
+}
+
+// reconcileMeshNode executes local node reconciliation (dry-run preview or
+// transactional apply via deployment.up), updates agent/status.json, logs
+// events, prunes excess automatic revisions, and (on control plane) updates
+// self state and publishes verified subscriptions to external Sub-Store.
+func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown bool, subClient *mesh.SubStoreClient) (meshSyncResult, error) {
+	meshDir := meshDirForState(statePath)
+	id, err := mesh.LoadAgentIdentity(meshDir)
+	if err != nil {
+		return meshSyncResult{}, fmt.Errorf("本机尚未加入集群（未找到 %s）", filepath.Join(meshDir, "agent", "identity.json"))
+	}
+	spec, err := mesh.LoadAgentSpec(meshDir)
+	if err != nil {
+		return meshSyncResult{}, err
+	}
+	policy, err := mesh.LoadLocalPolicy(filepath.Join(meshDir, "local_policy.json"))
+	if err != nil {
+		return meshSyncResult{}, err
+	}
+	tombPath := filepath.Join(meshDir, "tombstones.json")
+	tombstones, err := mesh.LoadTombstoneStore(tombPath)
+	if err != nil {
+		return meshSyncResult{}, err
+	}
+	prevStatus, _ := mesh.LoadAgentStatus(meshDir)
+	syncMeta := loadMeshSyncMeta(meshDir)
+
+	s, err := load(statePath)
+	if err != nil {
+		return meshSyncResult{}, err
+	}
+	if s.Revision == "" {
+		return meshSyncResult{}, errors.New("没有已部署的本机节点")
+	}
+	current, err := readNode(filepath.Dir(statePath), s.Revision)
+	if err != nil {
+		return meshSyncResult{}, err
+	}
+	now := time.Now().UTC()
+	snap := buildLocalNodeSnapshot(current, id, syncMeta.LastRestartAt)
+	plan := mesh.PlanLocalReconcile(snap, spec, policy, &tombstones, now)
+
+	res := meshSyncResult{
+		Applied:    apply,
+		NodeName:   id.NodeName,
+		DesiredGen: spec.DesiredGen,
+		AppliedGen: prevStatus.AppliedGen,
+		Phase:      mesh.PhasePending,
+		Hy2Action:  string(plan.Hy2Action),
+		Warnings:   slices.Clone(plan.Warnings),
+		Changed:    plan.HasChanges,
+	}
+	for _, u := range plan.ManagedUpstreams {
+		res.ManagedUpstreams = append(res.ManagedUpstreams, u.FinalName)
+	}
+	for _, u := range plan.AddedOrChanged {
+		res.AddedOrChanged = append(res.AddedOrChanged, u.FinalName)
+	}
+	for _, u := range plan.RemovedManaged {
+		res.RemovedManaged = append(res.RemovedManaged, u.Name)
+	}
+
+	if !apply {
+		return res, nil
+	}
+
+	evLog := mesh.NewEventLog(filepath.Join(meshDir, "events.jsonl"))
+
+	// Honor restart cooldown for routine updates unless forced (manual `upstream sync --apply`).
+	if plan.DeferRestart && !forceCooldown && plan.HasChanges {
+		res.Phase = mesh.PhasePending
+		res.Warnings = append(res.Warnings, "处于常规重启冷却期 (restartCooldown)，稍后重试")
+		st := buildNodeStatus(current, id, spec, prevStatus.AppliedGen, prevStatus.AppliedHash, mesh.PhasePending, "cooldown", "处于常规重启冷却期", nil, 0, plan.Hy2Action == mesh.Hy2Frozen, true, "", now)
+		_ = mesh.SaveAgentStatus(meshDir, st)
+		return res, nil
+	}
+
+	// Build desired meshNodeConfig (ensuring mesh-exit credentials exist when ExposeExit / ExposeHy2Exit).
+	meshCfg := meshNodeConfig{
+		ClusterID: id.ClusterID,
+		NodeID:    id.NodeID,
+		NodeName:  id.NodeName,
+		NoProxy:   plan.NoProxy,
+	}
+	if current.Mesh != nil {
+		meshCfg = *current.Mesh
+		meshCfg.NodeName = id.NodeName
+		meshCfg.NoProxy = plan.NoProxy
+	}
+	if plan.ExposeExit && meshCfg.ExitUUID == "" {
+		u, err := randomUUIDv4()
+		if err != nil {
+			return res, err
+		}
+		meshCfg.ExitUUID = u
+		plan.HasChanges = true
+	}
+	if plan.ExposeHy2Exit && meshCfg.ExitHy2Auth == "" {
+		sec, err := randomHy2Secret()
+		if err != nil {
+			return res, err
+		}
+		meshCfg.ExitHy2Auth = sec
+		plan.HasChanges = true
+	}
+
+	// Independent per-candidate preflight: isolate any failing peer without blocking healthy peers!
+	var finalUpstreams []upstream
+	for _, st := range plan.KeptStatic {
+		for _, orig := range current.Upstreams {
+			if orig.Name == st.Name && !orig.isManaged() {
+				finalUpstreams = append(finalUpstreams, orig)
+				break
+			}
+		}
+	}
+	var verifyOnly []string
+	var upstreamIssues []string
+	if len(plan.WarningReasons) > 0 {
+		upstreamIssues = append(upstreamIssues, plan.Warnings...)
+	}
+	for _, pu := range plan.ManagedUpstreams {
+		up := desiredToAppUpstream(pu)
+		if pu.Changed {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			reason, preErr := d.preflightCandidateUpstream(ctx, current.SNI, up)
+			cancel()
+			if preErr != nil {
+				issue := fmt.Sprintf("%s (%s): %s", pu.FinalName, reason, preErr.Error())
+				upstreamIssues = append(upstreamIssues, issue)
+				res.IsolatedPeers = append(res.IsolatedPeers, pu.FinalName)
+				_ = evLog.Append(mesh.Event{
+					Timestamp: now, Level: "warn", Type: "UpstreamPreflightFailed",
+					NodeID: id.NodeID, NodeName: id.NodeName, Reason: reason,
+					Message: issue,
+				})
+				continue
+			}
+			verifyOnly = append(verifyOnly, pu.FinalName)
+		}
+		finalUpstreams = append(finalUpstreams, up)
+	}
+
+	// Prepare deployment request.
+	req := request{
+		options:          options{path: statePath},
+		meshSync:         true,
+		meshConfig:       &meshCfg,
+		meshUpstreams:    finalUpstreams,
+		meshUpstreamsSet: true,
+		verifyOnlyRoutes: verifyOnly,
+		restoredLinks:    make(map[string]linkIdentity, len(plan.RestoredLinks)),
+	}
+	for k, v := range plan.RestoredLinks {
+		req.restoredLinks[k] = linkIdentity{Suffix: v.Suffix, Auth: v.Auth}
+	}
+	if plan.TargetAllowDirect && len(finalUpstreams) > 0 {
+		req.allowDirect = true
+	} else if !plan.TargetAllowDirect && len(finalUpstreams) > 0 {
+		req.noDirect = true
+	}
+
+	// Handle Hy2 derivation + UDP port conflict fallback.
+	var hy2FallbackPort int
+	switch plan.Hy2Action {
+	case mesh.Hy2Enable:
+		if plan.Hy2PortMode == "auto" {
+			p, err := pickFreeUDPPort(plan.Hy2FallbackRange, 0)
+			if err != nil {
+				return res, err
+			}
+			req.hy2Port = strconv.Itoa(p)
+		} else {
+			// portMode == same: check whether VLESS port UDP is free; if occupied, auto-fallback!
+			if conn, err := net.ListenUDP("udp4", &net.UDPAddr{Port: current.Port}); err == nil {
+				_ = conn.Close()
+				req.hy2 = true
+			} else {
+				p, fbErr := pickFreeUDPPort(plan.Hy2FallbackRange, current.Port)
+				if fbErr != nil {
+					return res, fbErr
+				}
+				hy2FallbackPort = p
+				req.hy2Port = strconv.Itoa(p)
+				res.Hy2FallbackPort = p
+				res.Warnings = append(res.Warnings, fmt.Sprintf("同号 %d/UDP 已被占用，Hy2 自动回退至 %d/UDP", current.Port, p))
+			}
+		}
+	case mesh.Hy2Disable:
+		req.noHy2 = true
+	case mesh.Hy2RenewCert:
+		req.rotateHy2Cert = true
+	}
+
+	// Run transactional deployment.up().
+	updated, upErr := d.up(req)
+	if upErr != nil {
+		// Deployment rolled back and preserved the previous revision.
+		// Never advance applied_gen; report structured Failed status!
+		reason := classifySyncError(upErr)
+		_ = evLog.Append(mesh.Event{
+			Timestamp: now, Level: "error", Type: "SyncRollback",
+			NodeID: id.NodeID, NodeName: id.NodeName, Reason: reason,
+			Message: fmt.Sprintf("协调应用 gen=%d 失败并回滚保留旧修订：%s", spec.DesiredGen, upErr.Error()),
+		})
+		st := buildNodeStatus(current, id, spec, prevStatus.AppliedGen, prevStatus.AppliedHash, mesh.PhaseFailed, reason, upErr.Error(), upstreamIssues, hy2FallbackPort, plan.Hy2Action == mesh.Hy2Frozen, true, "", now)
+		st.RetryAfter = now.Add(2 * time.Minute)
+		_ = mesh.SaveAgentStatus(meshDir, st)
+		res.Phase = mesh.PhaseFailed
+		res.ActiveRevision = current.id()
+		return res, upErr
+	}
+
+	// Commit succeeded! Persist tombstones, sync meta, and prune excess auto revisions.
+	_ = mesh.SaveTombstoneStore(tombPath, tombstones)
+	if updated.id() != current.id() {
+		syncMeta.LastRestartAt = now
+		if !slices.Contains(syncMeta.AutoRevisions, updated.id()) {
+			syncMeta.AutoRevisions = append(syncMeta.AutoRevisions, updated.id())
+		}
+		syncMeta.AutoRevisions = d.pruneAutoRevisions(statePath, syncMeta.AutoRevisions, spec.Maintenance.MaxAutoRevisions)
+		_ = saveMeshSyncMeta(meshDir, syncMeta)
+	}
+
+	if plan.Hy2Action == mesh.Hy2Enable || plan.Hy2Action == mesh.Hy2Disable {
+		_ = evLog.Append(mesh.Event{
+			Timestamp: now, Level: "info", Type: "ProtocolDerived",
+			NodeID: id.NodeID, NodeName: id.NodeName,
+			Message: fmt.Sprintf("按 ClusterSpec 自动执行 Hy2 协议动作: %s", plan.Hy2Action),
+		})
+	} else if plan.Hy2Action == mesh.Hy2RenewCert {
+		_ = evLog.Append(mesh.Event{
+			Timestamp: now, Level: "info", Type: "CertAutoRenewed",
+			NodeID: id.NodeID, NodeName: id.NodeName,
+			Message: "Hy2 自签证书临期自动续期并刷新 pinSHA256",
+		})
+	}
+
+	phase := mesh.PhaseConverged
+	specReason := "converged"
+	specMsg := ""
+	if len(res.IsolatedPeers) > 0 || plan.Hy2Action == mesh.Hy2Frozen || plan.LastUpstreamGuard || hy2FallbackPort > 0 || len(plan.WarningReasons) > 0 {
+		phase = mesh.PhaseDegraded
+		if len(plan.WarningReasons) > 0 {
+			specReason = plan.WarningReasons[0]
+		} else if len(res.IsolatedPeers) > 0 {
+			specReason = "upstream_degraded"
+		} else if hy2FallbackPort > 0 {
+			specReason = fmt.Sprintf("udp_port_fallback=%d", hy2FallbackPort)
+		}
+		specMsg = strings.Join(append(slices.Clone(res.Warnings), upstreamIssues...), "; ")
+	}
+
+	newStatus := buildNodeStatus(updated, id, spec, spec.DesiredGen, spec.DesiredHash, phase, specReason, specMsg, upstreamIssues, hy2FallbackPort, plan.Hy2Action == mesh.Hy2Frozen, true, "", now)
+	if err := mesh.SaveAgentStatus(meshDir, newStatus); err != nil {
+		return res, err
+	}
+	_ = evLog.Append(mesh.Event{
+		Timestamp: now, Level: "info", Type: "SpecApplied",
+		NodeID: id.NodeID, NodeName: id.NodeName,
+		Message: fmt.Sprintf("节点 %s 已生效 gen=%d (phase=%s, 上报线路=%d)", id.NodeName, spec.DesiredGen, phase, len(newStatus.PublishedRoutes)),
+	})
+
+	res.AppliedGen = spec.DesiredGen
+	res.Phase = phase
+	res.ActiveRevision = updated.id()
+
+	// On control plane, also update self status in cluster_state.json and run subscription aggregation + Sub-Store push.
+	if id.IsControlPlane {
+		pushed, subErrs := publishControlPlaneSubscriptions(meshDir, id.NodeID, &newStatus, subClient, false, "")
+		res.SubStorePushed = pushed
+		if len(subErrs) > 0 {
+			res.SubStoreErrors = subErrs
+		}
+	}
+	return res, nil
+}
+
+func desiredToAppUpstream(pu mesh.PlannedUpstream) upstream {
+	return upstream{
+		Name:     pu.FinalName,
+		Host:     pu.Endpoint.Host,
+		Port:     pu.Endpoint.Port,
+		UUID:     pu.Endpoint.UUID,
+		SNI:      pu.Endpoint.SNI,
+		Public:   pu.Endpoint.PublicKey,
+		ShortID:  pu.Endpoint.ShortID,
+		Auth:     pu.Endpoint.Auth,
+		Pin:      pu.Endpoint.Pin,
+		Protocol: pu.Protocol,
+		Source:   "mesh",
+		PeerID:   pu.PeerID,
+		PeerName: pu.PeerName,
+		PeerGen:  pu.PeerGen,
+	}
+}
+
+func classifySyncError(err error) string {
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "状态锁"):
+		return "lock_busy"
+	case strings.Contains(msg, ".pending"):
+		return "pending_tx"
+	case strings.Contains(msg, "firewalld") || strings.Contains(msg, "防火墙"):
+		return "firewall_failed"
+	case strings.Contains(msg, "验证失败"):
+		return "verify_failed"
+	default:
+		return "rollback_kept_old"
+	}
+}
+
+// pruneAutoRevisions removes oldest auto-created revisions past maxKeep,
+// strictly protecting current, previous, and any manually created revisions.
+func (d deployment) pruneAutoRevisions(statePath string, autoRevs []string, maxKeep int) []string {
+	if maxKeep <= 0 {
+		maxKeep = 10
+	}
+	if len(autoRevs) <= maxKeep {
+		return autoRevs
+	}
+	s, err := load(statePath)
+	if err != nil {
+		return autoRevs
+	}
+	dir := filepath.Dir(statePath)
+	keep := make([]string, 0, len(autoRevs))
+	excess := len(autoRevs) - maxKeep
+	for _, revID := range autoRevs {
+		if excess > 0 && revID != s.Revision && revID != s.Previous {
+			if err := pruneRevision(dir, revID, false); err == nil {
+				excess--
+				continue
+			}
+		}
+		keep = append(keep, revID)
+	}
+	return keep
+}
+
+// publishControlPlaneSubscriptions updates control-plane self status (if provided),
+// compiles ClusterSpec, aggregates all enabled subscriptions via Publish-After-Verify,
+// writes local snapshots under mesh/subscriptions/, and pushes changed ones to external Sub-Store.
+func publishControlPlaneSubscriptions(
+	meshDir string,
+	selfNodeID string,
+	selfStatus *mesh.NodeStatus,
+	subClient *mesh.SubStoreClient,
+	forcePush bool,
+	onlySub string,
+) (pushed []string, pushErrors map[string]string) {
+	cpSrv, err := mesh.NewControlPlaneServer(meshDir, nil)
+	if err != nil {
+		return nil, map[string]string{"_cluster": err.Error()}
+	}
+	st := cpSrv.StateSnapshot()
+	if selfNodeID != "" && selfStatus != nil {
+		if rec, ok := st.Nodes[selfNodeID]; ok {
+			rec.LastHeartbeat = time.Now().UTC()
+			rec.LeaseState = mesh.LeaseReady
+			rec.Region = selfStatus.Region
+			rec.Tags = slices.Clone(selfStatus.Tags)
+			rec.Status = *selfStatus
+			st.Nodes[selfNodeID] = rec
+			_ = cpSrv.InitState(st)
+		}
+	}
+	spec, err := mesh.LoadClusterSpecFile(filepath.Join(meshDir, "cluster.yaml"))
+	if err != nil {
+		return nil, nil // No cluster.yaml applied yet.
+	}
+	records := make([]mesh.ClusterNodeRecord, 0, len(st.Nodes))
+	for _, rec := range st.Nodes {
+		records = append(records, rec)
+	}
+	compiled, err := mesh.Compile(spec, st.ClusterID, records, st.ControlPlanes, st.SpecGen)
+	if err != nil {
+		return nil, map[string]string{"_compile": err.Error()}
+	}
+
+	// Load optional external Sub-Store credentials.
+	credsPath := spec.SubStore.CredentialsFile
+	if credsPath == "" {
+		credsPath = filepath.Join(meshDir, "substore.secret.yaml")
+	}
+	var creds *mesh.SubStoreCredentials
+	if rawCreds, err := os.ReadFile(credsPath); err == nil {
+		// Allow HTTP only if subClient was explicitly injected with custom transport in tests.
+		var parsed mesh.SubStoreCredentials
+		if subClient != nil && subClient.HTTPClient != nil {
+			parsed, err = mesh.ParseSubStoreCredentialsAllowHTTP(rawCreds)
+		} else {
+			parsed, err = mesh.ParseSubStoreCredentials(rawCreds)
+		}
+		if err == nil {
+			creds = &parsed
+		}
+	}
+
+	metaMap, _ := mesh.LoadSubPushMetaMap(meshDir)
+	evLog := mesh.NewEventLog(filepath.Join(meshDir, "events.jsonl"))
+	if subClient == nil {
+		subClient = &mesh.SubStoreClient{}
+	}
+	pushErrors = map[string]string{}
+
+	for _, name := range compiled.SubOrder {
+		if onlySub != "" && name != onlySub {
+			continue
+		}
+		csub := compiled.Subscriptions[name]
+		if !csub.Spec.IsEnabled() {
+			continue
+		}
+		agg, err := mesh.AggregateSubscription(csub, records)
+		if err != nil {
+			pushErrors[name] = err.Error()
+			continue
+		}
+		_, _ = mesh.SaveSubscriptionSnapshot(meshDir, agg)
+		meta := metaMap[name]
+		meta.Subscription = agg.Name
+		meta.Format = agg.Format
+		meta.SubRevision = agg.SubRevision
+		meta.RouteCount = len(agg.Routes)
+		meta.DesiredCount = agg.DesiredCount
+		meta.MissingRoutes = slices.Clone(agg.MissingRoutes)
+
+		if creds != nil {
+			backend, ok := creds.Backends[agg.Backend]
+			if !ok {
+				errMsg := fmt.Sprintf("未在凭据文件中找到后端 %q", agg.Backend)
+				meta.LastError = errMsg
+				pushErrors[name] = errMsg
+			} else {
+				ctx, cancel := context.WithTimeout(context.Background(), backend.Timeout.Duration+5*time.Second)
+				didPush, pErr := subClient.Push(ctx, backend, agg, &meta, forcePush)
+				cancel()
+				if pErr != nil {
+					pushErrors[name] = pErr.Error()
+					_ = evLog.Append(mesh.Event{
+						Level: "error", Type: "SubStorePushFailed", Subscription: name,
+						Message: pErr.Error(),
+					}, backend.BackendURL)
+				} else if didPush {
+					pushed = append(pushed, name)
+					_ = evLog.Append(mesh.Event{
+						Level: "info", Type: "SubStorePushed", Subscription: name,
+						Message: fmt.Sprintf("订阅 %s 已无损推送至外部 Sub-Store（%d 条有效线路，rev=%s）", name, len(agg.Routes), agg.SubRevision[:12]),
+					})
+				}
+			}
+		}
+		metaMap[name] = meta
+	}
+	_ = mesh.SaveSubPushMetaMap(meshDir, metaMap)
+	if len(pushErrors) == 0 {
+		return pushed, nil
+	}
+	return pushed, pushErrors
+}
