@@ -35,8 +35,6 @@ type request struct {
 	edit                                                string
 	upstreamName                                        string
 	upstreamFile                                        string
-	upstreamFiles                                       []string
-	clearUpstream                                       bool
 	allowDirect                                         bool
 	noDirect                                            bool
 	rollback                                            bool
@@ -154,15 +152,16 @@ func (d deployment) up(r request) (node, error) {
 			return current, r.reportPrune(nil, len(current.Upstreams))
 		}
 	}
-	if prune || r.clearUpstream || len(r.upstreamFiles) != 0 || r.upstreamName != "" {
+	clearUpstreams := r.edit == "upstream clear"
+	if prune || clearUpstreams || r.upstreamName != "" {
 		if prune {
 			n.Upstreams = slices.DeleteFunc(slices.Clone(current.Upstreams), func(up upstream) bool {
 				return slices.Contains(removed, up.Name)
 			})
-		} else if r.upstreamName != "" {
-			n.Upstreams, e = current.editUpstream(r.edit, r.upstreamName, r.upstreamFile)
+		} else if clearUpstreams {
+			n.Upstreams = nil
 		} else {
-			n.Upstreams, e = loadUpstreams(r.upstreamFiles)
+			n.Upstreams, e = current.editUpstream(r.edit, r.upstreamName, r.upstreamFile)
 		}
 		if e != nil {
 			return empty, e
@@ -274,7 +273,7 @@ func (d deployment) up(r request) (node, error) {
 		return empty, e
 	}
 	if len(n.Upstreams) != 0 {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		ctx, cancel := context.WithTimeout(withProbeTarget(context.Background(), n.SNI), 15*time.Second)
 		_, err := runChecks(ctx, len(n.Upstreams), 4, true, func(ctx context.Context, i int) error {
 			// The QUIC check runs after installing and validating the core.
 			if n.Upstreams[i].protocol() == hy2 {
@@ -374,7 +373,7 @@ func (d deployment) prepareFiles(r request, n node, b bundle, t *transaction) er
 			break // All Hy2 clients share the same transport, differing only by password.
 		}
 	}
-	if err := d.preflightHy2(n); err != nil {
+	if err := d.preflightRemotes(n); err != nil {
 		return err
 	}
 	if t.Old.Revision == "" {

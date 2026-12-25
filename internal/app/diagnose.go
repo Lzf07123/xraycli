@@ -181,7 +181,7 @@ func (r diagnosis) write(out io.Writer, jsonOutput bool, checkErr error) error {
 			"batch_timeout": " · 总验证时间已用尽", "verification_failed": " · 转发验证失败"}
 		for _, route := range r.Routes {
 			fmt.Fprintf(&b, "  [%s] %s%s\n", labels[route.Status], route.label(), reasons[route.Reason])
-			if route.Protocol == hy2 || route.Exit == hy2 {
+			if route.showStages() {
 				fmt.Fprintln(&b, "   ", route.stages())
 			}
 		}

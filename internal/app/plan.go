@@ -18,6 +18,9 @@ type routeEndpoint struct {
 	Host        string `json:"host"`
 	Port        int    `json:"port"`
 	DisplayName string `json:"display_name"`
+	Auth        string `json:"auth,omitempty"`
+	TLS         bool   `json:"tls,omitempty"`
+	UDP         string `json:"udp,omitempty"`
 }
 
 type publicRoutes []routeEndpoint
@@ -48,7 +51,11 @@ type routeSummary struct {
 func (n node) routeSummary() routeSummary {
 	routes := routeSummary{Hy2Mode: n.Hy2.mode(), Hy2Port: n.udpPort(), Upstreams: make(publicRoutes, 0, len(n.Upstreams)), Direct: n.directMode()}
 	for _, up := range n.Upstreams {
-		routes.Upstreams = append(routes.Upstreams, routeEndpoint{up.protocol(), up.Name, up.Host, up.Port, n.routeDisplayName(up.Name)})
+		routes.Upstreams = append(routes.Upstreams, routeEndpoint{
+			Protocol: up.protocol(), Name: up.Name, Host: up.Host, Port: up.Port,
+			DisplayName: n.routeDisplayName(up.Name),
+			Auth:        up.authMode(), TLS: up.TLS, UDP: up.udpCapability(),
+		})
 	}
 	if n.AllowDirect || len(n.Upstreams) == 0 {
 		routes.DirectDisplayName = n.routeDisplayName(directRoute)
@@ -110,6 +117,18 @@ func (routes routeSummary) description() string {
 	}
 	var lines []string
 	for _, route := range routes.Upstreams {
+		if route.Protocol == socks || route.Protocol == httpProxy {
+			proto := route.Protocol
+			if route.TLS {
+				proto = "https"
+			}
+			udp := "UDP 未验证"
+			if route.UDP == "unsupported" {
+				udp = "不支持 UDP"
+			}
+			lines = append(lines, fmt.Sprintf("出站 · 中转 %s (%s，%s) → %s:%d · 节点名称 %s", route.Name, proto, udp, route.Host, route.Port, route.DisplayName))
+			continue
+		}
 		lines = append(lines, fmt.Sprintf("出站 · 中转 %s → %s:%d · 节点名称 %s", route.Name, route.Host, route.Port, route.DisplayName))
 	}
 	switch routes.Direct {
@@ -166,6 +185,7 @@ type deploymentPlan struct {
 	OverwriteServer bool          `json:"overwrite_server,omitempty"`
 	ClientChanged   bool          `json:"client_changed"`
 	Firewall        []planRule    `json:"firewall"`
+	Warnings        []string      `json:"warnings,omitempty"`
 	AutoSNI         *sniReport    `json:"auto_sni,omitempty"`
 }
 
@@ -176,6 +196,9 @@ func writePlan(out io.Writer, jsonOutput bool, prior serviceState, old selection
 		After:           planEndpoint{Host: next.Host, Port: next.Port, SNI: next.SNI, Zone: next.Zone, Version: core.Version, Tag: next.displayName(), MLKEMHint: next.MLKEMHint, routeSummary: next.routeSummary()},
 		Service:         "start", Enable: !prior.enabled, ClientChanged: true,
 		Firewall: make([]planRule, 0, len(changes)),
+	}
+	for _, up := range next.Upstreams {
+		p.Warnings = append(p.Warnings, up.warnings()...)
 	}
 	if next.Links != nil || current.Links != nil {
 		p.LinkChanges = changedLinks(current, next)
@@ -252,6 +275,9 @@ func (p deploymentPlan) text() string {
 		b.WriteString("正式部署时逐条验证全部线路，失败则不提交\n")
 	} else if p.Before != nil && len(p.Before.Upstreams) > 0 {
 		b.WriteString("恢复直连后，原入口凭据将生效，流量从本机出站\n")
+	}
+	for _, warning := range p.Warnings {
+		fmt.Fprintf(&b, "提示 · %s\n", warning)
 	}
 	if p.AutoSNI != nil {
 		fmt.Fprintf(&b, "目标站点 · %s · 正式部署时验证本机 REALITY 连接\n", p.AutoSNI)

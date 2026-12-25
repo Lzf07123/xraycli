@@ -2,7 +2,7 @@
 
 [首页](../README.md) · [运维手册](operations.md) · [源码与测试](development.md)
 
-xrayctl v1.5 在每台服务器管理一个节点。默认单用户直连，启用[服务端中转](operations.md#服务端中转)后，同一入口按用户将连接分发到不同落地。管理程序按需运行，systemd 负责长期运行 Xray-core。日常线路使用 VLESS、REALITY 和 Vision，传输为 RAW/TCP。可为入口和上游分别启用 [Hysteria2](operations.md#hysteria2-应急入口)，同一核心进程按认证身份路由。管理程序不接管系统中的其他 Xray 实例。
+xrayctl v1.6 在每台服务器管理一个节点。默认单用户直连，启用[服务端中转](operations.md#服务端中转)后，同一入口按用户将连接分发到不同落地（支持 VLESS、Hysteria2、SOCKS5 和 HTTP/HTTPS 代理）。管理程序按需运行，systemd 负责长期运行 Xray-core。日常线路使用 VLESS、REALITY 和 Vision，传输为 RAW/TCP。可为入口和上游分别启用 [Hysteria2](operations.md#hysteria2-应急入口)，同一核心进程按认证身份路由。管理程序不接管系统中的其他 Xray 实例。
 
 ## 包的职责
 

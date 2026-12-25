@@ -19,16 +19,15 @@ import (
 	"xrayctl/internal/probe"
 )
 
-const help = "xrayctl v1.5 · RHEL 系 VLESS + REALITY + Vision 与可选 Hysteria2\n" +
+const help = "xrayctl v1.6 · RHEL 系 VLESS + REALITY + Vision 与可选 Hysteria2\n" +
 	"  up --host 节点地址 --sni-file domains.txt     按需启动 firewalld，部署节点并生成链接\n" +
 	"  up --host 节点地址 --auto-sni                 从授权资产优选，提交前验证本机 REALITY 连接\n" +
 	"  up --tag 标签                                 追加入口标签，直出时出口沿用该标签，传空字符串清空\n" +
-	"  up --upstream-file [名称=]文件                设置中转，重复传入全部落地，--clear-upstream 恢复直连\n" +
 	"  up --allow-direct | --no-direct               中转时启用或停用本机直出线路\n" +
 	"  up --hy2 [--hy2-port same|端口] | --no-hy2   启用或关闭应急 UDP 入口，省略保留原设置\n" +
 	"  up --force                                    覆盖与修订不一致的托管 server.json，可用 plan --force 预览\n" +
 	"  list [--json]                                 列出本机入口的全部可导出线路，不显示凭据\n" +
-	"  upstream list | add | update | remove         按名称管理单个上游，用 upstream -h 查看参数\n" +
+	"  upstream list | add | update | remove | clear 管理上游（支持 VLESS、Hy2、SOCKS5、HTTP/HTTPS），clear 恢复直连\n" +
 	"  upstream prune [--apply]                      预览或一键清理连续两次转发失败的上游\n" +
 	"  tag list | add | remove | set                 管理入口标签，用 tag -h 查看参数\n" +
 	"  history [--json]                              列出本节点保留的完整修订，标出当前和上一修订\n" +
@@ -117,9 +116,10 @@ func Run(args []string, source core.Source) error {
 	if action == "upstream" || action == "tag" {
 		if len(args) == 1 || args[1] == "-h" || args[1] == "--help" {
 			if action == "upstream" {
-				fmt.Println("xrayctl upstream list [--json]\n  upstream add --name 名称 --file 文件 [--allow-direct]\n  upstream update --name 名称 --file 文件\n  upstream remove --name 名称")
+				fmt.Println("xrayctl upstream list [--json]\n  upstream add --name 名称 --file 文件 [--allow-direct]\n  upstream update --name 名称 --file 文件\n  upstream remove --name 名称\n  upstream clear")
 				fmt.Println("  upstream prune [--apply]  清理连续两次转发失败的上游，默认仅预览，保留直出和至少一条上游")
-				fmt.Println("首次添加上游默认关闭本机直出，加 --allow-direct 同时保留直出")
+				fmt.Println("链接文件支持 VLESS、Hysteria2、SOCKS5 和 HTTP/HTTPS 代理")
+				fmt.Println("首次添加上游默认关闭本机直出，加 --allow-direct 同时保留直出；clear 移除全部上游并恢复直连")
 			} else {
 				fmt.Println("xrayctl tag list [--json]\n  tag add --tag 标签\n  tag remove --tag 标签\n  tag set --tag 标签")
 				fmt.Println("可重复指定 --tag，使用 tag set --tag \"\" 清空")
@@ -167,11 +167,6 @@ func Run(args []string, source core.Source) error {
 			fs.BoolVar(&r.force, "force", false, "允许覆盖与当前修订不一致的托管 server.json，覆盖时会重启服务")
 			fs.StringVar(&r.host, "host", "", "客户端使用的服务器 IPv4 或域名，首次必填")
 			fs.Func("tag", "追加入口标签，直出时 in 和 out 共用标签。可重复指定，按顺序去重并用连字符连接，每个最多 128 个字符，传空字符串清空标签", r.setTag)
-			fs.Func("upstream-file", "[名称=]上游链接文件，名称用作出口 out 标签，重复传入完整列表，省略名称使用 default 和原入口凭据", func(spec string) error {
-				r.upstreamFiles = append(r.upstreamFiles, spec)
-				return nil
-			})
-			fs.BoolVar(&r.clearUpstream, "clear-upstream", false, "移除全部上游，恢复直连")
 			fs.BoolVar(&r.allowDirect, "allow-direct", false, "中转时同时提供本机直出链接，省略时保留原设置")
 			fs.BoolVar(&r.noDirect, "no-direct", false, "停用本机直出，至少保留一个上游")
 			fs.BoolVar(&r.autoSNI, "auto-sni", false, "从授权资产优选 SNI，正式部署时验证本机 REALITY 连接")
@@ -180,16 +175,18 @@ func Run(args []string, source core.Source) error {
 	case "list", "upstream list", "tag list", "history":
 		query = true
 		fs.BoolVar(&jsonOutput, "json", false, "以 JSON 列出配置，不输出凭据")
-	case "upstream add", "upstream update", "upstream remove":
+	case "upstream add", "upstream update", "upstream remove", "upstream clear":
 		r.edit = action
-		fs.Func("name", "上游名称，区分大小写，未命名上游使用 default", func(name string) error {
-			if r.upstreamName != "" || !routeName.MatchString(name) {
-				return errors.New("请指定一个有效的上游名称")
-			}
-			r.upstreamName = name
-			return nil
-		})
-		if action != "upstream remove" {
+		if action != "upstream clear" {
+			fs.Func("name", "上游名称，区分大小写，未命名上游使用 default", func(name string) error {
+				if r.upstreamName != "" || !routeName.MatchString(name) {
+					return errors.New("请指定一个有效的上游名称")
+				}
+				r.upstreamName = name
+				return nil
+			})
+		}
+		if action == "upstream add" || action == "upstream update" {
 			fs.Func("file", "只含一条上游链接的私有文件", func(path string) error {
 				if r.upstreamFile != "" || path == "" {
 					return errors.New("请指定一个上游链接文件")
@@ -276,14 +273,8 @@ func Run(args []string, source core.Source) error {
 	if err := r.validateEdit(); err != nil {
 		return err
 	}
-	if len(r.upstreamFiles) != 0 && r.clearUpstream {
-		return errors.New("--upstream-file 与 --clear-upstream 互斥")
-	}
 	if r.allowDirect && r.noDirect {
 		return errors.New("--allow-direct 与 --no-direct 互斥")
-	}
-	if r.clearUpstream && r.noDirect {
-		return errors.New("--clear-upstream 恢复直连，与 --no-direct 互斥")
 	}
 	if direct {
 		if route != "" {
@@ -423,13 +414,18 @@ func Run(args []string, source core.Source) error {
 	}
 	fmt.Printf("Xray %s · %s 已启动并启用开机启动\n入口 %s:%d/TCP · SNI %s · firewalld %s 运行时及永久规则已确认\n外网未验证，请确认云安全组和 NAT 允许该端口。\n", core.Version, unitName, n.Host, n.Port, n.SNI, n.Zone)
 	fmt.Println(n.routeSummary().description())
+	for _, up := range n.Upstreams {
+		for _, warning := range up.warnings() {
+			fmt.Println("提示 · " + warning)
+		}
+	}
 	if len(n.Upstreams) != 0 || n.Hy2 != nil {
 		fmt.Println("已逐条验证本机转发，未核对出口 IP")
 		if n.Hy2 != nil {
 			fmt.Println("请单独确认云安全组和 NAT 已放行对应 UDP 端口。")
 		}
 	}
-	if len(n.Upstreams) > 0 && n.directMode() == directOff && !slices.ContainsFunc(n.Upstreams, func(up upstream) bool { return up.protocol() == vless }) {
+	if len(n.Upstreams) > 0 && n.directMode() == directOff && !slices.ContainsFunc(n.Upstreams, func(up upstream) bool { return up.protocol() != hy2 }) {
 		fmt.Println("没有日常线路，请用 export --upstream 名称 单独导出应急链接。")
 		return nil
 	}

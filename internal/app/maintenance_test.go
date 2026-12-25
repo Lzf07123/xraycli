@@ -40,9 +40,9 @@ func TestInventoryAndRevisionHistory(t *testing.T) {
 	d.checkUpstream = func(context.Context, upstream) error { return nil }
 	d.prepareVerify = mockVerification(func(context.Context, node) error { return nil })
 	exit := testNode(t)
-	r.tags, r.allowDirect = []string{"香港", "01"}, true
-	r.upstreamFiles = []string{"台湾=" + writeTestLink(t, dir, "tw.uri", exit)}
-	previous := deployForTest(t, d, r)
+	r.tags = []string{"香港", "01"}
+	deployForTest(t, d, r)
+	previous := deployForTest(t, d, request{options: options{path: r.path}, edit: "upstream add", upstreamName: "台湾", upstreamFile: writeTestLink(t, dir, "tw.uri", exit), allowDirect: true})
 	r.tags = []string{"专线"}
 	current := deployForTest(t, d, r)
 	foreign := testNode(t)
@@ -76,15 +76,25 @@ func TestInventoryAndRevisionHistory(t *testing.T) {
 		}
 	}
 	var rows []revisionInfo
-	if err := json.Unmarshal(out.Bytes(), &rows); err != nil || len(rows) != 3 {
+	if err := json.Unmarshal(out.Bytes(), &rows); err != nil || len(rows) != 4 {
 		t.Fatal("incomplete revision history", err)
 	}
 	roles := map[string]string{current.id(): "current", previous.id(): "previous", base.id(): "retained"}
 	for i, row := range rows {
-		if roles[row.Revision] != row.Role || row.ModifiedAt.IsZero() || i > 0 && row.ModifiedAt.After(rows[i-1].ModifiedAt) {
-			t.Fatal("incorrect revision role or order")
+		if want, ok := roles[row.Revision]; ok {
+			if want != row.Role {
+				t.Fatal("incorrect revision role")
+			}
+			delete(roles, row.Revision)
+		} else if row.Role != "retained" {
+			t.Fatal("unexpected revision role")
 		}
-		delete(roles, row.Revision)
+		if row.ModifiedAt.IsZero() || i > 0 && row.ModifiedAt.After(rows[i-1].ModifiedAt) {
+			t.Fatal("incorrect revision order")
+		}
+	}
+	if len(roles) != 0 {
+		t.Fatal("missing expected revisions", roles)
 	}
 	if err := save(filepath.Join(dir, "revisions", previous.id(), "uri.txt"), []byte("edited")); err != nil {
 		t.Fatal(err)
@@ -164,11 +174,10 @@ func TestDoctorReportsIndependentChecks(t *testing.T) {
 func TestStructuredVerification(t *testing.T) {
 	d, r, _, _ := setup(t)
 	exit := testNode(t)
-	r.upstreamFiles = []string{"日本=" + writeTestLink(t, filepath.Dir(r.path), "exit.uri", exit)}
-	r.allowDirect = true
 	d.checkUpstream = func(context.Context, upstream) error { return nil }
 	d.prepareVerify = mockVerification(func(context.Context, node) error { return nil })
-	n := deployForTest(t, d, r)
+	deployForTest(t, d, r)
+	n := deployForTest(t, d, request{options: options{path: r.path}, edit: "upstream add", upstreamName: "日本", upstreamFile: writeTestLink(t, filepath.Dir(r.path), "exit.uri", exit), allowDirect: true})
 	d.prepareVerify = mockVerification(func(_ context.Context, entry node) error {
 		if entry.UUID == n.entry("日本").UUID {
 			return errors.Join(context.DeadlineExceeded, errors.New("vless://"+exit.UUID))

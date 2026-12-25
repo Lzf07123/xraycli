@@ -158,19 +158,27 @@ func TestUpstreamInput(t *testing.T) {
 	if err := os.WriteFile(file, b.uri, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := loadUpstreams([]string{"one=" + file, "two=" + file}); err == nil {
+	one, err := loadUpstream("one", file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	two, err := loadUpstream("two", file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sortedUpstreams([]upstream{one, two}); err == nil {
 		t.Fatal("duplicate upstream accepted")
 	}
 	if err := os.Symlink(file, file+".link"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := loadUpstreams([]string{file + ".link"}); err == nil {
+	if _, err := loadUpstream(defaultRoute, file+".link"); err == nil {
 		t.Fatal("symlink accepted")
 	}
 	if err := os.Chmod(file, 0644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := loadUpstreams([]string{file}); err == nil {
+	if _, err := loadUpstream(defaultRoute, file); err == nil {
 		t.Fatal("unprotected file accepted")
 	}
 	up.Name = defaultRoute
@@ -178,12 +186,19 @@ func TestUpstreamInput(t *testing.T) {
 	if _, err := n.render(); err == nil {
 		t.Fatal("self route accepted")
 	}
-	if err := Run([]string{"up", "--clear-upstream", "--upstream-file", file}, nil); err == nil || !strings.Contains(err.Error(), "互斥") {
-		t.Fatal("conflicting options accepted")
+	for _, args := range [][]string{
+		{"up", "--upstream-file", file},
+		{"up", "--clear-upstream"},
+		{"plan", "--upstream-file", file},
+		{"plan", "--clear-upstream"},
+	} {
+		if err := Run(args, nil); err == nil {
+			t.Fatal("removed upstream flag was still accepted on up/plan", args)
+		}
 	}
 	for _, args := range [][]string{
 		{"up", "--allow-direct", "--no-direct"},
-		{"plan", "--clear-upstream", "--no-direct"},
+		{"plan", "--allow-direct", "--no-direct"},
 		{"export", "--direct", "--upstream", "direct"},
 	} {
 		if err := Run(args, nil); err == nil || !strings.Contains(err.Error(), "互斥") {
@@ -518,6 +533,9 @@ func TestRealXray(t *testing.T) {
 						t.Fatal("unavailable relay was not recognized as a forwarding failure", err)
 					}
 				}
+			})
+			t.Run("proxy", func(t *testing.T) {
+				runRealXrayProxySubtest(t, exe, n, targets, roots)
 			})
 		})
 	}

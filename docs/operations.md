@@ -12,7 +12,7 @@
 | `up --force` | [覆盖已改动的托管服务端配置](#自动化部署与重试)。先用 `plan --force` 预览 |
 | `up` | 安装或更新节点，复用身份，补齐服务和防火墙状态 |
 | `list` | [列出当前入口和全部可导出线路](#节点管理)，不输出凭据 |
-| `upstream list` / `add` / `update` / `remove` | [查询上游或按名称增删改](#节点管理)，保留其他上游 |
+| `upstream list` / `add` / `update` / `remove` / `clear` | [查询、按名称增删改上游或清空恢复直连](#节点管理) |
 | `upstream prune [--apply]` | [一键清理不可用上游](#一键清理不可用上游)，默认预览，连续两次转发失败才移除 |
 | `tag list` / `add` / `remove` / `set` | [查询、追加、删除或替换入口标签](#节点管理) |
 | `history` | [查看本节点保留的修订](#节点管理)，标出当前和上一修订 |
@@ -21,7 +21,6 @@
 | `sni list` / `sni best` | 离线列出授权候选，或实际检测并推荐站点。支持 [授权目录或清单](installation.md#自动优选-sni) |
 | `sni check` | 复测当前 SNI 的目标 TLS 握手，显示成功次数、平均耗时和证书到期时间 |
 | `up --auto-sni` | 首次自动优选，已有节点默认保留当前 SNI。提交前验证本机 REALITY 转发 |
-| `up --upstream-file [名称=]路径` | [设置服务端中转](#服务端中转)，可重复指定多个落地，`--clear-upstream` 恢复直连 |
 | `up --hy2` / `up --no-hy2` | [启用或关闭应急 UDP 入口](#hysteria2-应急入口)，可用 `plan` 预览 |
 | `up --allow-direct` / `up --no-direct` | 保留上游，开启或关闭入口服务器的本机直出线路 |
 | `verify` | 汇总各条线路的本机转发和目标 TLS 握手结果，支持 `--json`。公网入口和出口 IP 仍需单独检查 |
@@ -33,7 +32,7 @@
 | `uninstall` | 预览卸载范围 |
 | `select` | 部署前独立选参并写入运行时和永久防火墙规则，不启动服务 |
 
-**`recover`、`prune`、`upstream prune` 和 `uninstall` 默认预览，添加 `--apply` 才执行。** `up`、`rollback`、`select`、按名称增删改上游和修改标签需要加 `--dry-run` 才仅预览。
+**`recover`、`prune`、`upstream prune` 和 `uninstall` 默认预览，添加 `--apply` 才执行。** `up`、`rollback`、`select`、上游增删改清和修改标签需要加 `--dry-run` 才仅预览。
 
 ## 节点管理
 
@@ -55,10 +54,11 @@
 | 添加上游并保留本机直出 | `xrayctl upstream add --name 台湾 --file /root/tw.uri --allow-direct --dry-run` |
 | 同名更换落地，保留入口链接 | `xrayctl upstream update --name 台湾 --file /root/new-tw.uri --dry-run` |
 | 删除指定上游 | `xrayctl upstream remove --name 台湾 --dry-run` |
+| 清空全部上游并恢复直连 | `xrayctl upstream clear --dry-run` |
 | 追加或删除指定标签 | `xrayctl tag add --tag 专线 --dry-run`、`xrayctl tag remove --tag 专线 --dry-run` |
 | 替换全部标签或清空 | `xrayctl tag set --tag 香港 --tag 01 --dry-run`、`xrayctl tag set --tag "" --dry-run` |
 
-首次添加上游默认关闭直出，已有上游时保留直出设置。原先未命名的上游使用 `--name default`。添加重名上游、更新或删除不存在的上游都会报错。如果删除最后一条上游会恢复原入口凭据的直出权限，请先用 `up --clear-upstream --dry-run` 确认影响，再显式恢复直连。
+首次添加上游默认关闭直出，已有上游时保留直出设置。需要使用原入口凭据的上游可使用保留名 `--name default`。添加重名上游、更新或删除不存在的上游都会报错。如果删除最后一条上游会恢复原入口凭据的直出权限，请先用 `upstream clear --dry-run` 确认影响，再显式恢复直连。
 
 标签操作可重复传入 `--tag`。删除时按完整标签匹配，任一标签不存在就取消整次变更。
 
@@ -71,7 +71,7 @@
 
 预览和执行都会通过当前入口运行 [`verify` 的转发检查](#一键诊断)。发现失败时复查，仅移除两轮都无法完成目标 TLS 握手的上游。任一轮没有可用上游、已启用的直出验证失败，或因本机客户端异常、目标解析失败、整批超时等原因未完成检测，均停止清理。没有需要移除的上游时，配置和服务保持不变。
 
-双入口结果不一致或任一入口缺少可用对照时，保留全部上游。Hy2 转发错误无法单独证明落地失效，此时暂停清理。
+双入口结果不一致或任一入口缺少可用对照时，保留全部上游。Hy2 转发错误无法单独证明落地失效，此时暂停清理。SOCKS5 与 HTTP(S) 上游在复查后若确认无法连接、认证失败或 HTTPS 证书验证失败则予以清理；若上游在线但拒绝 CONNECT 目标，保守起见保留并提示检查代理商白名单。
 
 实际移除时会重启 `xrayctl.service`，已有连接可能中断。直出设置和保留线路的凭据不变。剩余线路验证失败会回退。清理成功后请更新客户端，原配置保留在上一修订中。单独的 `prune` 命令只清理历史修订。
 
@@ -104,7 +104,8 @@ sudo /usr/local/bin/xrayctl rollback --dry-run --json
 | JSON 字段 | 含义 |
 | --- | --- |
 | `before`、`after` | 地址、端口、SNI、区域、核心版本和入口基础名称 `tag`。首次选参前 `before` 为 `null`。只有独立选参记录时，原值不含地址、版本和显示名 |
-| `before.upstreams`、`after.upstreams` | 每项含线路名称 `name`、客户端显示名 `display_name`、上游地址 `host` 和端口 `port`。空数组表示直连，仅选参时原值为 `null` |
+| `before.upstreams`、`after.upstreams` | 每项含线路名称 `name`、客户端显示名 `display_name`、上游地址 `host` 和端口 `port`。SOCKS5/HTTP(S) 代理额外含 `auth`（`password` 或 `none`）、`tls` 和 `udp`（`unverified` 或 `unsupported`）。空数组表示直连，仅选参时原值为 `null` |
+| `warnings` | 仅当存在公网明文代理或公网无认证代理上游时输出安全提示数组 |
 | `after.hy2_mode`、`after.links`、`link_changes` | `off`、`same`、`fixed` 表示关闭、跟随或固定。双协议节点列出两段协议和端口、应急标识及受影响的链接 |
 | `before.direct`、`after.direct` | `off` 表示仅中转，`original` 表示原入口链接直出，`separate` 表示使用独立直出链接。仅选参时省略 |
 | `before.direct_display_name`、`after.direct_display_name` | 启用本机直出时的直出链接显示名，含纯直连 |
@@ -129,7 +130,7 @@ sudo /usr/local/bin/xrayctl rollback --dry-run --json
 | `verify --json` | 只检查本机转发所需的服务状态和线路，不检查防火墙或单独采样 SNI |
 | `sni check --json` / `sni best --json` | `results` 含站点、是否通过、成功次数、总采样数、平均耗时和可用的证书到期时间。`best` 成功时还返回推荐站点 |
 
-检查项用 `id` 定位，线路用 `kind` 区分 `upstream` 和 `direct`，中转还含 `name`。状态 `pass`、`fail`、`skipped` 分别表示通过、失败、跳过。线路的 `reason` 可区分准备失败、单条超时、整批时间耗尽和转发失败。解析参数后，检查失败仍会输出 JSON，并返回非零退出码。`protocol` 与 `exit_protocol` 标识两段协议，`entry_auth`、`certificate_trust`、`upstream_connection` 和 `target_access` 分别描述认证、信任、上游和目标。无法定位的阶段显示 `unconfirmed`。输出可能含主机地址、站点和标签，不含访问凭据。
+检查项用 `id` 定位，线路用 `kind` 区分 `upstream` 和 `direct`，中转还含 `name`。状态 `pass`、`fail`、`skipped` 分别表示通过、失败、跳过。线路的 `reason` 可区分准备失败、单条超时、整批时间耗尽和转发失败。解析参数后，检查失败仍会输出 JSON，并返回非零退出码。`protocol` 与 `exit_protocol` 标识两段协议，`entry_auth`、`certificate_trust`、`upstream_connection` 和 `target_access` 分别描述认证、信任、上游和目标。SOCKS5/HTTP(S) 上游失败时，`upstream_connection` 会进一步区分 `pass`、`auth_failed`、`refused` 和 `unreachable`。无法定位的阶段显示 `unconfirmed`。输出可能含主机地址、站点和标签，不含访问凭据。
 
 ## 检查连接
 
@@ -219,23 +220,30 @@ sudo /usr/local/bin/xrayctl export --format json --out ./client.json
 
 ## 服务端中转
 
-每条线路通过独立的 VLESS UUID 或 Hy2 密码选择落地。先在各落地用 `export --out` 导出单条链接，安全传到入口服务器。文件必须是 root 所有的普通文件，建议权限 `0600`。支持 xrayctl 导出的 VLESS + REALITY + Vision TCP 链接和单端口 `hysteria2://`、`hy2://` 链接。Hy2 上游使用证书指纹或系统 CA 验证。新版入口兼容不带握手参数的旧链接，导入新链接前请先升级入口的 xrayctl。请确认落地允许来自入口的连接，避免相互转发。
+每条线路通过独立的 VLESS UUID 或 Hy2 密码选择落地。先在各落地用 `export --out` 导出单条链接，安全传到入口服务器，或将第三方 SOCKS5/HTTP(S) 代理链接写入私有文件。文件必须是 root 所有的普通文件，建议权限 `0600`。支持以下上游格式：
 
-在已有入口上用 `plan --upstream-file 美国=/root/us.uri --upstream-file 日本=/root/jp.uri` 预览，确认后将 `plan` 换成 `up`。首次部署还需指定入口的 `--host` 和 SNI 来源。入口的 `--target` 仍用于自身的 REALITY 回落。
+- xrayctl 导出的 VLESS + REALITY + Vision TCP 链接（兼容不带握手参数的旧链接）；
+- 单端口 `hysteria2://`、`hy2://` 链接，使用证书指纹或系统 CA 验证；
+- SOCKS5 代理链接：`socks5://[user:pass@]host:port`（兼容 `socks://`、`socks5h://` 及 v2rayN `socks://BASE64(user:pass)@host:port`），允许指向 `127.0.0.1` 等本机回环代理（如 WARP），UDP 转发能力标记为 `unverified`；
+- HTTP / HTTPS 代理链接：`http://[user:pass@]host:port`、`https://[user:pass@]host:port[?sni=...&pinSHA256=...]`。HTTPS 代理默认用系统 CA 校验证书，禁止 `insecure=1`，自签证书需提供 `pinSHA256`。HTTP(S) 上游不支持 UDP（`unsupported`）。
+
+公网明文代理（SOCKS5 和 `http://`）在入口到上游段不加密认证信息与目标域名，公网无认证代理需确认上游按来源 IP 授权，`upstream add --dry-run`、`plan` 和正式应用都会对此给出提示。SOCKS5 与 HTTP(S) 出口通过 VLESS 入口接入时属于日常线路，默认导出包含它们；启用过 Hy2 命名后分别使用 `S` 和 `P` 作为出口协议代号（如 `HKVtoUSS`、`HKVtoUSP`）。请确认落地允许来自入口的连接，避免相互转发。
+
+先用 `up` 部署好入口节点（指定 `--host` 和 SNI 来源，`--target` 仍用于入口自身的 REALITY 回落），再用 `upstream add --name 美国 --file /root/us.uri --dry-run` 预览添加上游，确认后去掉 `--dry-run` 执行。多条落地按名称依次添加；`up` 与 `plan` 只负责入口配置，不修改已有上游列表。
 
 **同时保留入口直出**　首次添加上游时加 `--allow-direct`，已有中转可单独运行 `plan --allow-direct` 和 `up --allow-direct`。用 `up --no-direct` 仅停用直出，至少要保留一个上游。两个开关互斥，省略时保持原设置。直出与中转共用入口端口，只有选用直出链接的客户端才从本机出站。
 
 **纯 VLESS 节点的客户端名称**　未启用过 Hy2 的节点保留原格式，显示名为 `xrayctl-in-入口标签-out-出口名称-四位后缀`，不自动包含入口地址。后缀由随机生成的节点身份和线路标识决定，包含英文字母和数字，用于区分同名节点。同一线路重复导出、切换客户端格式或修改入口标签时保留后缀。首次部署前，预览显示“待生成”。
 
-直出时入口和出口共用本机标签，中转时出口使用上游名称。使用 `--tag 香港 --upstream-file 台湾=tw --allow-direct` 时，直出名称如 `xrayctl-in-香港-out-香港-A7k2`，中转名称如 `xrayctl-in-香港-out-台湾-m3Q8`。未设置的标签或上游名称使用 `default`。直出和中转同时启用且重名时，中转出口加上“中转·”前缀。名为“直出”的上游仍显示为“中转·直出”。
+直出时入口和出口共用本机标签，中转时出口使用上游名称。先 `up --tag 香港` 再 `upstream add --name 台湾 --file /root/tw.uri --allow-direct` 时，直出名称如 `xrayctl-in-香港-out-香港-A7k2`，中转名称如 `xrayctl-in-香港-out-台湾-m3Q8`。未设置的标签使用 `default`。直出和中转同时启用且重名时，中转出口加上“中转·”前缀。名为“直出”的上游仍显示为“中转·直出”。
 
 从旧修订执行 `export` 或 `--show-uri` 也使用新名称。历史修订的 `uri.txt` 和 `status` 仍反映该修订的原始名称。用 `plan` 预览、`up` 保存新名称，无需重新指定上游。仅改入口标签会保留原凭据，健康服务无需重启。更改上游名称会改变线路身份。
 
-- **替换与保留**　只要指定 `--upstream-file`，本次列表就替换整个上游集合。省略时沿用已保存的配置，重复导入和调换顺序不改变修订。名称区分大小写，支持中文、字母、数字和 `_.-`，须以字母或数字开头，最长 64 个字符。
-- **入口凭据**　仅添加命名上游时，开启直出可沿用原直连凭据。未命名的 VLESS 上游使用保留名 `default`，它会接管原入口凭据，直出改用独立凭据。Hy2 上游使用独立的应急凭据。移除 `default` 并保留其他上游时，继续使用独立直出身份。执行 `up --clear-upstream` 会清空中转并恢复原入口凭据的直连权限。
+- **增删改与保留**　全部上游变更统一由 `upstream add`、`update`、`remove`、`clear` 和 `prune` 完成，执行 `up` 始终保留已有上游列表。名称区分大小写，支持中文、字母、数字和 `_.-`，须以字母或数字开头，最长 64 个字符。
+- **入口凭据**　仅添加普通命名上游时，开启直出可沿用原直连凭据。使用保留名 `default` 的 VLESS 上游会接管原入口凭据，直出改用独立凭据。Hy2 上游使用独立的应急凭据。移除 `default` 并保留其他上游时，继续使用独立直出身份。执行 `upstream clear` 会清空中转并恢复原入口凭据的直连权限。
 - **链接有效期**　同名且协议不变时，更换落地保留入口链接，删除线路会停用它。删除后重新添加应急线路时需再次导出。直出开关随修订回滚。
 - **导出**　默认 `export`、`--show-uri` 与 `uri.txt` 只包含日常线路，每行一条，直出排在中转之后。用 `export --direct` 单独导出直出链接，或用 `export --upstream 日本` 选择中转。多条线路时导出 `--format json` 必须选择其一。修订内的 `client.json` 优先采用首条日常线路。若仅有应急线路，该文件保留第一条的配置供核心校验，`uri.txt` 为空，默认导出会报错。上游凭据只写入受保护的节点和服务端配置，历史修订也会保留它们。
-- **切换与故障**　`plan` 和 `--dry-run` 不连接上游。正式部署先检查 VLESS 落地 TCP 端口，最多同时检查 4 条，每条最多 5 秒，整批共用 15 秒。Hy2 落地在激活前由本机核心完成 QUIC 转发预检。更新服务后按 `verify` 的并发数和时限验证转发。任一失败即取消其余检查，等待验证客户端退出后回退。运行期间落地故障不会切换到其他出口或直连。更改出站会重启服务，已有连接可能中断。
+- **切换与故障**　`plan` 和 `--dry-run` 不连接上游。正式部署先在激活前对 VLESS 落地做 TCP 端口检查，对 SOCKS5/HTTP(S) 落地做原生协议握手与认证检查（最多同时检查 4 条，每条最多 5 秒，整批共用 15 秒）；随后由本机核心对 Hy2 与 SOCKS5/HTTP(S) 落地完成端到端转发预检。更新服务后按 `verify` 的并发数和时限验证转发。任一失败即取消其余检查，等待验证客户端退出后回退。运行期间落地故障不会切换到其他出口或直连。更改出站会重启服务，已有连接可能中断。
 
 ## 修改配置与回滚
 

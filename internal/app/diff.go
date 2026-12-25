@@ -22,10 +22,22 @@ type diffEndpoint struct {
 	Protocol string `json:"protocol"`
 	Host     string `json:"host"`
 	Port     int    `json:"port"`
-	SNI      string `json:"sni"`
+	SNI      string `json:"sni,omitempty"`
+	Auth     string `json:"auth,omitempty"`
+	TLS      bool   `json:"tls,omitempty"`
 }
 
 func (e diffEndpoint) String() string {
+	if e.Protocol == socks || e.Protocol == httpProxy {
+		auth := "无"
+		if e.Auth == "password" {
+			auth = "密码"
+		}
+		if e.TLS {
+			return fmt.Sprintf("https %s:%d (SNI %s，认证 %s)", e.Host, e.Port, e.SNI, auth)
+		}
+		return fmt.Sprintf("%s %s:%d (认证 %s)", e.Protocol, e.Host, e.Port, auth)
+	}
 	return fmt.Sprintf("%s %s:%d (SNI %s)", e.Protocol, e.Host, e.Port, e.SNI)
 }
 
@@ -168,14 +180,14 @@ func compareRevisions(a, b node) (revisionDiff, error) {
 		if u.Name == "" {
 			return nil
 		}
-		return diffEndpoint{u.protocol(), u.Host, u.Port, u.SNI}
+		return diffEndpoint{Protocol: u.protocol(), Host: u.Host, Port: u.Port, SNI: u.SNI, Auth: u.authMode(), TLS: u.TLS}
 	}
 	for _, prev := range a.Upstreams {
 		next, exists := byName[prev.Name]
 		if prev != next {
 			d.Changes = append(d.Changes, configChange{
 				Field: "upstream", Name: prev.Name, Before: endpoint(prev), After: endpoint(next),
-				CredentialsChanged: exists && (prev.UUID != next.UUID || prev.Public != next.Public || prev.ShortID != next.ShortID || prev.Auth != next.Auth || prev.Pin != next.Pin),
+				CredentialsChanged: exists && (prev.UUID != next.UUID || prev.Public != next.Public || prev.ShortID != next.ShortID || prev.Auth != next.Auth || prev.Pin != next.Pin || prev.User != next.User || prev.Pass != next.Pass),
 			})
 		}
 	}

@@ -48,6 +48,14 @@ func showInventory(path, action string, jsonOutput bool, out io.Writer) error {
 			text.WriteString("没有上游\n")
 		}
 		for _, up := range routes.Upstreams {
+			if up.Protocol == socks || up.Protocol == httpProxy {
+				proto := up.Protocol
+				if up.TLS {
+					proto = "https"
+				}
+				fmt.Fprintf(&text, "%s · %s:%d · %s · 认证 %s · UDP %s · %s\n", up.Name, up.Host, up.Port, proto, up.Auth, up.UDP, up.DisplayName)
+				continue
+			}
 			fmt.Fprintf(&text, "%s · %s:%d · %s · %s\n", up.Name, up.Host, up.Port, up.Protocol, up.DisplayName)
 		}
 	case "tag list":

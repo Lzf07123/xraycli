@@ -106,10 +106,8 @@ func TestRevisionDiff(t *testing.T) {
 	d.checkUpstream = func(context.Context, upstream) error { return nil }
 	d.prepareVerify = mockVerification(func(context.Context, node) error { return nil })
 	a, b := testNode(t), testNode(t)
-	r.upstreamFiles = []string{"tw=" + writeTestLink(t, dir, "a.uri", a)}
-	first := deployForTest(t, d, r)
-	r.upstreamFiles = []string{"tw=" + writeTestLink(t, dir, "b.uri", b)}
-	next := deployForTest(t, d, r)
+	first := deployForTest(t, d, request{options: options{path: r.path}, edit: "upstream add", upstreamName: "tw", upstreamFile: writeTestLink(t, dir, "a.uri", a)})
+	next := deployForTest(t, d, request{options: options{path: r.path}, edit: "upstream update", upstreamName: "tw", upstreamFile: writeTestLink(t, dir, "b.uri", b)})
 	read := func(from, to string) revisionDiff {
 		t.Helper()
 		out.Reset()

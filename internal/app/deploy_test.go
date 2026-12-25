@@ -309,9 +309,12 @@ func TestRelayLifecycle(t *testing.T) {
 		verified = append(verified, n.UUID)
 		return nil
 	})
-	r.upstreamFiles = []string{a}
+	addReq := func(name, file string) request {
+		return request{options: options{path: r.path}, edit: "upstream add", upstreamName: name, upstreamFile: file}
+	}
+	r = addReq(defaultRoute, a)
 	p := previewForTest(t, d, r, us)
-	// The unnamed relay takes over the original UUID and the same default label.
+	// The default relay takes over the original UUID and the same default label.
 	defaultName := "xrayctl-in-default-out-default-" + first.routeSuffix(directRoute)
 	if !p.Changed || p.ClientChanged || p.Before.Direct != directOriginal || p.After.Direct != directOff ||
 		p.Service != "restart" || len(p.After.Upstreams) != 1 || checked != 0 || len(verified) != 0 ||
@@ -326,9 +329,11 @@ func TestRelayLifecycle(t *testing.T) {
 	d.checkUpstream = reachable
 	single := deployForTest(t, d, r)
 	if len(verified) != 1 || verified[0] != first.UUID || checked != 1 || single.id() != p.After.Revision {
-		t.Fatal("unnamed exit did not reuse the original entry")
+		t.Fatal("default exit did not reuse the original entry")
 	}
-	r.upstreamFiles = []string{"美国=" + a, "日本=" + b}
+	deployForTest(t, d, request{options: options{path: r.path}, edit: "upstream clear"})
+	deployForTest(t, d, addReq("美国", a))
+	r = addReq("日本", b)
 	p = previewForTest(t, d, r, jp)
 	if !p.ClientChanged || len(p.After.Upstreams) != 2 || len(p.Firewall) != 0 {
 		t.Fatal("expected changed links and no new port")
@@ -386,12 +391,13 @@ func TestRelayLifecycle(t *testing.T) {
 	if export(r.path, "json", invalid, "") == nil || export(r.path, "uri", invalid, "missing") == nil {
 		t.Fatal("ambiguous or missing exit accepted")
 	}
-	r.upstreamFiles[0], r.upstreamFiles[1] = r.upstreamFiles[1], r.upstreamFiles[0]
-	if repeat := deployForTest(t, d, r); !reflect.DeepEqual(repeat, multi) || m.starts != 3 || fw.writes != 2 {
-		t.Fatal("reordering routes changed deployment")
+	starts := m.starts
+	if repeat := deployForTest(t, d, request{options: options{path: r.path}, edit: "upstream update", upstreamName: "日本", upstreamFile: b}); !reflect.DeepEqual(repeat, multi) || m.starts != starts || fw.writes != 2 {
+		t.Fatal("unchanged upstream update changed deployment")
 	}
 	jp.Port++
 	writeTestLink(t, dir, "b.uri", jp)
+	r = request{options: options{path: r.path}, edit: "upstream update", upstreamName: "日本", upstreamFile: b}
 	p = previewForTest(t, d, r, jp)
 	if !p.Changed || p.ClientChanged || p.Service != "restart" {
 		t.Fatal("replacing a named exit should keep its entry link")
@@ -415,18 +421,25 @@ func TestRelayLifecycle(t *testing.T) {
 	if s, err := load(r.path); err != nil || s.Revision != multi.id() || checkPending(r.path) != nil || d.verifyCurrent(r.path, io.Discard) != nil {
 		t.Fatal("failed switch did not restore previous relay", err)
 	}
-	r.upstreamFiles = nil
 	for _, file := range []string{a, b} {
 		if err := os.Remove(file); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if got := deployForTest(t, d, r); !reflect.DeepEqual(got, multi) {
-		t.Fatal("omitting files lost upstream configuration")
+	if got := deployForTest(t, d, request{options: options{path: r.path}}); !reflect.DeepEqual(got, multi) {
+		t.Fatal("running up lost upstream configuration")
 	}
-	r.clearUpstream = true
-	if got := deployForTest(t, d, r); !reflect.DeepEqual(got, first) {
+	clearReq := request{options: options{path: r.path}, edit: "upstream clear"}
+	p = previewForTest(t, d, clearReq, multi)
+	if !p.Changed || !p.ClientChanged || len(p.After.Upstreams) != 0 || p.After.Direct != directOriginal || !strings.Contains(p.text(), "恢复直连") {
+		t.Fatal("wrong upstream clear preview")
+	}
+	if got := deployForTest(t, d, clearReq); !reflect.DeepEqual(got, first) {
 		t.Fatal("clearing routes did not restore the direct revision")
+	}
+	starts = m.starts
+	if got := deployForTest(t, d, clearReq); !reflect.DeepEqual(got, first) || m.starts != starts {
+		t.Fatal("repeat upstream clear restarted healthy service")
 	}
 	r = request{options: options{path: r.path}, rollback: true, revision: multi.id()}
 	if got := deployForTest(t, d, r); !reflect.DeepEqual(got, multi) || fw.writes != 2 {
@@ -510,8 +523,11 @@ func TestUpstreamEdits(t *testing.T) {
 		t.Fatal("removing default restored its access")
 	}
 	r.upstreamName = "B"
-	if _, err := d.up(r); err == nil || !strings.Contains(err.Error(), "--clear-upstream") {
+	if _, err := d.up(r); err == nil || !strings.Contains(err.Error(), "upstream clear") {
 		t.Fatal("removing last route silently reactivated retired credentials")
+	}
+	if got := deployForTest(t, d, request{options: options{path: r.path}, edit: "upstream clear"}); got.id() != base.id() {
+		t.Fatal("upstream clear did not restore original standalone node")
 	}
 }
 
@@ -519,12 +535,13 @@ func TestPruneUpstreams(t *testing.T) {
 	d, r, m, fw := setup(t)
 	d.checkUpstream = func(context.Context, upstream) error { return nil }
 	d.prepareVerify = mockVerification(func(context.Context, node) error { return nil })
-	r.allowDirect = true
+	deployForTest(t, d, r)
+	var current node
 	for _, name := range []string{"A", "B", "C", defaultRoute} {
 		file := writeTestLink(t, filepath.Dir(r.path), name+".uri", testNode(t))
-		r.upstreamFiles = append(r.upstreamFiles, name+"="+file)
+		current = deployForTest(t, d, request{options: options{path: r.path}, edit: "upstream add", upstreamName: name, upstreamFile: file, allowDirect: true})
 	}
-	current := deployForTest(t, d, r)
+	starts := m.starts
 	var out bytes.Buffer
 	r = request{options: options{path: r.path, dry: true}, edit: "upstream prune", preview: &out}
 	batch := 0
@@ -543,13 +560,13 @@ func TestPruneUpstreams(t *testing.T) {
 		}, nil
 	}
 	preview := deployForTest(t, d, r)
-	if s, err := load(r.path); err != nil || s.Revision != current.id() || m.starts != 1 || batch != 2 ||
+	if s, err := load(r.path); err != nil || s.Revision != current.id() || m.starts != starts || batch != 2 ||
 		!strings.Contains(out.String(), "B、default") || !strings.Contains(out.String(), "--apply") {
 		t.Fatal("cleanup preview changed the deployment or missed failed routes", err)
 	}
 	r.dry, batch = false, 0
 	next := deployForTest(t, d, r)
-	if batch != 3 || m.starts != 2 || fw.writes != 2 || next.id() != preview.id() || len(next.Upstreams) != 2 ||
+	if batch != 3 || m.starts != starts+1 || fw.writes != 2 || next.id() != preview.id() || len(next.Upstreams) != 2 ||
 		next.Upstreams[0] != current.Upstreams[0] || next.Upstreams[1] != current.Upstreams[2] ||
 		next.directMode() != directSeparate || next.entry(directRoute).UUID != current.entry(directRoute).UUID {
 		t.Fatal("cleanup did not preserve recovered and healthy routes or the separate direct identity")
@@ -557,7 +574,7 @@ func TestPruneUpstreams(t *testing.T) {
 	if strings.Contains(out.String(), current.UUID) || !strings.Contains(out.String(), "已清理 2 条") {
 		t.Fatal("unsafe or incomplete cleanup report")
 	}
-	if got := deployForTest(t, d, r); got.id() != next.id() || m.starts != 2 || batch != 4 {
+	if got := deployForTest(t, d, r); got.id() != next.id() || m.starts != starts+1 || batch != 4 {
 		t.Fatal("cleaning healthy routes caused a restart")
 	}
 	if s, err := load(r.path); err != nil || s.Revision != next.id() || s.Previous != current.id() {
@@ -570,9 +587,9 @@ func TestPruneRejectsUnsafeChanges(t *testing.T) {
 	d.checkUpstream = func(context.Context, upstream) error { return nil }
 	d.prepareVerify = mockVerification(func(context.Context, node) error { return nil })
 	dir := filepath.Dir(r.path)
-	r.allowDirect = true
-	r.upstreamFiles = []string{"A=" + writeTestLink(t, dir, "a.uri", testNode(t)), "B=" + writeTestLink(t, dir, "b.uri", testNode(t))}
-	current := deployForTest(t, d, r)
+	deployForTest(t, d, r)
+	deployForTest(t, d, request{options: options{path: r.path}, edit: "upstream add", upstreamName: "A", upstreamFile: writeTestLink(t, dir, "a.uri", testNode(t)), allowDirect: true})
+	current := deployForTest(t, d, request{options: options{path: r.path}, edit: "upstream add", upstreamName: "B", upstreamFile: writeTestLink(t, dir, "b.uri", testNode(t)), allowDirect: true})
 	r = request{options: options{path: r.path}, edit: "upstream prune", preview: io.Discard}
 	for _, failure := range []string{"all relays", "direct", "client", "preparation", "after restart"} {
 		batch, starts := 0, m.starts
@@ -610,11 +627,11 @@ func TestPruneRejectsUnsafeChanges(t *testing.T) {
 }
 
 func TestDirectAlongsideRelay(t *testing.T) {
-	for _, tt := range []struct{ name, spec, mode string }{
-		{"named", "direct=", directOriginal},
-		{"unnamed", "", directSeparate},
-		{"reserved display name", "直出=", directOriginal},
-		{"matching direct label", "香港-01=", directOriginal},
+	for _, tt := range []struct{ name, upstreamName, mode string }{
+		{"named", "direct", directOriginal},
+		{"default", defaultRoute, directSeparate},
+		{"reserved display name", "直出", directOriginal},
+		{"matching direct label", "香港-01", directOriginal},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			d, r, m, fw := setup(t)
@@ -647,14 +664,14 @@ func TestDirectAlongsideRelay(t *testing.T) {
 				checked[n.UUID]++
 				return nil
 			})
-			r = request{options: options{path: r.path}, upstreamFiles: []string{tt.spec + file}}
+			r = request{options: options{path: r.path}, edit: "upstream add", upstreamName: tt.upstreamName, upstreamFile: file}
 			relay := deployForTest(t, d, r)
 			previous, err := relay.render()
 			stored := asJSON(relay)
 			if err != nil || bytes.Contains(stored, []byte(`"AllowDirect"`)) || bytes.Contains(stored, []byte(`"RetiredDefault"`)) || bytes.Contains(stored, []byte(`"RouteLabels"`)) {
 				t.Fatal("legacy relay revision changed", err)
 			}
-			r.upstreamFiles, r.allowDirect = nil, true
+			r = request{options: options{path: r.path}, allowDirect: true}
 			p := previewForTest(t, d, r, exit)
 			if p.Before.Direct != "off" || p.After.Direct != tt.mode || !p.ClientChanged || p.Service != "restart" || len(p.Firewall) != 0 {
 				t.Fatal("incorrect direct plan")
@@ -667,11 +684,11 @@ func TestDirectAlongsideRelay(t *testing.T) {
 				t.Fatal("expected two independently verified entries")
 			}
 			previousRelayName := "xrayctl-in-香港-01-out-" + mixed.Upstreams[0].Name
-			if tt.spec == "直出=" {
+			if tt.upstreamName == "直出" {
 				previousRelayName = "xrayctl-in-香港-01-out-中转·直出"
 			}
 			relayName := previousRelayName
-			if tt.spec == "香港-01=" {
+			if tt.upstreamName == "香港-01" {
 				relayName = "xrayctl-in-香港-01-out-中转·香港-01"
 			}
 			relayName += "-" + relay.routeSuffix(mixed.Upstreams[0].Name)
@@ -887,23 +904,23 @@ func TestDirectAlongsideRelay(t *testing.T) {
 				t.Fatal("rollback changed direct identity or firewall")
 			}
 			if tt.mode == directSeparate {
-				r = request{options: options{path: r.path}, upstreamFiles: []string{"named=" + file}}
-				renamed := deployForTest(t, d, r)
+				otherFile := writeTestLink(t, dir, "other.uri", testNode(t))
+				deployForTest(t, d, request{options: options{path: r.path}, edit: "upstream add", upstreamName: "named", upstreamFile: otherFile})
+				deployForTest(t, d, request{options: options{path: r.path}, edit: "upstream remove", upstreamName: defaultRoute})
+				renamed := deployForTest(t, d, request{options: options{path: r.path}, edit: "upstream update", upstreamName: "named", upstreamFile: file})
 				if !renamed.AllowDirect || renamed.entry(directRoute).UUID != direct.UUID {
 					t.Fatal("removing default repurposed its UUID for direct access")
 				}
-				r.upstreamFiles, r.noDirect = nil, true
-				deployForTest(t, d, r)
-				r.allowDirect, r.noDirect = true, false
-				if got := deployForTest(t, d, r); got.id() != renamed.id() {
+				deployForTest(t, d, request{options: options{path: r.path}, noDirect: true})
+				if got := deployForTest(t, d, request{options: options{path: r.path}, allowDirect: true}); got.id() != renamed.id() {
 					t.Fatal("toggling direct access revived the removed default link")
 				}
 			}
-			r = request{options: options{path: r.path}, clearUpstream: true}
+			r = request{options: options{path: r.path}, edit: "upstream clear"}
 			if got := deployForTest(t, d, r); got.id() != base.id() {
 				t.Fatal("clear did not restore original standalone node")
 			}
-			r = request{options: options{path: r.path}, upstreamFiles: []string{tt.spec + file}, allowDirect: true}
+			r = request{options: options{path: r.path}, edit: "upstream add", upstreamName: tt.upstreamName, upstreamFile: file, allowDirect: true}
 			if got := deployForTest(t, d, r); got.id() != mixed.id() {
 				t.Fatal("setting both exits in one command changed identities")
 			}
@@ -1044,6 +1061,12 @@ func TestInvalidEditFlags(t *testing.T) {
 		{[]string{"upstream", "update", "--name", "A", "--file", "a", "--file", "b"}, "一个上游链接文件"},
 		{[]string{"upstream", "remove", "--name", "A", "--name", "B"}, "有效的上游名称"},
 		{[]string{"upstream", "remove", "--name", "@direct"}, "有效的上游名称"},
+		{[]string{"upstream", "clear", "--json"}, "--dry-run"},
+		{[]string{"upstream", "clear", "--name", "A"}, "flag provided but not defined"},
+		{[]string{"up", "--upstream-file", "a.uri"}, "flag provided but not defined"},
+		{[]string{"up", "--clear-upstream"}, "flag provided but not defined"},
+		{[]string{"plan", "--upstream-file", "a.uri"}, "flag provided but not defined"},
+		{[]string{"plan", "--clear-upstream"}, "flag provided but not defined"},
 		{[]string{"export", "--format", "universal-script", "--direct"}, "不能指定"},
 		{[]string{"export", "--format", "universal-script", "--upstream", "A"}, "不能指定"},
 	} {
@@ -1544,7 +1567,7 @@ func TestHy2Deployment(t *testing.T) {
 		t.Fatal("occupied UDP changed deployment")
 	}
 	r.hy2Port = "same"
-	r.allowDirect = true
+	deployForTest(t, d, r)
 	exit := testNode(t)
 	landing := testNode(t)
 	if err := landing.configureHy2(request{hy2: true}); err != nil {
@@ -1558,8 +1581,8 @@ func TestHy2Deployment(t *testing.T) {
 	if err := save(hFile, []byte(uri)); err != nil {
 		t.Fatal(err)
 	}
-	r.upstreamFiles = []string{"TW-V=" + writeTestLink(t, dir, "v.uri", exit), "TW-H=" + hFile}
-	mixed := deployForTest(t, d, r)
+	deployForTest(t, d, request{options: options{path: r.path}, edit: "upstream add", upstreamName: "TW-V", upstreamFile: writeTestLink(t, dir, "v.uri", exit), allowDirect: true})
+	mixed := deployForTest(t, d, request{options: options{path: r.path}, edit: "upstream add", upstreamName: "TW-H", upstreamFile: hFile, allowDirect: true})
 	if len(mixed.Links) != 6 || mixed.udpPort() != mixed.Port || !fw.rules[fmt.Sprintf("--zone=public %d/udp permanent", same.Port)] || fw.rules[fmt.Sprintf("--zone=public %d/udp", same.Port)] {
 		t.Fatal("route count or UDP ownership")
 	}
@@ -1643,7 +1666,8 @@ func TestHy2Deployment(t *testing.T) {
 	if reissued.Hy2.Pin == rotated.Hy2.Pin || !reflect.DeepEqual(reissued.Links, rotated.Links) {
 		t.Fatal("certificate renewal changed credentials")
 	}
-	r = request{options: options{path: r.path}, noHy2: true, noDirect: true, upstreamFiles: []string{"TW-H=" + hFile}}
+	deployForTest(t, d, request{options: options{path: r.path}, edit: "upstream remove", upstreamName: "TW-V"})
+	r = request{options: options{path: r.path}, noHy2: true, noDirect: true}
 	only := deployForTest(t, d, r)
 	if only.Hy2 != nil || len(only.Upstreams) != 1 || only.Upstreams[0].protocol() != hy2 || m.udpPort != 0 {
 		t.Fatal("disabled remote Hy2")

@@ -6,7 +6,7 @@
 [![内置 Xray-core v26.11.9](https://img.shields.io/badge/Xray--core-v26.11.9-6254bc)](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9)
 [![Linux amd64 和 arm64](https://img.shields.io/badge/Linux-amd64%20%7C%20arm64-374151?logo=linux&logoColor=white)](docs/installation.md#检查服务器)
 
-在一台 RHEL 系服务器上部署和管理一个 **VLESS + REALITY + Vision** 节点。xrayctl 负责选择端口和 SNI、配置 systemd 与 firewalld，并生成客户端链接和 JSON。重复执行 `up` 默认复用已有凭据。v1.5 可单独启用 [Hysteria2 应急入口或上游](docs/operations.md#hysteria2-应急入口)，默认导出仍只包含日常线路。
+在一台 RHEL 系服务器上部署和管理一个 **VLESS + REALITY + Vision** 节点。xrayctl 负责选择端口和 SNI、配置 systemd 与 firewalld，并生成客户端链接和 JSON。重复执行 `up` 默认复用已有凭据。v1.5 可单独启用 [Hysteria2 应急入口或上游](docs/operations.md#hysteria2-应急入口)，默认导出仍只包含日常线路；v1.6 在[服务端中转](docs/operations.md#服务端中转)中新增 SOCKS5 与 HTTP(S) 上游代理支持。
 
 [下载发布版](https://github.com/Lzf07123/xrayctl/releases) · [安装与升级](docs/installation.md) · [命令与故障处理](docs/operations.md) · [开发与发布](docs/development.md) · [架构设计](docs/Xray-CLI-设计方案.md)
 

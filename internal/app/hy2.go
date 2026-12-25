@@ -7,7 +7,6 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -214,20 +213,9 @@ func parseHy2(u *url.URL, host string, port int) (upstream, error) {
 			return upstream{}, errors.New("Hy2 上游 SNI 无效")
 		}
 	}
-	pin := strings.ToLower(q.Get("pinSHA256"))
-	if pin != "" {
-		if strings.Contains(pin, ":") {
-			parts := strings.Split(pin, ":")
-			for _, part := range parts {
-				if len(part) != 2 {
-					return upstream{}, errors.New("Hy2 证书指纹格式无效")
-				}
-			}
-			pin = strings.Join(parts, "")
-		}
-		if _, err := hex.DecodeString(pin); err != nil || len(pin) != 64 {
-			return upstream{}, errors.New("Hy2 上游需要完整的 SHA-256 证书指纹")
-		}
+	pin, err := parsePinSHA256(q.Get("pinSHA256"))
+	if err != nil {
+		return upstream{}, fmt.Errorf("Hy2 上游%w", err)
 	}
 	switch q.Get("insecure") {
 	case "", "0", "false":
@@ -242,6 +230,9 @@ func parseHy2(u *url.URL, host string, port int) (upstream, error) {
 }
 
 func (up upstream) protocol() string {
+	if up.Protocol != "" {
+		return up.Protocol
+	}
 	if up.Auth != "" {
 		return hy2
 	}

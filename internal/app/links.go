@@ -94,10 +94,16 @@ func region(label string) string {
 
 func (n node) linkBase(protocol, name string) string {
 	code := func(p string) string {
-		if p == hy2 {
+		switch p {
+		case hy2:
 			return "H"
+		case socks:
+			return "S"
+		case httpProxy:
+			return "P"
+		default:
+			return "V"
 		}
-		return "V"
 	}
 	base := region(n.entryLabel()) + code(protocol)
 	if name == directRoute {

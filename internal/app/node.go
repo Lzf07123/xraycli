@@ -175,8 +175,11 @@ func stream(settings object) object {
 }
 
 func (up upstream) outbound() object {
-	if up.Auth != "" {
+	switch up.protocol() {
+	case hy2:
 		return up.hy2Outbound()
+	case socks, httpProxy:
+		return up.proxyOutbound()
 	}
 	return object{
 		"protocol": "vless", "settings": object{"address": up.Host, "port": up.Port, "id": up.UUID, "flow": flow, "encryption": "none"},
@@ -302,7 +305,7 @@ func (n node) render() (bundle, error) {
 			rules = append(rules, object{"user": emails, "outboundTag": tag})
 		}
 		for i, up := range n.Upstreams {
-			if up.Public == public {
+			if up.Public != "" && up.Public == public {
 				return bundle{}, errors.New("上游使用了当前入口的 REALITY 公钥")
 			}
 			addRoute(up.Name, "exit-"+strconv.Itoa(i+1), up.outbound())

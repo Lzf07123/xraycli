@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
@@ -28,6 +29,10 @@ type upstream struct {
 	UUID, SNI, Public, ShortID string
 	Auth                       string `json:",omitempty"`
 	Pin                        string `json:",omitempty"`
+	Protocol                   string `json:",omitempty"`
+	User                       string `json:",omitempty"`
+	Pass                       string `json:",omitempty"`
+	TLS                        bool   `json:",omitempty"`
 }
 
 const (
@@ -66,8 +71,18 @@ func parseUpstream(link string) (upstream, error) {
 	var empty upstream
 	// net/url errors can contain the entire bearer credential.
 	u, err := url.Parse(link)
-	if err != nil || u.User == nil || strings.ContainsAny(link, "\r\n") || (u.Scheme != "vless" && u.Scheme != "hysteria2" && u.Scheme != "hy2") || (u.Path != "" && (u.Scheme == "vless" || u.Path != "/")) {
-		return empty, errors.New("文件应只包含一条 VLESS 或 Hysteria2 链接")
+	if err != nil || strings.ContainsAny(link, "\r\n") {
+		return empty, errors.New("文件应只包含一条 VLESS、Hysteria2、SOCKS5 或 HTTP(S) 链接")
+	}
+	switch u.Scheme {
+	case "socks", "socks5", "socks5h", "http", "https":
+		return parseProxy(u)
+	case "vless", "hysteria2", "hy2":
+	default:
+		return empty, errors.New("文件应只包含一条 VLESS、Hysteria2、SOCKS5 或 HTTP(S) 链接")
+	}
+	if u.User == nil || (u.Path != "" && (u.Scheme == "vless" || u.Path != "/")) {
+		return empty, errors.New("文件应只包含一条 VLESS、Hysteria2、SOCKS5 或 HTTP(S) 链接")
 	}
 	host, err := address(u.Hostname())
 	port, portErr := strconv.Atoi(u.Port())
@@ -111,25 +126,6 @@ func parseUpstream(link string) (upstream, error) {
 	return upstream{Host: host, Port: port, UUID: id, SNI: sni, Public: q.Get("pbk"), ShortID: hex.EncodeToString(sid)}, nil
 }
 
-func loadUpstreams(files []string) ([]upstream, error) {
-	var routes []upstream
-	for i, spec := range files {
-		name, path, named := strings.Cut(spec, "=")
-		if !named {
-			name, path = defaultRoute, spec
-		}
-		if !routeName.MatchString(name) || path == "" {
-			return nil, errors.New("--upstream-file 使用 [名称=]路径，名称限 1–64 个字母、数字、点、下划线或连字符，以字母或数字开头")
-		}
-		up, err := loadUpstream(name, path)
-		if err != nil {
-			return nil, fmt.Errorf("第 %d 个上游，%w", i+1, err)
-		}
-		routes = append(routes, up)
-	}
-	return sortedUpstreams(routes)
-}
-
 func loadUpstream(name, path string) (upstream, error) {
 	link, err := readUpstream(path)
 	if err != nil {
@@ -146,7 +142,9 @@ func sortedUpstreams(routes []upstream) ([]upstream, error) {
 			if prev.Name == up.Name {
 				return nil, errors.New("上游名称重复，多个落地请用不同的 名称=路径")
 			}
-			if prev.Host == up.Host && prev.Port == up.Port && prev.UUID == up.UUID && prev.Auth == up.Auth {
+			if prev.protocol() == up.protocol() && prev.TLS == up.TLS &&
+				prev.Host == up.Host && prev.Port == up.Port &&
+				prev.UUID == up.UUID && prev.Auth == up.Auth && prev.User == up.User {
 				return nil, errors.New("重复的上游节点")
 			}
 		}
@@ -167,7 +165,7 @@ func (n node) editUpstream(action, name, path string) ([]upstream, error) {
 	routes := slices.Clone(n.Upstreams)
 	if action == "upstream remove" {
 		if len(routes) == 1 && n.directMode() != directOriginal {
-			return nil, errors.New("删除最后一条上游会恢复原入口凭据的直出权限，请确认后用 up --clear-upstream")
+			return nil, errors.New("删除最后一条上游会恢复原入口凭据的直出权限，请确认后用 upstream clear")
 		}
 		return slices.Delete(routes, index, index+1), nil
 	}
@@ -224,16 +222,31 @@ func (d deployment) failedUpstreams(version string, n node) ([]string, error) {
 	}
 	var removed []string
 	for _, up := range n.Upstreams {
-		if failures[up.Name] == 2 {
-			if n.Links != nil {
-				// A QUIC forwarding error alone cannot distinguish failed
-				// upstream authentication from an unreachable test target.
-				if up.protocol() == hy2 || d.checkUpstream(context.Background(), up) == nil {
-					return nil, fmt.Errorf("无法区分上游 %s 和目标站点故障，已保留全部线路", up.Name)
-				}
-			}
-			removed = append(removed, up.Name)
+		if failures[up.Name] != 2 {
+			continue
 		}
+		if up.isProxy() {
+			if d.checkUpstream == nil {
+				return nil, fmt.Errorf("无法确认代理上游 %s 故障原因，已保留全部线路", up.Name)
+			}
+			err := d.checkUpstream(withProbeTarget(context.Background(), n.SNI), up)
+			switch {
+			case err == nil:
+				return nil, fmt.Errorf("无法区分上游 %s 和目标站点故障，已保留全部线路", up.Name)
+			case errors.Is(err, errProxyRefused):
+				return nil, fmt.Errorf("代理上游 %s 拒绝转发目标，请检查代理商端口或目标白名单，已保留全部线路", up.Name)
+			case errors.Is(err, errProxyUnreachable), errors.Is(err, errProxyAuth), errors.Is(err, errProxyTLS):
+			default:
+				return nil, fmt.Errorf("无法确认代理上游 %s 故障原因，已保留全部线路", up.Name)
+			}
+		} else if n.Links != nil {
+			// A QUIC forwarding error alone cannot distinguish failed
+			// upstream authentication from an unreachable test target.
+			if up.protocol() == hy2 || d.checkUpstream(context.Background(), up) == nil {
+				return nil, fmt.Errorf("无法区分上游 %s 和目标站点故障，已保留全部线路", up.Name)
+			}
+		}
+		removed = append(removed, up.Name)
 	}
 	return removed, nil
 }
@@ -363,7 +376,8 @@ func (n node) entry(name string) node {
 
 func (n node) checkRoutes() error {
 	for _, up := range n.Upstreams {
-		if up.Auth != "" {
+		switch up.protocol() {
+		case hy2:
 			if n.Hy2 != nil && (up.Host == n.Host && up.Port == n.Hy2.Port || up.Pin != "" && up.Pin == n.Hy2.Pin) {
 				return errors.New("Hy2 上游不能指向当前入口")
 			}
@@ -372,16 +386,27 @@ func (n node) checkRoutes() error {
 					return errors.New("上游不能使用本机入口凭据")
 				}
 			}
-			continue
-		}
-		if up.Host == n.Host && up.Port == n.Port || up.UUID == n.UUID {
-			return errors.New("上游不能指向当前入口")
+		case socks, httpProxy:
+			loopback := false
+			if ip, err := netip.ParseAddr(up.Host); err == nil && ip.IsLoopback() {
+				loopback = true
+			}
+			if (up.Host == n.Host || loopback) && (up.Port == n.Port || n.Hy2 != nil && up.Port == n.Hy2.Port) {
+				return errors.New("代理上游不能指向当前入口")
+			}
+		default:
+			if up.Host == n.Host && up.Port == n.Port || up.UUID == n.UUID {
+				return errors.New("上游不能指向当前入口")
+			}
 		}
 	}
 	return nil
 }
 
 func probeUpstream(ctx context.Context, up upstream) error {
+	if up.isProxy() {
+		return probeProxy(ctx, up)
+	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", net.JoinHostPort(up.Host, strconv.Itoa(up.Port)))

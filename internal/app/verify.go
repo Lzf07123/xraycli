@@ -79,12 +79,12 @@ func prepareVerification(ctx context.Context, version, sni string) (routeVerifie
 	}, nil
 }
 
-// Exercise the remote QUIC transport, authentication and trust before the
-// running entry is touched. A successful UDP dial would prove none of these.
-func (d deployment) preflightHy2(n node) error {
+// Exercise remote QUIC or proxy transport, authentication and trust before the
+// running entry is touched. A raw TCP/UDP dial alone cannot verify forwarding.
+func (d deployment) preflightRemotes(n node) error {
 	var remotes []upstream
 	for _, up := range n.Upstreams {
-		if up.protocol() == hy2 {
+		if up.protocol() == hy2 || up.isProxy() {
 			remotes = append(remotes, up)
 		}
 	}
@@ -95,13 +95,16 @@ func (d deployment) preflightHy2(n node) error {
 	defer cancel()
 	verify, err := d.prepareVerify(ctx, core.Version, n.SNI)
 	if err != nil {
-		return fmt.Errorf("无法准备 Hy2 上游预检，%w", err)
+		return fmt.Errorf("无法准备远程上游预检，%w", err)
 	}
 	_, err = runChecks(ctx, len(remotes), 2, true, func(ctx context.Context, i int) error {
 		attempt, stop := context.WithTimeout(ctx, 15*time.Second)
 		defer stop()
 		if err := verify(attempt, node{SNI: n.SNI, remote: &remotes[i]}); err != nil {
-			return fmt.Errorf("Hy2 上游 %s QUIC 转发预检失败，请检查 UDP、认证、证书和测试目标", remotes[i].Name)
+			if remotes[i].protocol() == hy2 {
+				return fmt.Errorf("Hy2 上游 %s QUIC 转发预检失败，请检查 UDP、认证、证书和测试目标", remotes[i].Name)
+			}
+			return fmt.Errorf("代理上游 %s 转发预检失败，请检查地址、认证、证书和测试目标", remotes[i].Name)
 		}
 		return nil
 	})
@@ -211,12 +214,16 @@ func (r routeResult) stages() string {
 	return fmt.Sprintf("入口认证 %s · 证书信任 %s · 上游连接 %s · 目标访问 %s", r.Authentication, r.Trust, r.Upstream, r.Target)
 }
 
+func (r routeResult) showStages() bool {
+	return r.Protocol != vless || r.Exit != vless && r.Exit != "direct"
+}
+
 func (r routeResult) label() string {
 	label := "上游 " + r.Name
 	if r.Kind == "direct" {
 		label = "本机直出"
 	}
-	if r.Protocol == hy2 || r.Exit == hy2 {
+	if r.showStages() {
 		label += " (" + r.Protocol + " → " + r.Exit + ")"
 	}
 	return label
@@ -231,15 +238,20 @@ func (d deployment) verifyRoutes(version string, n node, failFast bool) ([]route
 func (d deployment) verifyAvailable(version string, n node, failFast, tcp, udp bool) ([]routeResult, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
+	upstreams := make(map[string]upstream, len(n.Upstreams))
+	for _, up := range n.Upstreams {
+		upstreams[up.Name] = up
+	}
 	paths := n.paths()
 	routes := make([]routeResult, len(paths))
 	for i, p := range paths {
+		up, isUp := upstreams[p.name]
 		r := routeResult{Protocol: p.protocol, Exit: p.exit, Kind: "upstream", Name: p.name, Status: "skipped",
 			Authentication: "unconfirmed", Trust: "unconfirmed", Upstream: "unconfirmed", Target: "unconfirmed"}
 		if p.name == directRoute {
 			r.Kind, r.Name, r.Upstream = "direct", "", "n/a"
 		}
-		if !p.emergency() {
+		if !p.emergency() && !(isUp && up.TLS) {
 			r.Trust = "n/a"
 		}
 		if p.protocol == vless && !tcp || p.protocol == hy2 && !udp {
@@ -273,17 +285,20 @@ func (d deployment) verifyAvailable(version string, n node, failFast, tcp, udp b
 		return nil, err
 	}
 	failed := 0
+	probed := make(map[string]bool)
+	probeErrs := make(map[string]error)
 	for i, result := range results {
 		routes[i].err = result
 		if routes[i].Reason == "entry_unavailable" {
 			failed++
 			continue
 		}
+		up, isUp := upstreams[paths[i].name]
 		switch result {
 		case nil:
 			routes[i].Status = "pass"
 			routes[i].Authentication, routes[i].Target = "pass", "pass"
-			if paths[i].emergency() {
+			if paths[i].emergency() || isUp && up.TLS {
 				routes[i].Trust = "pass"
 			}
 			if routes[i].Kind == "upstream" {
@@ -301,6 +316,36 @@ func (d deployment) verifyAvailable(version string, n node, failFast, tcp, udp b
 			} else if errors.Is(result, context.DeadlineExceeded) {
 				routes[i].Reason = "timeout"
 			}
+			if !errors.Is(result, errTargetCertificate) && isUp && up.isProxy() && d.checkUpstream != nil {
+				if !probed[up.Name] {
+					probeCtx, stop := context.WithTimeout(withProbeTarget(context.Background(), n.SNI), 5*time.Second)
+					probeErrs[up.Name] = d.checkUpstream(probeCtx, up)
+					stop()
+					probed[up.Name] = true
+				}
+				switch pErr := probeErrs[up.Name]; {
+				case pErr == nil:
+					routes[i].Upstream = "pass"
+					if up.TLS && routes[i].Protocol != hy2 {
+						routes[i].Trust = "pass"
+					}
+				case errors.Is(pErr, errProxyAuth):
+					routes[i].Upstream = "auth_failed"
+					if up.TLS && routes[i].Protocol != hy2 {
+						routes[i].Trust = "pass"
+					}
+				case errors.Is(pErr, errProxyRefused):
+					routes[i].Upstream = "refused"
+					if up.TLS && routes[i].Protocol != hy2 {
+						routes[i].Trust = "pass"
+					}
+				case errors.Is(pErr, errProxyTLS):
+					routes[i].Trust = "fail"
+					routes[i].Upstream = "unreachable"
+				default:
+					routes[i].Upstream = "unreachable"
+				}
+			}
 			failed++
 		}
 	}
@@ -314,7 +359,7 @@ func (d deployment) verifyCurrent(path string, report io.Writer) error {
 	result, err := d.inspectCurrent(path, false)
 	for _, route := range result.Routes {
 		message := route.label() + " 验证通过"
-		if route.Protocol == hy2 || route.Exit == hy2 {
+		if route.showStages() {
 			message = fmt.Sprintf("%s · %s · %s", route.label(), route.Status, route.stages())
 		} else if route.err == context.DeadlineExceeded {
 			message = route.label() + " 未完成，总验证时间已用尽"
