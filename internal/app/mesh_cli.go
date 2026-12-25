@@ -1350,11 +1350,13 @@ func writeRolloutText(out io.Writer, s mesh.RolloutSummary) error {
 			n.NodeName, n.Region, n.Role, n.LeaseState, strings.Join(n.Protocols, ","), n.AppliedGen, n.DesiredGen, n.UpstreamsReady, n.Phase, extra)
 	}
 	for _, sub := range s.Subscriptions {
-		status := "同步完成"
+		status := "仅本地快照（未配置 Sub-Store 凭据）"
 		if !sub.Enabled {
 			status = "已停用"
 		} else if !sub.Synced {
 			status = "存在缺口或失败"
+		} else if sub.LastPushedRev != "" && sub.LastPushedRev == sub.SubRevision {
+			status = "已推送 Sub-Store"
 		}
 		fmt.Fprintf(&b, "  订阅 %-16s (%-9s) · 生效 %d/%d · %s\n", sub.Name, sub.Format, sub.Published, sub.Desired, status)
 		if len(sub.Missing) > 0 {
@@ -1679,6 +1681,8 @@ func (rt meshRuntime) cmdSubTest(opts meshCLIOptions) error {
 		Format             string `json:"format"`
 		OK                 bool   `json:"ok"`
 		Source             string `json:"source,omitempty"`
+		ContentLines       int    `json:"content_lines"`
+		ContentBytes       int    `json:"content_bytes"`
 		ProcessCount       int    `json:"process_count,omitempty"`
 		HasUniversalScript bool   `json:"has_universal_script,omitempty"`
 		Hint               string `json:"hint,omitempty"`
@@ -1707,6 +1711,8 @@ func (rt meshRuntime) cmdSubTest(opts meshCLIOptions) error {
 		} else {
 			row.OK = true
 			row.Source = insp.Source
+			row.ContentLines = insp.ContentLines
+			row.ContentBytes = insp.ContentBytes
 			row.ProcessCount = insp.ProcessCount
 			row.HasUniversalScript = insp.HasUniversalScript
 			if sub.Format == "universal" && !insp.HasUniversalScript {
@@ -1723,7 +1729,8 @@ func (rt meshRuntime) cmdSubTest(opts meshCLIOptions) error {
 	}
 	for _, r := range rows {
 		if r.OK {
-			fmt.Fprintf(rt.stdout, "[通过] 订阅 %s (%s/%s) · source=%s · process=%d\n", r.Subscription, r.TargetKind, r.Format, r.Source, r.ProcessCount)
+			fmt.Fprintf(rt.stdout, "[通过] 订阅 %s (%s/%s) · source=%s · content=%d行/%dB · process=%d\n",
+				r.Subscription, r.TargetKind, r.Format, r.Source, r.ContentLines, r.ContentBytes, r.ProcessCount)
 			if r.Hint != "" {
 				fmt.Fprintf(rt.stdout, "  提示 · %s\n", r.Hint)
 			}
@@ -1761,8 +1768,12 @@ func (rt meshRuntime) cmdSubStatus(opts meshCLIOptions) error {
 	}
 	for _, r := range rows {
 		synced := r.LastError == "" && r.SubRevision != "" && r.LastPushedRev == r.SubRevision
-		fmt.Fprintf(rt.stdout, "%-16s (%-9s) · 线路 %d/%d · 已推送 %t · rev=%s\n",
-			r.Subscription, r.Format, r.RouteCount, r.DesiredCount, synced, shortHash(r.SubRevision))
+		pushedAt := "-"
+		if !r.LastPushAt.IsZero() {
+			pushedAt = r.LastPushAt.Format(time.RFC3339)
+		}
+		fmt.Fprintf(rt.stdout, "%-16s (%-9s) · 线路 %d/%d · 已推送 %t · rev=%s · pushed=%s · at=%s\n",
+			r.Subscription, r.Format, r.RouteCount, r.DesiredCount, synced, shortHash(r.SubRevision), shortHash(r.LastPushedRev), pushedAt)
 		if r.LastError != "" {
 			fmt.Fprintf(rt.stdout, "  错误 · %s\n", r.LastError)
 		}

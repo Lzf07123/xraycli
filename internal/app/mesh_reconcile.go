@@ -692,10 +692,12 @@ func publishControlPlaneSubscriptions(
 
 	// Load optional external Sub-Store credentials.
 	credsPath := spec.SubStore.CredentialsFile
-	if credsPath == "" {
+	explicitCreds := credsPath != "" && credsPath != mesh.DefaultCredsFile
+	if credsPath == "" || credsPath == mesh.DefaultCredsFile {
 		credsPath = filepath.Join(meshDir, "substore.secret.yaml")
 	}
 	var creds *mesh.SubStoreCredentials
+	var credsErr string
 	if rawCreds, err := os.ReadFile(credsPath); err == nil {
 		// Allow HTTP only if subClient was explicitly injected with custom transport in tests.
 		var parsed mesh.SubStoreCredentials
@@ -706,7 +708,11 @@ func publishControlPlaneSubscriptions(
 		}
 		if err == nil {
 			creds = &parsed
+		} else {
+			credsErr = fmt.Sprintf("解析 Sub-Store 凭据 %s 失败：%v", credsPath, err)
 		}
+	} else if explicitCreds || !os.IsNotExist(err) {
+		credsErr = fmt.Sprintf("读取 Sub-Store 凭据 %s 失败：%v", credsPath, err)
 	}
 
 	metaMap, _ := mesh.LoadSubPushMetaMap(meshDir)
@@ -738,7 +744,10 @@ func publishControlPlaneSubscriptions(
 		meta.DesiredCount = agg.DesiredCount
 		meta.MissingRoutes = slices.Clone(agg.MissingRoutes)
 
-		if creds != nil {
+		if credsErr != "" {
+			meta.LastError = credsErr
+			pushErrors[name] = credsErr
+		} else if creds != nil {
 			backend, ok := creds.Backends[agg.Backend]
 			if !ok {
 				errMsg := fmt.Sprintf("未在凭据文件中找到后端 %q", agg.Backend)

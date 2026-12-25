@@ -403,6 +403,10 @@ type SubStoreInspectResult struct {
 	Subscription       string                     `json:"subscription"`
 	TargetKind         string                     `json:"target_kind"`
 	Source             string                     `json:"source,omitempty"`
+	FileType           string                     `json:"file_type,omitempty"`
+	SourceType         string                     `json:"source_type,omitempty"`
+	ContentBytes       int                        `json:"content_bytes"`
+	ContentLines       int                        `json:"content_lines"`
 	ProcessCount       int                        `json:"process_count"`
 	HasUniversalScript bool                       `json:"has_universal_script"`
 	RawData            map[string]json.RawMessage `json:"-"`
@@ -419,7 +423,19 @@ func (c *SubStoreClient) httpClient(timeout time.Duration) *http.Client {
 	if timeout <= 0 {
 		timeout = 15 * time.Second
 	}
-	return &http.Client{Timeout: timeout}
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("重定向次数过多")
+			}
+			// Never silently downgrade PATCH to GET on HTTP 301/302/303 redirects!
+			if len(via) > 0 && via[0].Method == http.MethodPatch && req.Method != http.MethodPatch {
+				return fmt.Errorf("PATCH 请求被重定向并降级为 %s（请检查 backendUrl 是否存在路径或协议重定向）", req.Method)
+			}
+			return nil
+		},
+	}
 }
 
 func normalizeSubStoreBaseURL(raw string) string {
@@ -673,15 +689,45 @@ func (c *SubStoreClient) Inspect(ctx context.Context, backend SubStoreBackend, t
 	if rawSrc, ok := rawMap["source"]; ok {
 		var src string
 		if json.Unmarshal(rawSrc, &src) == nil {
-			res.Source = src
+			res.Source = strings.TrimSpace(src)
 		}
 	}
-	if res.Source != "" && res.Source != "local" {
-		kindLabel := "订阅"
-		if targetKind == "file" {
-			kindLabel = "文件"
+	if rawType, ok := rawMap["type"]; ok {
+		var ft string
+		if json.Unmarshal(rawType, &ft) == nil {
+			res.FileType = strings.TrimSpace(ft)
 		}
-		return SubStoreInspectResult{}, fmt.Errorf("拒绝覆盖非本地%s %s（source=%q，仅允许 source=\"local\"）", kindLabel, name, res.Source)
+	}
+	if rawSrcType, ok := rawMap["sourceType"]; ok {
+		var st string
+		if json.Unmarshal(rawSrcType, &st) == nil {
+			res.SourceType = strings.TrimSpace(st)
+		}
+	}
+	if rawContent, ok := rawMap["content"]; ok {
+		var contentStr string
+		if json.Unmarshal(rawContent, &contentStr) == nil {
+			res.ContentBytes = len(contentStr)
+			for _, line := range strings.Split(contentStr, "\n") {
+				if strings.TrimSpace(line) != "" {
+					res.ContentLines++
+				}
+			}
+		}
+	}
+	if targetKind == "file" {
+		if res.FileType == "mihomoConfig" || res.FileType == "mihomoProfile" {
+			if res.SourceType != "local" {
+				return SubStoreInspectResult{}, fmt.Errorf("拒绝写入文件 %s（类型为 %s 且 sourceType=%q，Sub-Store 不会读取 content；请改用单条本地订阅 targetKind: sub，或将文件类型设为普通本地文件）", name, res.FileType, res.SourceType)
+			}
+			res.Source = res.SourceType
+		} else if res.Source != "local" {
+			return SubStoreInspectResult{}, fmt.Errorf("拒绝覆盖非本地文件 %s（source=%q，仅允许 source=\"local\"）", name, res.Source)
+		}
+	} else {
+		if res.Source != "local" {
+			return SubStoreInspectResult{}, fmt.Errorf("拒绝覆盖非本地订阅 %s（source=%q，仅允许 source=\"local\"；请在 Sub-Store 将该单条订阅来源设为「本地」）", name, res.Source)
+		}
 	}
 	if rawProc, ok := rawMap["process"]; ok {
 		var procs []json.RawMessage
@@ -761,11 +807,38 @@ func (c *SubStoreClient) Push(ctx context.Context, backend SubStoreBackend, agg 
 	}
 	defer resp.Body.Close()
 
+	if resp.Request != nil && resp.Request.Method != http.MethodPatch {
+		err = fmt.Errorf("外部 Sub-Store PATCH 被重定向为 %s，未写入内容（请检查 backendUrl 是否存在路径/协议重定向）", resp.Request.Method)
+		if meta != nil {
+			meta.LastError = err.Error()
+		}
+		return false, err
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxMeshStateFileSize))
 	if err != nil {
 		return false, err
 	}
-	if _, err := decodeSubStoreResponse(resp, body, "PATCH"); err != nil {
+	env, err := decodeSubStoreResponse(resp, body, "PATCH")
+	if err != nil {
+		if meta != nil {
+			meta.LastError = err.Error()
+		}
+		return false, err
+	}
+	// Verify Sub-Store actually persisted our exact content in its returned object
+	// (prevents false "synced" reports if a proxy dropped the body or served cached GET JSON).
+	var returnedObj map[string]json.RawMessage
+	if err := json.Unmarshal(env.Data, &returnedObj); err != nil || returnedObj == nil {
+		err = fmt.Errorf("外部 Sub-Store PATCH 响应缺少更新后的对象数据，无法确认写入生效")
+		if meta != nil {
+			meta.LastError = err.Error()
+		}
+		return false, err
+	}
+	var savedContent string
+	rawSaved, hasContent := returnedObj["content"]
+	if !hasContent || json.Unmarshal(rawSaved, &savedContent) != nil || strings.TrimSpace(savedContent) != strings.TrimSpace(string(agg.Content)) {
+		err = fmt.Errorf("外部 Sub-Store PATCH 返回成功但 content 未生效（期望 %d 字节，远端返回 %d 字节），请检查反代是否缓存/改写了 PATCH 请求体", len(agg.Content), len(savedContent))
 		if meta != nil {
 			meta.LastError = err.Error()
 		}

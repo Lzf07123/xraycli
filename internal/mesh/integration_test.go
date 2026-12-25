@@ -817,4 +817,50 @@ func TestSubStoreRecognitionTextPlainJSONWholeFileAndFallback(t *testing.T) {
 	if _, err := client.Inspect(ctx, SubStoreBackend{BackendURL: srv.URL + "/wrong-prefix", Timeout: Duration{5 * time.Second}}, "sub", "x"); err == nil || !strings.Contains(err.Error(), "非 JSON 响应") {
 		t.Fatalf("genuine plain-text 200 response must still fail, got: %v", err)
 	}
+
+	// 5. Strict guards: empty source, mihomoConfig non-local sourceType, PATCH redirect downgrade, and unpersisted PATCH content must ALL fail!
+	guardSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/sec/api/sub/no-source":
+			json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": map[string]any{"name": "no-source", "content": ""}})
+		case r.Method == http.MethodGet && r.URL.Path == "/sec/api/wholeFile/mihomo-col":
+			json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": map[string]any{"name": "mihomo-col", "type": "mihomoConfig", "sourceType": "collection"}})
+		case r.Method == http.MethodGet && r.URL.Path == "/sec/api/sub/stale-patch":
+			json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": map[string]any{"name": "stale-patch", "source": "local", "content": ""}})
+		case r.Method == http.MethodPatch && r.URL.Path == "/sec/api/sub/stale-patch":
+			// Simulate proxy/server returning 200 success WITHOUT actually saving content!
+			json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": map[string]any{"name": "stale-patch", "source": "local", "content": ""}})
+		case r.Method == http.MethodGet && r.URL.Path == "/sec/api/sub/redirect-patch":
+			json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": map[string]any{"name": "redirect-patch", "source": "local", "content": ""}})
+		case r.Method == http.MethodPatch && r.URL.Path == "/sec/api/sub/redirect-patch":
+			http.Redirect(w, r, "/sec/api/sub/redirect-patch", http.StatusFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			json.NewEncoder(w).Encode(map[string]any{"status": "failed"})
+		}
+	}))
+	defer guardSrv.Close()
+	gb := SubStoreBackend{BackendURL: guardSrv.URL + "/sec", Timeout: Duration{5 * time.Second}}
+
+	if _, err := client.Inspect(ctx, gb, "sub", "no-source"); err == nil || !strings.Contains(err.Error(), `source=""`) {
+		t.Fatalf("empty source subscription must be rejected: %v", err)
+	}
+	if _, err := client.Inspect(ctx, gb, "file", "mihomo-col"); err == nil || !strings.Contains(err.Error(), "mihomoConfig") {
+		t.Fatalf("mihomoConfig non-local file must be rejected: %v", err)
+	}
+	var staleMeta SubPushMeta
+	if pushed, err := client.Push(ctx, gb, AggregatedSubscription{
+		Name: "stale-patch", TargetKind: "sub", Format: "uri",
+		Routes: []PublishedRoute{{DisplayName: "r1"}}, Content: []byte("vless://written\n"), SubRevision: "rev-s1",
+	}, &staleMeta, false); err == nil || pushed || staleMeta.LastPushedRev != "" || !strings.Contains(err.Error(), "content 未生效") {
+		t.Fatalf("unpersisted PATCH must fail and never advance LastPushedRev: pushed=%v meta=%+v err=%v", pushed, staleMeta, err)
+	}
+	var redirMeta SubPushMeta
+	if pushed, err := client.Push(ctx, gb, AggregatedSubscription{
+		Name: "redirect-patch", TargetKind: "sub", Format: "uri",
+		Routes: []PublishedRoute{{DisplayName: "r1"}}, Content: []byte("vless://written\n"), SubRevision: "rev-r1",
+	}, &redirMeta, false); err == nil || pushed || !strings.Contains(err.Error(), "重定向") {
+		t.Fatalf("redirected PATCH->GET must fail: pushed=%v err=%v", pushed, err)
+	}
 }
