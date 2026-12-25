@@ -285,8 +285,8 @@ func (d deployment) verifyAvailable(version string, n node, failFast, tcp, udp b
 		return nil, err
 	}
 	failed := 0
-	probed := make(map[string]bool)
-	probeErrs := make(map[string]error)
+	var toProbe []upstream
+	seenProbe := make(map[string]bool)
 	for i, result := range results {
 		routes[i].err = result
 		if routes[i].Reason == "entry_unavailable" {
@@ -316,37 +316,55 @@ func (d deployment) verifyAvailable(version string, n node, failFast, tcp, udp b
 			} else if errors.Is(result, context.DeadlineExceeded) {
 				routes[i].Reason = "timeout"
 			}
-			if !errors.Is(result, errTargetCertificate) && isUp && up.isProxy() && d.checkUpstream != nil {
-				if !probed[up.Name] {
-					probeCtx, stop := context.WithTimeout(withProbeTarget(context.Background(), n.SNI), 5*time.Second)
-					probeErrs[up.Name] = d.checkUpstream(probeCtx, up)
-					stop()
-					probed[up.Name] = true
-				}
-				switch pErr := probeErrs[up.Name]; {
-				case pErr == nil:
-					routes[i].Upstream = "pass"
-					if up.TLS && routes[i].Protocol != hy2 {
-						routes[i].Trust = "pass"
-					}
-				case errors.Is(pErr, errProxyAuth):
-					routes[i].Upstream = "auth_failed"
-					if up.TLS && routes[i].Protocol != hy2 {
-						routes[i].Trust = "pass"
-					}
-				case errors.Is(pErr, errProxyRefused):
-					routes[i].Upstream = "refused"
-					if up.TLS && routes[i].Protocol != hy2 {
-						routes[i].Trust = "pass"
-					}
-				case errors.Is(pErr, errProxyTLS):
-					routes[i].Trust = "fail"
-					routes[i].Upstream = "unreachable"
-				default:
-					routes[i].Upstream = "unreachable"
-				}
+			if !errors.Is(result, errTargetCertificate) && isUp && up.isProxy() && d.checkUpstream != nil && !seenProbe[up.Name] {
+				seenProbe[up.Name] = true
+				toProbe = append(toProbe, up)
 			}
 			failed++
+		}
+	}
+	if len(toProbe) > 0 {
+		probeBatchCtx, stopBatch := context.WithTimeout(withProbeTarget(context.Background(), n.SNI), 15*time.Second)
+		probeResults, _ := runChecks(probeBatchCtx, len(toProbe), 4, false, func(ctx context.Context, idx int) error {
+			attempt, stop := context.WithTimeout(ctx, 5*time.Second)
+			defer stop()
+			return d.checkUpstream(attempt, toProbe[idx])
+		})
+		stopBatch()
+		probeErrs := make(map[string]error, len(toProbe))
+		for idx, up := range toProbe {
+			probeErrs[up.Name] = probeResults[idx]
+		}
+		for i := range routes {
+			if routes[i].Status != "fail" || errors.Is(routes[i].err, errTargetCertificate) {
+				continue
+			}
+			up, isUp := upstreams[paths[i].name]
+			if !isUp || !up.isProxy() {
+				continue
+			}
+			switch pErr := probeErrs[up.Name]; {
+			case pErr == nil:
+				routes[i].Upstream = "pass"
+				if up.TLS && routes[i].Protocol != hy2 {
+					routes[i].Trust = "pass"
+				}
+			case errors.Is(pErr, errProxyAuth):
+				routes[i].Upstream = "auth_failed"
+				if up.TLS && routes[i].Protocol != hy2 {
+					routes[i].Trust = "pass"
+				}
+			case errors.Is(pErr, errProxyRefused):
+				routes[i].Upstream = "refused"
+				if up.TLS && routes[i].Protocol != hy2 {
+					routes[i].Trust = "pass"
+				}
+			case errors.Is(pErr, errProxyTLS):
+				routes[i].Trust = "fail"
+				routes[i].Upstream = "unreachable"
+			default:
+				routes[i].Upstream = "unreachable"
+			}
 		}
 	}
 	if failed != 0 {

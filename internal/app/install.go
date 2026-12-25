@@ -5,10 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	"xrayctl/internal/core"
@@ -82,6 +84,44 @@ func ensureCore(archive string, source core.Source, beforeInstall func() error) 
 	return restoreLabel(corePath)
 }
 
+type limitedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	orig := len(p)
+	if rem := l.max - l.buf.Len(); rem > 0 {
+		if len(p) > rem {
+			p = p[:rem]
+		}
+		_, _ = l.buf.Write(p)
+	}
+	return orig, nil
+}
+
+func summarizeConfigTestError(output []byte) string {
+	lines := strings.Split(strings.TrimSpace(string(output)), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			continue
+		}
+		if len(line) > 200 {
+			line = line[:200] + "..."
+		}
+		// Never echo lines that look like raw PEM blocks or JSON credential fields.
+		lower := strings.ToLower(line)
+		if strings.Contains(lower, "private") || strings.Contains(lower, "password") ||
+			strings.Contains(lower, `"auth"`) || strings.Contains(lower, `"pass"`) ||
+			strings.Contains(lower, `"id"`) || strings.Contains(lower, "-----begin") {
+			continue
+		}
+		return line
+	}
+	return ""
+}
+
 func verifyConfigs(path string, b bundle) error {
 	for _, c := range []struct {
 		name string
@@ -90,6 +130,9 @@ func verifyConfigs(path string, b bundle) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		cmd := exec.CommandContext(ctx, path, "run", "-test", "-format", "json", "-c", "stdin:")
 		cmd.Stdin = bytes.NewReader(c.data)
+		out := &limitedBuffer{max: 8 << 10}
+		cmd.Stdout = io.Discard
+		cmd.Stderr = out
 		cmd.Dir = filepath.Dir(path)
 		if runtime.GOOS == "linux" {
 			cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
@@ -97,6 +140,9 @@ func verifyConfigs(path string, b bundle) error {
 		err := cmd.Run()
 		cancel()
 		if err != nil {
+			if detail := summarizeConfigTestError(out.buf.Bytes()); detail != "" {
+				return fmt.Errorf("%s配置未通过 xray run -test（%s），%w", c.name, detail, err)
+			}
 			return fmt.Errorf("%s配置未通过 xray run -test，%w", c.name, err)
 		}
 	}

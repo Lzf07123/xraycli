@@ -58,6 +58,28 @@ func (fw firewallCmd) checkRunning() error {
 	return nil
 }
 
+func parseActiveZones(data string, strict bool) ([]string, error) {
+	var zones []string
+	for _, line := range strings.Split(data, "\n") {
+		if strings.TrimSpace(line) == "" || line[0] == ' ' || line[0] == '\t' {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		name := fields[0]
+		if !zoneName.MatchString(name) {
+			if strict {
+				return nil, fmt.Errorf("无法识别 firewalld 区域 %q", line)
+			}
+			continue
+		}
+		zones = append(zones, name)
+	}
+	return zones, nil
+}
+
 func (fw firewallCmd) activeZones() ([]string, error) {
 	if err := fw.checkRunning(); err != nil {
 		return nil, err
@@ -66,18 +88,7 @@ func (fw firewallCmd) activeZones() ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	var zones []string
-	for _, line := range strings.Split(data, "\n") {
-		if strings.TrimSpace(line) == "" || line[0] == ' ' || line[0] == '\t' {
-			continue
-		}
-		name := strings.Fields(line)[0]
-		if !zoneName.MatchString(name) {
-			return nil, fmt.Errorf("无法识别 firewalld 区域 %q", line)
-		}
-		zones = append(zones, name)
-	}
-	return zones, nil
+	return parseActiveZones(data, true)
 }
 
 func (fw firewallCmd) zone(want string) (string, error) {
@@ -139,23 +150,23 @@ type firewallState struct {
 }
 
 // A zone can retain both rules after the last interface leaves it.
-func (fw firewallCmd) inspect(zone string, port int, udp bool) (firewallState, error) {
-	var s firewallState
+func (fw firewallCmd) inspectPort(zone string, port int, udp, zoneActive bool) (firewallState, error) {
+	s := firewallState{zoneActive: zoneActive}
 	var err error
 	s.runtime, err = fw.present(rule{zone, port, false, udp})
 	if err != nil {
 		return s, err
 	}
 	s.permanent, err = fw.present(rule{zone, port, true, udp})
-	if err != nil {
-		return s, err
-	}
+	return s, err
+}
+
+func (fw firewallCmd) inspect(zone string, port int, udp bool) (firewallState, error) {
 	zones, err := fw.activeZones()
 	if err != nil {
-		return s, err
+		return firewallState{}, err
 	}
-	s.zoneActive = slices.Contains(zones, zone)
-	return s, nil
+	return fw.inspectPort(zone, port, udp, slices.Contains(zones, zone))
 }
 
 func (s firewallState) check(zone string) error {

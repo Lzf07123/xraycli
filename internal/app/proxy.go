@@ -39,6 +39,17 @@ var (
 
 var carrierGradeNAT = netip.MustParsePrefix("100.64.0.0/10")
 
+func displayProtocol(proto string, useTLS bool) string {
+	if proto == httpProxy && useTLS {
+		return "https"
+	}
+	return proto
+}
+
+func (up upstream) displayProtocol() string {
+	return displayProtocol(up.protocol(), up.TLS)
+}
+
 func (up upstream) isProxy() bool {
 	p := up.protocol()
 	return p == socks || p == httpProxy
@@ -286,7 +297,7 @@ func probeProxy(ctx context.Context, up upstream) error {
 		_ = conn.SetDeadline(deadline)
 	}
 	if up.protocol() == socks {
-		return probeSocks5(conn, up)
+		return probeSocks5(ctx, conn, up)
 	}
 	if up.TLS {
 		tlsConfig := &tls.Config{ServerName: up.SNI, MinVersion: tls.VersionTLS12}
@@ -305,7 +316,7 @@ func probeProxy(ctx context.Context, up upstream) error {
 	return probeHTTPConnect(ctx, conn, up)
 }
 
-func probeSocks5(conn net.Conn, up upstream) error {
+func probeSocks5(ctx context.Context, conn net.Conn, up upstream) error {
 	method := byte(0x00)
 	if up.User != "" {
 		method = 0x02
@@ -323,23 +334,57 @@ func probeSocks5(conn net.Conn, up upstream) error {
 	if reply[1] != method {
 		return fmt.Errorf("上游 %s %w", up.Name, errProxyAuth)
 	}
-	if method == 0x00 {
-		return nil
+	if method == 0x02 {
+		buf := make([]byte, 0, 3+len(up.User)+len(up.Pass))
+		buf = append(buf, 0x01, byte(len(up.User)))
+		buf = append(buf, up.User...)
+		buf = append(buf, byte(len(up.Pass)))
+		buf = append(buf, up.Pass...)
+		if _, err := conn.Write(buf); err != nil {
+			return fmt.Errorf("上游 %s %w", up.Name, errProxyUnreachable)
+		}
+		var authReply [2]byte
+		if _, err := io.ReadFull(conn, authReply[:]); err != nil {
+			return fmt.Errorf("上游 %s %w", up.Name, errProxyUnreachable)
+		}
+		if authReply[0] != 0x01 || authReply[1] != 0x00 {
+			return fmt.Errorf("上游 %s %w", up.Name, errProxyAuth)
+		}
 	}
-	buf := make([]byte, 0, 3+len(up.User)+len(up.Pass))
-	buf = append(buf, 0x01, byte(len(up.User)))
-	buf = append(buf, up.User...)
-	buf = append(buf, byte(len(up.Pass)))
-	buf = append(buf, up.Pass...)
-	if _, err := conn.Write(buf); err != nil {
+	authority := probeTarget(ctx)
+	host, portStr, err := net.SplitHostPort(authority)
+	if err != nil {
+		host, portStr = authority, "443"
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		port = 443
+	}
+	var req []byte
+	if ip, err := netip.ParseAddr(host); err == nil && ip.Is4() {
+		a := ip.As4()
+		req = []byte{0x05, 0x01, 0x00, 0x01, a[0], a[1], a[2], a[3]}
+	} else {
+		if len(host) == 0 || len(host) > 255 {
+			return fmt.Errorf("上游 %s %w", up.Name, errProxyRefused)
+		}
+		req = make([]byte, 0, 7+len(host))
+		req = append(req, 0x05, 0x01, 0x00, 0x03, byte(len(host)))
+		req = append(req, host...)
+	}
+	req = append(req, byte(port>>8), byte(port))
+	if _, err := conn.Write(req); err != nil {
 		return fmt.Errorf("上游 %s %w", up.Name, errProxyUnreachable)
 	}
-	var authReply [2]byte
-	if _, err := io.ReadFull(conn, authReply[:]); err != nil {
+	var resp [4]byte
+	if _, err := io.ReadFull(conn, resp[:]); err != nil {
 		return fmt.Errorf("上游 %s %w", up.Name, errProxyUnreachable)
 	}
-	if authReply[0] != 0x01 || authReply[1] != 0x00 {
-		return fmt.Errorf("上游 %s %w", up.Name, errProxyAuth)
+	if resp[0] != 0x05 {
+		return fmt.Errorf("上游 %s %w", up.Name, errProxyRefused)
+	}
+	if resp[1] != 0x00 {
+		return fmt.Errorf("上游 %s %w (SOCKS5 0x%02x)", up.Name, errProxyRefused, resp[1])
 	}
 	return nil
 }

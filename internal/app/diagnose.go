@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -93,7 +94,13 @@ func (d deployment) inspectCurrent(path string, full bool) (diagnosis, error) {
 		return r, err
 	}
 	if full {
-		fw, fwErr := d.fw.inspect(s.Zone, s.Port, false)
+		zones, zoneErr := d.fw.activeZones()
+		zoneActive := zoneErr == nil && slices.Contains(zones, s.Zone)
+		var fw firewallState
+		fwErr := zoneErr
+		if fwErr == nil {
+			fw, fwErr = d.fw.inspectPort(s.Zone, s.Port, false, zoneActive)
+		}
 		if fwErr != nil {
 			r.check("firewall", false, "firewalld 查询", "检查 firewall-cmd --state 和区域设置")
 		} else {
@@ -103,7 +110,11 @@ func (d deployment) inspectCurrent(path string, full bool) (diagnosis, error) {
 			fwErr = fw.check(s.Zone)
 		}
 		if s.UDPPort != 0 {
-			udp, udpErr := d.fw.inspect(s.Zone, s.UDPPort, true)
+			var udp firewallState
+			udpErr := zoneErr
+			if udpErr == nil {
+				udp, udpErr = d.fw.inspectPort(s.Zone, s.UDPPort, true, zoneActive)
+			}
 			if udpErr != nil {
 				r.check("hy2_firewall", false, "Hy2 防火墙查询", "检查 firewalld")
 			} else {
@@ -131,6 +142,11 @@ func (d deployment) inspectCurrent(path string, full bool) (diagnosis, error) {
 	if n.Hy2 != nil {
 		expiry, certErr := n.Hy2.checkCertificate()
 		label := fmt.Sprintf("Hy2 证书到期 %s", expiry.UTC().Format(time.RFC3339))
+		if certErr == nil {
+			if warn := hy2CertExpiryWarning(expiry); warn != "" {
+				label += " · " + warn
+			}
+		}
 		r.check("hy2_certificate", certErr == nil, label, "检查证书、私钥、有效期和信任配置")
 		err = errors.Join(err, certErr)
 		if certErr != nil {

@@ -77,6 +77,163 @@ func (d deployment) deploymentZone(want string) (string, error) {
 	return d.fw.zone(want)
 }
 
+func (d deployment) prepareTargetNode(dir string, old selection, prior serviceState, current node, r *request) (node, []string, error) {
+	var empty node
+	n := current
+	var err error
+	if r.rollback {
+		if r.revision == "" {
+			r.revision = old.Previous
+		}
+		if old.Revision == "" || r.revision == "" {
+			return empty, nil, errors.New("没有可回滚的历史修订")
+		}
+		n, err = current.relatedRevision(dir, r.revision)
+		if err != nil {
+			return empty, nil, err
+		}
+		r.target, r.port, r.zone, r.host = n.SNI, n.Port, n.Zone, n.Host
+	}
+	if r.host != "" {
+		n.Host = r.host
+	}
+	if err = n.editTags(r.edit, r.tags); err != nil {
+		return empty, nil, err
+	}
+	n.Host, err = address(n.Host)
+	if err != nil {
+		return empty, nil, err
+	}
+	prune := r.edit == "upstream prune"
+	var removed []string
+	if prune {
+		if err = d.service.checkRunning(prior, old); err != nil {
+			return empty, nil, err
+		}
+		if err = verifyRevision(dir, old.Revision, false); err != nil {
+			return empty, nil, err
+		}
+		removed, err = d.failedUpstreams(old.version(), current)
+		if err != nil {
+			return empty, nil, err
+		}
+		if len(removed) == 0 {
+			return current, nil, nil
+		}
+	}
+	clearUpstreams := r.edit == "upstream clear"
+	if prune || clearUpstreams || r.upstreamName != "" {
+		if prune {
+			n.Upstreams = slices.DeleteFunc(slices.Clone(current.Upstreams), func(up upstream) bool {
+				return slices.Contains(removed, up.Name)
+			})
+		} else if clearUpstreams {
+			n.Upstreams = nil
+		} else {
+			n.Upstreams, err = current.editUpstream(r.edit, r.upstreamName, r.upstreamFile)
+		}
+		if err != nil {
+			return empty, nil, err
+		}
+		n.RetiredDefault = len(n.Upstreams) != 0 && !n.hasUpstream(defaultRoute) &&
+			(current.RetiredDefault || current.hasUpstream(defaultRoute))
+	}
+	if r.noDirect && len(n.Upstreams) == 0 {
+		return empty, nil, errors.New("--no-direct 需要至少一个上游，不能关闭唯一出口")
+	}
+	n.AllowDirect = len(n.Upstreams) > 0 && !r.noDirect && (n.AllowDirect || r.allowDirect)
+	if !r.rollback && !prune {
+		n.useCurrentLinkFormat()
+	}
+	return n, removed, nil
+}
+
+func (d deployment) resolveEndpoint(old selection, prior serviceState, owned int, n *node, r *request) (selection, *sniReport, error) {
+	check := func(ctx context.Context, name string) error {
+		if name == n.Host {
+			return errors.New("目标站点与节点地址相同，请选择独立的回落站点")
+		}
+		return d.probe(ctx, name)
+	}
+	var report *sniReport
+	resolveZone := d.fw.zone
+	if !r.dry && r.edit != "upstream prune" {
+		resolveZone = d.deploymentZone
+	}
+	r.needUDP = !r.rollback && r.port == 0 && (old.Port == 0 || r.rotatePort) && n.hy2UsesSamePort(*r)
+	s, err := choose(r.options, old, owned, func(names []string, exclude string) (string, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if !r.autoSNI {
+			return probe.PickSNI(ctx, names, exclude, check)
+		}
+		best, err := d.recommend(ctx, names, n.Host, exclude)
+		if err != nil {
+			if old.SNI != "" && !r.rotateSNI {
+				return "", fmt.Errorf("保留原 SNI，如需更换请用 --rotate-sni，%w", err)
+			}
+			return "", err
+		}
+		report = summarize(best)
+		return best.Name, nil
+	}, resolveZone)
+	if err != nil {
+		return selection{}, nil, err
+	}
+	n.Port, n.SNI, n.Zone = s.Port, s.SNI, s.Zone
+	if !r.rollback {
+		if err = n.configureHy2(*r); err != nil {
+			return selection{}, nil, err
+		}
+		if err = n.prepareLinks(*r); err != nil {
+			return selection{}, nil, err
+		}
+	}
+	s.UDPPort = n.udpPort()
+	if n.Hy2 != nil {
+		if n.Hy2.Cert != "" || !r.dry {
+			if _, err := n.Hy2.checkCertificate(); err != nil {
+				return selection{}, nil, err
+			}
+		}
+		if s.UDPPort != old.UDPPort || !prior.active || !d.service.ownsUDP(prior.pid, s.UDPPort) {
+			conn, err := net.ListenUDP("udp4", &net.UDPAddr{Port: s.UDPPort})
+			if err != nil {
+				return selection{}, nil, fmt.Errorf("%d/UDP 不可绑定，请用 --hy2-port 选择其他固定端口，%w", s.UDPPort, err)
+			}
+			if err := conn.Close(); err != nil {
+				return selection{}, nil, err
+			}
+		}
+	}
+	if err = n.checkRoutes(); err != nil {
+		return selection{}, nil, err
+	}
+	if r.rollback && n.id() != r.revision {
+		return selection{}, nil, errors.New("实际选参与目标修订不一致")
+	}
+	return s, report, nil
+}
+
+func (d deployment) preflightUpstreams(n node) error {
+	if len(n.Upstreams) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(withProbeTarget(context.Background(), n.SNI), 15*time.Second)
+	defer cancel()
+	_, err := runChecks(ctx, len(n.Upstreams), 4, true, func(ctx context.Context, i int) error {
+		// The QUIC check runs after installing and validating the core.
+		if n.Upstreams[i].protocol() == hy2 {
+			return nil
+		}
+		return d.checkUpstream(ctx, n.Upstreams[i])
+	})
+	if err != nil {
+		return fmt.Errorf("上游预检失败，%w", err)
+	}
+	return nil
+}
+
 func (d deployment) up(r request) (node, error) {
 	var empty node
 	if err := r.validateHy2(); err != nil {
@@ -112,135 +269,20 @@ func (d deployment) up(r request) (node, error) {
 			return empty, e
 		}
 	}
-	n := current
-	if r.rollback {
-		if r.revision == "" {
-			r.revision = old.Previous
-		}
-		if old.Revision == "" || r.revision == "" {
-			return empty, errors.New("没有可回滚的历史修订")
-		}
-		n, e = current.relatedRevision(dir, r.revision)
-		if e != nil {
-			return empty, e
-		}
-		r.target, r.port, r.zone, r.host = n.SNI, n.Port, n.Zone, n.Host
-	}
-	if r.host != "" {
-		n.Host = r.host
-	}
-	if e = n.editTags(r.edit, r.tags); e != nil {
-		return empty, e
-	}
-	n.Host, e = address(n.Host)
+	n, removed, e := d.prepareTargetNode(dir, old, prior, current, &r)
 	if e != nil {
 		return empty, e
 	}
-	var removed []string
-	if prune {
-		if e = d.service.checkRunning(prior, old); e != nil {
-			return empty, e
-		}
-		if e = verifyRevision(dir, old.Revision, false); e != nil {
-			return empty, e
-		}
-		removed, e = d.failedUpstreams(old.version(), current)
-		if e != nil {
-			return empty, e
-		}
-		if len(removed) == 0 {
-			return current, r.reportPrune(nil, len(current.Upstreams))
-		}
-	}
-	clearUpstreams := r.edit == "upstream clear"
-	if prune || clearUpstreams || r.upstreamName != "" {
-		if prune {
-			n.Upstreams = slices.DeleteFunc(slices.Clone(current.Upstreams), func(up upstream) bool {
-				return slices.Contains(removed, up.Name)
-			})
-		} else if clearUpstreams {
-			n.Upstreams = nil
-		} else {
-			n.Upstreams, e = current.editUpstream(r.edit, r.upstreamName, r.upstreamFile)
-		}
-		if e != nil {
-			return empty, e
-		}
-		n.RetiredDefault = len(n.Upstreams) != 0 && !n.hasUpstream(defaultRoute) &&
-			(current.RetiredDefault || current.hasUpstream(defaultRoute))
-	}
-	if r.noDirect && len(n.Upstreams) == 0 {
-		return empty, errors.New("--no-direct 需要至少一个上游，不能关闭唯一出口")
-	}
-	n.AllowDirect = len(n.Upstreams) > 0 && !r.noDirect && (n.AllowDirect || r.allowDirect)
-	if !r.rollback && !prune {
-		n.useCurrentLinkFormat()
+	if prune && len(removed) == 0 {
+		return current, r.reportPrune(nil, len(current.Upstreams))
 	}
 	owned, runningPID := 0, 0
 	if prior.active && d.service.owns(prior.pid, old.Port) {
 		owned, runningPID = old.Port, prior.pid
 	}
-	check := func(ctx context.Context, name string) error {
-		if name == n.Host {
-			return errors.New("目标站点与节点地址相同，请选择独立的回落站点")
-		}
-		return d.probe(ctx, name)
-	}
-	var report *sniReport
-	resolveZone := d.fw.zone
-	if !r.dry && !prune {
-		resolveZone = d.deploymentZone
-	}
-	s, e := choose(r.options, old, owned, func(names []string, exclude string) (string, error) {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if !r.autoSNI {
-			return probe.PickSNI(ctx, names, exclude, check)
-		}
-		best, err := d.recommend(ctx, names, n.Host, exclude)
-		if err != nil {
-			if old.SNI != "" && !r.rotateSNI {
-				return "", fmt.Errorf("保留原 SNI，如需更换请用 --rotate-sni，%w", err)
-			}
-			return "", err
-		}
-		report = summarize(best)
-		return best.Name, nil
-	}, resolveZone)
+	s, report, e := d.resolveEndpoint(old, prior, owned, &n, &r)
 	if e != nil {
 		return empty, e
-	}
-	n.Port, n.SNI, n.Zone = s.Port, s.SNI, s.Zone
-	if !r.rollback {
-		if e = n.configureHy2(r); e != nil {
-			return empty, e
-		}
-		if e = n.prepareLinks(r); e != nil {
-			return empty, e
-		}
-	}
-	s.UDPPort = n.udpPort()
-	if n.Hy2 != nil {
-		if n.Hy2.Cert != "" || !r.dry {
-			if _, err := n.Hy2.checkCertificate(); err != nil {
-				return empty, err
-			}
-		}
-		if s.UDPPort != old.UDPPort || !prior.active || !d.service.ownsUDP(prior.pid, s.UDPPort) {
-			conn, err := net.ListenUDP("udp4", &net.UDPAddr{Port: s.UDPPort})
-			if err != nil {
-				return empty, fmt.Errorf("%d/UDP 不可绑定，请用 --hy2-port 选择其他固定端口，%w", s.UDPPort, err)
-			}
-			if err := conn.Close(); err != nil {
-				return empty, err
-			}
-		}
-	}
-	if e = n.checkRoutes(); e != nil {
-		return empty, e
-	}
-	if r.rollback && n.id() != r.revision {
-		return empty, errors.New("实际选参与目标修订不一致")
 	}
 	s, changes, e := d.fw.plan(old, s)
 	if e != nil {
@@ -272,19 +314,8 @@ func (d deployment) up(r request) (node, error) {
 	if e != nil {
 		return empty, e
 	}
-	if len(n.Upstreams) != 0 {
-		ctx, cancel := context.WithTimeout(withProbeTarget(context.Background(), n.SNI), 15*time.Second)
-		_, err := runChecks(ctx, len(n.Upstreams), 4, true, func(ctx context.Context, i int) error {
-			// The QUIC check runs after installing and validating the core.
-			if n.Upstreams[i].protocol() == hy2 {
-				return nil
-			}
-			return d.checkUpstream(ctx, n.Upstreams[i])
-		})
-		cancel()
-		if err != nil {
-			return empty, fmt.Errorf("上游预检失败，%w", err)
-		}
+	if e = d.preflightUpstreams(n); e != nil {
+		return empty, e
 	}
 	s.Revision, s.Previous = n.id(), old.Previous
 	// Preserve the original selection format for the legacy core.
@@ -406,7 +437,12 @@ func (d deployment) status(path string, jsonOutput bool, out io.Writer) error {
 		return e
 	}
 	routes := n.routeSummary()
-	fw, e := d.fw.inspect(s.Zone, s.Port, false)
+	zones, e := d.fw.activeZones()
+	if e != nil {
+		return e
+	}
+	zoneActive := slices.Contains(zones, s.Zone)
+	fw, e := d.fw.inspectPort(s.Zone, s.Port, false, zoneActive)
 	if e != nil {
 		return e
 	}
@@ -416,7 +452,7 @@ func (d deployment) status(path string, jsonOutput bool, out io.Writer) error {
 	var udpListening bool
 	if s.UDPPort != 0 {
 		udpListening = state.active && d.service.ownsUDP(state.pid, s.UDPPort)
-		udp, udpErr = d.fw.inspect(s.Zone, s.UDPPort, true)
+		udp, udpErr = d.fw.inspectPort(s.Zone, s.UDPPort, true, zoneActive)
 		if udpErr == nil {
 			udpErr = udp.check(s.Zone)
 		}
@@ -437,8 +473,16 @@ func (d deployment) status(path string, jsonOutput bool, out io.Writer) error {
 			status["links"] = routes.Links
 		}
 		if s.UDPPort != 0 {
-			status["hy2"] = object{"port": s.UDPPort, "listening": udpListening, "runtime": udp.runtime, "permanent": udp.permanent,
+			hy2Status := object{"port": s.UDPPort, "listening": udpListening, "runtime": udp.runtime, "permanent": udp.permanent,
 				"trust": routes.Trust, "pin_sha256": routes.Pin, "expires": routes.Expires, "sni": routes.Hy2SNI}
+			if n.Hy2 != nil {
+				if expiry, certErr := n.Hy2.checkCertificate(); certErr == nil {
+					if warn := hy2CertExpiryWarning(expiry); warn != "" {
+						hy2Status["warning"] = warn
+					}
+				}
+			}
+			status["hy2"] = hy2Status
 		}
 		if routes.DirectDisplayName != "" {
 			status["direct_display_name"] = routes.DirectDisplayName
@@ -456,6 +500,13 @@ func (d deployment) status(path string, jsonOutput bool, out io.Writer) error {
 			s.Zone, yes(fw.zoneActive), yes(fw.runtime), yes(fw.permanent))
 		if e == nil && s.UDPPort != 0 {
 			_, e = fmt.Fprintf(out, "%d/UDP 监听 %s · 运行时 %s · 永久 %s\n", s.UDPPort, yes(udpListening), yes(udp.runtime), yes(udp.permanent))
+			if e == nil && n.Hy2 != nil {
+				if expiry, certErr := n.Hy2.checkCertificate(); certErr == nil {
+					if warn := hy2CertExpiryWarning(expiry); warn != "" {
+						_, e = fmt.Fprintf(out, "提示 · %s\n", warn)
+					}
+				}
+			}
 		}
 		if e == nil && s.version() != core.Version {
 			_, e = fmt.Fprintf(out, "内置核心 %s 可用，先用 plan 预览，再用 up --upgrade-core 迁移\n", core.Version)

@@ -41,6 +41,23 @@ func TestPorts(t *testing.T) {
 	if got, err := PickPort(p-1, p, p-1); err != nil || got != p {
 		t.Fatal("missed the only eligible port", got, err)
 	}
+	// PickPortWithUDP must skip a port whose UDP socket is occupied even when TCP is free.
+	u, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer u.Close()
+	up := u.LocalAddr().(*net.UDPAddr).Port
+	if _, err := PickPortWithUDP(up, up, 0, true); err == nil {
+		t.Fatal("selected UDP-occupied port when needUDP=true")
+	}
+	lo, hi := up, up+1
+	if up == 65535 {
+		lo, hi = up-1, up
+	}
+	if got, err := PickPortWithUDP(lo, hi, 0, true); err != nil || got == up {
+		t.Fatalf("expected PickPortWithUDP to skip UDP-occupied port %d, got %d (%v)", up, got, err)
+	}
 }
 
 func TestCandidates(t *testing.T) {
@@ -100,5 +117,28 @@ func TestHandshake(t *testing.T) {
 		if tc.pass && !expiry.Equal(s.Certificate().NotAfter) {
 			t.Fatal("wrong certificate expiration")
 		}
+	}
+}
+
+func TestRankPrefersHealthyCertMargin(t *testing.T) {
+	now := time.Now()
+	measure := func(_ context.Context, name string) Result {
+		switch name {
+		case "fast-expiring.example":
+			return Result{Name: name, Passed: Samples, Latency: 10 * time.Millisecond, Expiry: now.Add(2 * time.Hour)}
+		case "healthy.example":
+			return Result{Name: name, Passed: Samples, Latency: 25 * time.Millisecond, Expiry: now.Add(60 * 24 * time.Hour)}
+		default:
+			return Result{Name: name, Err: errors.New("fail")}
+		}
+	}
+	results, err := Rank(context.Background(), []string{"fast-expiring.example", "healthy.example"}, measure)
+	if err != nil || results[0].Name != "healthy.example" {
+		t.Fatalf("expected healthy cert candidate first, got %+v (err=%v)", results, err)
+	}
+	// If only a near-expiry candidate passes, Rank must still return it rather than failing.
+	only, err := Rank(context.Background(), []string{"fast-expiring.example"}, measure)
+	if err != nil || only[0].Name != "fast-expiring.example" {
+		t.Fatalf("expected single near-expiry candidate to still qualify, got %+v (err=%v)", only, err)
 	}
 }

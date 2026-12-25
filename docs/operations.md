@@ -32,6 +32,7 @@
 | `uninstall` | 预览卸载范围 |
 | `select` | 部署前独立选参并写入运行时和永久防火墙规则，不启动服务 |
 | `completion bash \| zsh \| fish` | 输出对应 Shell 的自动补齐脚本到标准输出（仅 RPM 安装自动配置到系统目录） |
+| `version [--json]` | 显示 xrayctl 版本与内置 Xray-core 版本 |
 
 **`recover`、`prune`、`upstream prune` 和 `uninstall` 默认预览，添加 `--apply` 才执行。** `up`、`rollback`、`select`、上游增删改清和修改标签需要加 `--dry-run` 才仅预览。
 
@@ -215,7 +216,7 @@ sudo /usr/local/bin/xrayctl export --format json --out ./client.json
 
 提前单独保存并测试应急链接。客户端手动切换后，已有连接可能要重建。直出会改变出口，不能作为中转的自动后备。使用 Hy2 的每一段都需要 UDP 可达。`up --no-hy2` 停用本机 UDP，保留 VLESS 经 Hy2 上游的线路。重新启用会签发新的入口凭据，恢复旧凭据请回滚到对应修订。
 
-默认自签证书有效期一年，`status` 显示指纹和到期时间。通过可信渠道核对指纹。自签 [Hy2 URI](https://v2.hysteria.network/docs/developers/URI-Scheme/) 同时携带 `insecure=1` 和 `pinSHA256`，**仅可交给强制检查该指纹的客户端**。Xray 客户端优先使用 `--format json`，直接固定证书。无法确认第三方格式保留指纹时禁止导出。受信任证书可用 `--hy2-cert` 提供 PEM 链、`--hy2-key` 提供私钥文件（权限 0600），`--hy2-sni` 指定证书匹配的域名，默认使用入口地址。证书和私钥保存到受保护的修订中，更新文件后需重新导入。
+默认自签证书有效期一年，`status` 显示指纹和到期时间，并在到期前 30 天内给出续期提醒（`doctor` 也会同步提示）。通过可信渠道核对指纹。自签 [Hy2 URI](https://v2.hysteria.network/docs/developers/URI-Scheme/) 同时携带 `insecure=1` 和 `pinSHA256`，**仅可交给强制检查该指纹的客户端**。Xray 客户端优先使用 `--format json`，直接固定证书。无法确认第三方格式保留指纹时禁止导出。受信任证书可用 `--hy2-cert` 提供 PEM 链、`--hy2-key` 提供私钥文件（权限 0600，均须为普通文件而非符号链接；使用 Certbot 时请指向实际归档文件或复制为独立文件），`--hy2-sni` 指定证书匹配的域名，默认使用入口地址。证书和私钥保存到受保护的修订中，更新文件后需重新导入。
 
 用 `plan --rotate-hy2-cert` 查看换发自签证书的影响，执行前通知所有引用该入口的客户端与中转服务器，换发后更新指纹并复测。仅换一条 Hy2 密码可用 `up --rotate-hy2-password TW-V`，直出用 `@direct`。修改服务端配置会重启共享进程。
 

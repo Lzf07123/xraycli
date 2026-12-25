@@ -1,13 +1,11 @@
 package app
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
-	"strings"
+	"slices"
 )
 
 // The selection rename (or unlink on uninstall) commits a transaction.
@@ -150,7 +148,12 @@ func (d deployment) verifyBeforeCommit(dir string, next selection) error {
 	if next.Port == 0 { // Uninstall has no destination.
 		return nil
 	}
-	fw, err := d.fw.inspect(next.Zone, next.Port, false)
+	zones, err := d.fw.activeZones()
+	if err != nil {
+		return err
+	}
+	zoneActive := slices.Contains(zones, next.Zone)
+	fw, err := d.fw.inspectPort(next.Zone, next.Port, false, zoneActive)
 	if err != nil {
 		return err
 	}
@@ -158,7 +161,7 @@ func (d deployment) verifyBeforeCommit(dir string, next selection) error {
 		return err
 	}
 	if next.UDPPort != 0 {
-		udp, err := d.fw.inspect(next.Zone, next.UDPPort, true)
+		udp, err := d.fw.inspectPort(next.Zone, next.UDPPort, true, zoneActive)
 		if err != nil {
 			return err
 		}
@@ -190,9 +193,7 @@ func readTransaction(path string) (transaction, error) {
 	if err != nil {
 		return t, err
 	}
-	dec := json.NewDecoder(strings.NewReader(data))
-	dec.DisallowUnknownFields()
-	if dec.Decode(&t) != nil || dec.Decode(new(any)) != io.EOF ||
+	if decodeStrictJSON(data, &t) != nil ||
 		(t.Old == (selection{}) && t.Next == (selection{})) ||
 		(t.Old != (selection{}) && !t.Old.valid()) || (t.Next != (selection{}) && !t.Next.valid()) ||
 		len(t.Attempted) > 8 {

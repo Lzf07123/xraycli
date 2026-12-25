@@ -27,27 +27,27 @@ sudo firewall-cmd --get-active-zones
 
 ## RPM 安装包
 
-从[发布页](https://github.com/Lzf07123/xrayctl/releases)下载与 `uname -m` 对应的 `.rpm` 及同名 `.rpm.sha256` 文件。以下以 `v1.4-build.42` 为例，实际使用时请按附件名替换版本和构建编号。
+从[发布页](https://github.com/Lzf07123/xrayctl/releases)下载与 `uname -m` 对应的 `.rpm` 及同名 `.rpm.sha256` 文件。以下以 `v1.6-build.42` 为例，实际使用时请按附件名替换版本和构建编号。
 
 ```bash
-package="xrayctl-1.4-42.$(uname -m).rpm"
+package="xrayctl-1.6-42.$(uname -m).rpm"
 sha256sum -c "$package.sha256" &&
   sudo dnf install "./$package"
-/usr/local/bin/xrayctl help
+/usr/local/bin/xrayctl version
 ```
 
-RPM 未做 GPG 签名。它将内嵌核心的 CLI 安装到 `/usr/local/bin/xrayctl`（会替换此前手动安装在同一路径的程序），并自动将 Bash、Zsh 和 Fish 补齐脚本安装到 `/usr/share/bash-completion/completions/xrayctl`、`/usr/share/zsh/site-functions/_xrayctl` 和 `/usr/share/fish/vendor_completions.d/xrayctl.fish`（弱依赖 `bash-completion`）。仅通过 RPM 安装时会自动配置系统级命令补齐；单文件程序和完整包不会自动修改系统或用户的 Shell 补齐文件，如需使用可自行通过 `xrayctl completion bash | zsh | fish` 导出。安装包不含启动或卸载脚本。安装后用 `plan` 预览、`up` 部署。移除 RPM 会清理程序和补齐文件，保留已有服务、独立核心和节点状态，如需清理节点请在移除前查看[卸载说明](operations.md#清理与卸载)。
+RPM 未做 GPG 签名。它将内嵌核心的 CLI 安装到 `/usr/local/bin/xrayctl`（会替换此前手动安装在同一路径的程序），并自动将 Bash、Zsh 和 Fish 补齐脚本安装到 `/usr/share/bash-completion/completions/xrayctl`、`/usr/share/zsh/site-functions/_xrayctl` 和 `/usr/share/fish/vendor_completions.d/xrayctl.fish`（弱依赖 `bash-completion`）。仅通过 RPM 安装时会自动配置系统级命令补齐；单文件程序和完整包不会自动修改系统或用户的 Shell 补齐文件，如需使用可自行通过 `xrayctl completion bash | zsh | fish` 导出。普通用户使用 `sudo xrayctl` 时，补齐进程仍以当前非 root 身份运行，可使用静态命令/参数/路径补齐；读取 `/var/lib/xrayctl` 的动态补齐（上游名称、标签、修订号与防火墙区域）需在 root Shell（如 `sudo -i`）下生效。安装包不含启动或卸载脚本。安装后用 `plan` 预览、`up` 部署。移除 RPM 会清理程序和补齐文件，保留已有服务、独立核心和节点状态，如需清理节点请在移除前查看[卸载说明](operations.md#清理与卸载)。
 
 ## 完整包
 
-从[发布页](https://github.com/Lzf07123/xrayctl/releases)下载同一版本的完整包和 `.sha256` 文件。在空目录中校验并解压。以下示例使用 v1.4，其他版本请替换文件名。
+从[发布页](https://github.com/Lzf07123/xrayctl/releases)下载同一版本的完整包和 `.sha256` 文件。在空目录中校验并解压。以下示例使用 v1.6，其他版本请替换文件名。
 
 ```bash
-sha256sum -c xrayctl-rhel-v1.4.tar.gz.sha256 &&
-  tar -xzf xrayctl-rhel-v1.4.tar.gz &&
+sha256sum -c xrayctl-rhel-v1.6.tar.gz.sha256 &&
+  tar -xzf xrayctl-rhel-v1.6.tar.gz &&
   cd xrayctl &&
   sha256sum -c SHA256SUMS &&
-  ./xrayctl help
+  ./xrayctl version
 ```
 
 完整包里的 `./xrayctl` 是按架构选择程序的启动脚本。请保留它和 `bin/` 的相对位置。使用完整包时，将本文及[运维文档](operations.md)里的 `/usr/local/bin/xrayctl` 替换为解压目录下的 `./xrayctl`。源码检出目录只包含启动脚本和核心 ZIP，管理程序需要[自行构建](development.md#构建发布包)。

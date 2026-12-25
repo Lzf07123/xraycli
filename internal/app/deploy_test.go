@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1729,5 +1730,128 @@ func TestHy2TrustAndRecovery(t *testing.T) {
 	report, err := d.inspectCurrent(r.path, false)
 	if err == nil || len(report.Routes) != 2 || report.Routes[0].Status != "pass" || report.Routes[1].Reason != "entry_unavailable" {
 		t.Fatal("single entry failure masked the working path")
+	}
+}
+
+func TestHy2AutoPortSkipsOccupiedUDPAndPruneConsistency(t *testing.T) {
+	// 1. Auto port selection with --hy2 (same mode) skips UDP-occupied ports.
+	d, r, _, _ := setup(t)
+	d.checkUpstream = func(context.Context, upstream) error { return nil }
+	d.prepareVerify = mockVerification(func(context.Context, node) error { return nil })
+	u, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer u.Close()
+	busy := u.LocalAddr().(*net.UDPAddr).Port
+	lo, hi := busy, busy+1
+	if busy == 65535 {
+		lo, hi = busy-1, busy
+	}
+	r.port = 0
+	r.ports = fmt.Sprintf("%d-%d", lo, hi)
+	r.hy2 = true
+	got := deployForTest(t, d, r)
+	if got.Port == busy || got.udpPort() != got.Port {
+		t.Fatalf("expected auto port selection to avoid UDP-occupied port %d, got tcp=%d udp=%d", busy, got.Port, got.udpPort())
+	}
+
+	// 2. With n.Links != nil (Hy2-enabled or formerly enabled), broken VLESS upstream
+	//    is pruned consistently even when d.checkUpstream is nil, while broken Hy2 is kept.
+	dir := filepath.Dir(r.path)
+	deployForTest(t, d, request{options: options{path: r.path}, edit: "upstream add", upstreamName: "V-OK", upstreamFile: writeTestLink(t, dir, "vok.uri", testNode(t))})
+	deployForTest(t, d, request{options: options{path: r.path}, edit: "upstream add", upstreamName: "V-BAD", upstreamFile: writeTestLink(t, dir, "vbad.uri", testNode(t))})
+	hLanding := testNode(t)
+	hLanding.Hy2 = &hy2Listener{Port: tcpPort(t), Fixed: true, SNI: hLanding.Host}
+	if err := hLanding.Hy2.issue(); err != nil {
+		t.Fatal(err)
+	}
+	hUp := upstream{Host: hLanding.Host, Port: hLanding.Hy2.Port, SNI: hLanding.Hy2.SNI, Pin: hLanding.Hy2.Pin, Auth: "hy2-upstream-secret-token-123456"}
+	hFile := filepath.Join(dir, "hbad.uri")
+	if err := save(hFile, []byte(hUp.hy2Link("hy"))); err != nil {
+		t.Fatal(err)
+	}
+	current := deployForTest(t, d, request{options: options{path: r.path}, edit: "upstream add", upstreamName: "H-BAD", upstreamFile: hFile})
+
+	// Fail V-BAD on both VLESS and Hy2 entries; V-OK and H-BAD pass -> V-BAD must be pruned even with nil checkUpstream.
+	dNilProbe := d
+	dNilProbe.checkUpstream = nil
+	dNilProbe.prepareVerify = mockVerification(func(_ context.Context, c node) error {
+		if c.UUID == current.entry("V-BAD").UUID || (c.remote != nil && c.remote.Auth == current.Links["hy2/V-BAD"].Auth) {
+			return errForwarding
+		}
+		return nil
+	})
+	removed, err := dNilProbe.failedUpstreams("test", current)
+	if err != nil || !slices.Equal(removed, []string{"V-BAD"}) {
+		t.Fatalf("expected V-BAD pruned with n.Links != nil, got removed=%v err=%v", removed, err)
+	}
+
+	// Fail H-BAD on both entries -> Hy2 upstream must still be conservatively preserved.
+	dNilProbe.prepareVerify = mockVerification(func(_ context.Context, c node) error {
+		if c.UUID == current.entry("H-BAD").UUID || (c.remote != nil && c.remote.Auth == current.Links["hy2/H-BAD"].Auth) {
+			return errForwarding
+		}
+		return nil
+	})
+	if removed, err := dNilProbe.failedUpstreams("test", current); err == nil || len(removed) != 0 {
+		t.Fatalf("expected Hy2 upstream H-BAD preserved, got removed=%v err=%v", removed, err)
+	}
+}
+
+func TestHardeningAndCertWarnings(t *testing.T) {
+	// 1. Hy2 expiry warning window (< 30d warns; > 30d or expired does not).
+	if w := hy2CertExpiryWarning(time.Now().Add(45 * 24 * time.Hour)); w != "" {
+		t.Fatalf("unexpected warning for 45d cert: %q", w)
+	}
+	if w := hy2CertExpiryWarning(time.Now().Add(10 * 24 * time.Hour)); !strings.Contains(w, "天内到期") {
+		t.Fatalf("expected expiry warning for 10d cert, got %q", w)
+	}
+	if w := hy2CertExpiryWarning(time.Now().Add(-time.Hour)); w != "" {
+		t.Fatalf("expired cert should fail checkCertificate rather than warn: %q", w)
+	}
+
+	// 2. Changing --host on a self-signed Hy2 node surfaces a plan warning.
+	d, r, _, _ := setup(t)
+	d.prepareVerify = mockVerification(func(context.Context, node) error { return nil })
+	r.hy2 = true
+	before := deployForTest(t, d, r)
+	r.host = "203.0.113.99"
+	p := previewForTest(t, d, r, before)
+	if !slices.ContainsFunc(p.Warnings, func(w string) bool { return strings.Contains(w, "--rotate-hy2-cert") }) {
+		t.Fatalf("expected self-signed Hy2 host mismatch warning, got %v", p.Warnings)
+	}
+
+	// 3. Symlink --hy2-cert / --hy2-key emits explicit Certbot symlink guidance.
+	dir := filepath.Dir(r.path)
+	realFile := filepath.Join(dir, "real.pem")
+	if err := os.WriteFile(realFile, []byte("cert"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	symFile := filepath.Join(dir, "live.pem")
+	if err := os.Symlink(realFile, symFile); err != nil {
+		t.Fatal(err)
+	}
+	nCopy := before
+	if err := nCopy.configureHy2(request{hy2: true, hy2Cert: symFile, hy2Key: realFile}); err == nil || !strings.Contains(err.Error(), "符号链接") {
+		t.Fatalf("expected symlink hint for hy2-cert, got %v", err)
+	}
+
+	// 4. checkRoutes rejects proxy upstream targeting local interface IP on entry port.
+	nLoop := testNode(t)
+	nLoop.Host = "node.example.com"
+	nLoop.Upstreams = []upstream{{Name: "self", Host: "127.0.0.1", Port: nLoop.Port, Protocol: socks}}
+	if err := nLoop.checkRoutes(); err == nil {
+		t.Fatal("accepted loopback proxy self-loop")
+	}
+
+	// 5. summarizeConfigTestError preserves diagnostic line while skipping credential lines.
+	sample := []byte("Xray 26.11.9\n\"privateKey\": \"secret\"\nFailed to start: main: failed to load config files: invalid port\n")
+	if got := summarizeConfigTestError(sample); !strings.Contains(got, "invalid port") {
+		t.Fatalf("unexpected config error summary: %q", got)
+	}
+	secretOnly := []byte("-----BEGIN PRIVATE KEY-----\n\"password\": \"topsecret\"\n")
+	if got := summarizeConfigTestError(secretOnly); got != "" {
+		t.Fatalf("config error summary did not suppress secret lines: %q", got)
 	}
 }

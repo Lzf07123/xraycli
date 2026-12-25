@@ -43,17 +43,33 @@ func (s selection) version() string {
 
 const maxStateFileSize = 64 << 10
 
+func readSmallFile(f *os.File) (string, error) {
+	b, err := io.ReadAll(io.LimitReader(f, maxStateFileSize+1))
+	if len(b) > maxStateFileSize {
+		return "", errors.New("文件超过 64 KiB")
+	}
+	return string(b), err
+}
+
 func readSmall(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
-	b, err := io.ReadAll(io.LimitReader(f, maxStateFileSize+1))
-	if len(b) > maxStateFileSize {
-		return "", errors.New("文件超过 64 KiB")
+	return readSmallFile(f)
+}
+
+func decodeStrictJSON(data string, dst any) error {
+	dec := json.NewDecoder(strings.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
 	}
-	return string(b), err
+	if err := dec.Decode(new(any)); err != io.EOF {
+		return errors.New("trailing JSON data")
+	}
+	return nil
 }
 
 func load(path string) (selection, error) {
@@ -65,9 +81,7 @@ func load(path string) (selection, error) {
 	if err != nil {
 		return s, err
 	}
-	dec := json.NewDecoder(strings.NewReader(data))
-	dec.DisallowUnknownFields()
-	if dec.Decode(&s) != nil || dec.Decode(new(any)) != io.EOF || !s.valid() {
+	if decodeStrictJSON(data, &s) != nil || !s.valid() {
 		return selection{}, errors.New("状态文件格式错误或来自其他程序，拒绝覆盖")
 	}
 	return s, nil
@@ -147,7 +161,19 @@ func managedFile(path string) (string, error) {
 	if !info.Mode().IsRegular() {
 		return "", fmt.Errorf("拒绝操作非普通文件 %s", path)
 	}
-	return readSmall(path)
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !os.SameFile(info, opened) || !opened.Mode().IsRegular() {
+		return "", fmt.Errorf("受管文件在读取时发生变化 %s", path)
+	}
+	return readSmallFile(f)
 }
 
 func removeFile(path string) error {

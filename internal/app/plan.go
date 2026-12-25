@@ -118,15 +118,11 @@ func (routes routeSummary) description() string {
 	var lines []string
 	for _, route := range routes.Upstreams {
 		if route.Protocol == socks || route.Protocol == httpProxy {
-			proto := route.Protocol
-			if route.TLS {
-				proto = "https"
-			}
 			udp := "UDP 未验证"
 			if route.UDP == "unsupported" {
 				udp = "不支持 UDP"
 			}
-			lines = append(lines, fmt.Sprintf("出站 · 中转 %s (%s，%s) → %s:%d · 节点名称 %s", route.Name, proto, udp, route.Host, route.Port, route.DisplayName))
+			lines = append(lines, fmt.Sprintf("出站 · 中转 %s (%s，%s) → %s:%d · 节点名称 %s", route.Name, displayProtocol(route.Protocol, route.TLS), udp, route.Host, route.Port, route.DisplayName))
 			continue
 		}
 		lines = append(lines, fmt.Sprintf("出站 · 中转 %s → %s:%d · 节点名称 %s", route.Name, route.Host, route.Port, route.DisplayName))
@@ -199,6 +195,9 @@ func writePlan(out io.Writer, jsonOutput bool, prior serviceState, old selection
 	}
 	for _, up := range next.Upstreams {
 		p.Warnings = append(p.Warnings, up.warnings()...)
+	}
+	if w := next.hy2HostMismatchWarning(); w != "" {
+		p.Warnings = append(p.Warnings, w)
 	}
 	if next.Links != nil || current.Links != nil {
 		p.LinkChanges = changedLinks(current, next)

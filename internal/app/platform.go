@@ -62,14 +62,21 @@ func preparePath(path string, dry bool) error {
 			return err
 		}
 	}
+	stateDir := filepath.Dir(defaultState)
 	for p := abs; ; p = filepath.Dir(p) {
 		info, err := os.Lstat(p)
 		if err != nil {
 			if !errors.Is(err, os.ErrNotExist) || (p != abs && !dry) {
 				return err
 			}
-		} else if !rootOwned(info) || info.Mode().Perm()&0022 != 0 || (p == abs && !info.Mode().IsRegular()) || (p != abs && !info.IsDir()) {
-			return fmt.Errorf("状态路径 %s 必须由 root 所有，不可为符号链接或允许其他用户写入", p)
+		} else {
+			permMask := os.FileMode(0022)
+			if p == stateDir {
+				permMask = 0077
+			}
+			if !rootOwned(info) || info.Mode().Perm()&permMask != 0 || (p == abs && !info.Mode().IsRegular()) || (p != abs && !info.IsDir()) {
+				return fmt.Errorf("状态路径 %s 必须由 root 所有，不可为符号链接或允许其他用户访问", p)
+			}
 		}
 		if p == filepath.Dir(p) {
 			break

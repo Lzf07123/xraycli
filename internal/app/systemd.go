@@ -1,8 +1,10 @@
 package app
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -110,8 +112,35 @@ func ownsUDPSocket(pid, port int) bool {
 	return ownsTransport(pid, port, "udp", "07")
 }
 
+func scanProcNetInodes(r io.Reader, portSuffix, state string, targets map[string]struct{}) {
+	scanner := bufio.NewScanner(r)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if !strings.Contains(line, portSuffix) {
+			continue
+		}
+		f := strings.Fields(line)
+		if len(f) > 9 && f[3] == state && strings.HasSuffix(f[1], portSuffix) {
+			targets["socket:["+f[9]+"]"] = struct{}{}
+		}
+	}
+}
+
 func ownsTransport(pid, port int, protocol, state string) bool {
-	if pid <= 1 {
+	if pid <= 1 || port < 1 || port > 65535 {
+		return false
+	}
+	portSuffix := fmt.Sprintf(":%04X", port)
+	targets := make(map[string]struct{}, 2)
+	for _, file := range []string{"/proc/net/" + protocol, "/proc/net/" + protocol + "6"} {
+		f, err := os.Open(file)
+		if err != nil {
+			continue
+		}
+		scanProcNetInodes(f, portSuffix, state, targets)
+		f.Close()
+	}
+	if len(targets) == 0 {
 		return false
 	}
 	dir := fmt.Sprintf("/proc/%d/fd", pid)
@@ -119,23 +148,12 @@ func ownsTransport(pid, port int, protocol, state string) bool {
 	if err != nil {
 		return false
 	}
-	targets := map[string]bool{}
-	for _, file := range []string{"/proc/net/" + protocol, "/proc/net/" + protocol + "6"} {
-		data, err := os.ReadFile(file)
-		if err != nil {
-			continue
-		}
-		for _, line := range strings.Split(string(data), "\n") {
-			f := strings.Fields(line)
-			if len(f) > 9 && f[3] == state && strings.HasSuffix(f[1], fmt.Sprintf(":%04X", port)) {
-				targets["socket:["+f[9]+"]"] = true
-			}
-		}
-	}
 	for _, entry := range entries {
 		link, err := os.Readlink(filepath.Join(dir, entry.Name()))
-		if err == nil && targets[link] {
-			return true
+		if err == nil {
+			if _, ok := targets[link]; ok {
+				return true
+			}
 		}
 	}
 	return false

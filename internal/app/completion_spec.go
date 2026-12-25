@@ -52,7 +52,7 @@ func sharedSelectFlags(hasAutoSNI bool) []flagSpec {
 	targetEx := []string{"sni-file", "rotate-sni"}
 	if hasAutoSNI {
 		sniFileEx = append(sniFileEx, "sni-dir")
-		targetEx = append(targetEx, "auto-sni")
+		targetEx = append(targetEx, "auto-sni", "sni-dir")
 	}
 	return []flagSpec{
 		{Name: "sni-file", Desc: "授权域名列表文件", Kind: compFile, Exclusive: sniFileEx},
@@ -90,7 +90,7 @@ func deployFlags(includeUpOnly bool) []flagSpec {
 		flagSpec{Name: "allow-direct", Desc: "中转时同时提供本机直出线路", Kind: compBool, Exclusive: []string{"no-direct"}},
 		flagSpec{Name: "no-direct", Desc: "停用本机直出，至少保留一个上游", Kind: compBool, Exclusive: []string{"allow-direct"}},
 		flagSpec{Name: "auto-sni", Desc: "从授权资产优选 SNI 并验证本机连接", Kind: compBool, Exclusive: []string{"target"}},
-		flagSpec{Name: "sni-dir", Desc: "授权资产目录（需配合 --auto-sni）", Kind: compDir, Exclusive: []string{"sni-file"}},
+		flagSpec{Name: "sni-dir", Desc: "授权资产目录（需配合 --auto-sni）", Kind: compDir, Exclusive: []string{"sni-file", "target"}},
 	)
 	if includeUpOnly {
 		flags = append(flags,
@@ -225,6 +225,9 @@ func completionCommands() []cmdSpec {
 			{Name: "bash", Desc: "输出 Bash 自动补齐脚本"},
 			{Name: "zsh", Desc: "输出 Zsh 自动补齐脚本"},
 			{Name: "fish", Desc: "输出 Fish 自动补齐脚本"},
+		}},
+		{Name: "version", Desc: "显示 xrayctl 与内置 Xray-core 版本", Flags: []flagSpec{
+			{Name: "json", Desc: "以 JSON 输出版本信息", Kind: compBool},
 		}},
 		{Name: "help", Desc: "显示命令帮助说明"},
 	}

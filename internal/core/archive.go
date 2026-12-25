@@ -65,15 +65,22 @@ func VerifyExecutable(path, hash string) (os.FileInfo, error) {
 		return nil, err
 	}
 	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !os.SameFile(info, opened) || !validExecutable(opened) {
+		return nil, errInvalidExecutable
+	}
 	h := sha256.New()
 	n, err := io.Copy(h, io.LimitReader(f, maxExecutableSize+1))
 	if err != nil {
 		return nil, err
 	}
-	if n != info.Size() || fmt.Sprintf("%x", h.Sum(nil)) != hash {
+	if n != opened.Size() || fmt.Sprintf("%x", h.Sum(nil)) != hash {
 		return nil, errors.New("独立核心摘要校验失败")
 	}
-	return info, nil
+	return opened, nil
 }
 
 // Unpack verifies both the original ZIP and the extracted executable.

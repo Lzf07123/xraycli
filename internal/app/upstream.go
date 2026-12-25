@@ -239,12 +239,10 @@ func (d deployment) failedUpstreams(version string, n node) ([]string, error) {
 			default:
 				return nil, fmt.Errorf("无法确认代理上游 %s 故障原因，已保留全部线路", up.Name)
 			}
-		} else if n.Links != nil {
+		} else if up.protocol() == hy2 {
 			// A QUIC forwarding error alone cannot distinguish failed
 			// upstream authentication from an unreachable test target.
-			if up.protocol() == hy2 || d.checkUpstream(context.Background(), up) == nil {
-				return nil, fmt.Errorf("无法区分上游 %s 和目标站点故障，已保留全部线路", up.Name)
-			}
+			return nil, fmt.Errorf("无法区分上游 %s 和目标站点故障，已保留全部线路", up.Name)
 		}
 		removed = append(removed, up.Name)
 	}
@@ -297,19 +295,17 @@ func (n node) routeSuffix(name string) string {
 	if n.UUID == "" {
 		return "待生成" // A first-install preview has no identity yet.
 	}
-	const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-	const digits = "0123456789"
-	const alphabet = letters + digits
+	const alphabet = suffixLetters + suffixDigits
 	sum := sha256.Sum256([]byte(n.UUID + "/" + n.routeKey(name)))
 	var suffix [4]byte
 	for i := range suffix {
 		suffix[i] = alphabet[int(sum[i])%len(alphabet)]
 	}
 	// Keep both character classes even when all four picks were alike.
-	if !strings.ContainsAny(string(suffix[:]), digits) {
-		suffix[sum[4]%4] = digits[int(sum[5])%len(digits)]
-	} else if !strings.ContainsAny(string(suffix[:]), letters) {
-		suffix[sum[4]%4] = letters[int(sum[5])%len(letters)]
+	if !strings.ContainsAny(string(suffix[:]), suffixDigits) {
+		suffix[sum[4]%4] = suffixDigits[int(sum[5])%len(suffixDigits)]
+	} else if !strings.ContainsAny(string(suffix[:]), suffixLetters) {
+		suffix[sum[4]%4] = suffixLetters[int(sum[5])%len(suffixLetters)]
 	}
 	return string(suffix[:])
 }
@@ -357,28 +353,52 @@ func (n node) routeDisplayName(name string) string {
 
 // Derive the credential from the route key, never from the client-facing label.
 func (n node) entry(name string) node {
-	n.Tag, n.Tags = n.routeDisplayName(name), ""
-	saved := n.Links[linkKey(vless, name)]
-	n.Links, n.Hy2 = nil, nil
-	name = n.routeKey(name)
-	n.Upstreams = nil
-	n.AllowDirect, n.RetiredDefault = false, false
-	n.RouteLabels, n.InOutLabels, n.DirectUsesTag, n.NameSuffix = false, false, false, false
-	if saved.Auth != "" {
-		n.UUID = saved.Auth
-	} else if name != defaultRoute {
+	entryUUID := n.UUID
+	if saved := n.Links[linkKey(vless, name)]; saved.Auth != "" {
+		entryUUID = saved.Auth
+	} else if key := n.routeKey(name); key != defaultRoute {
 		mac := hmac.New(sha256.New, []byte(n.Private))
-		mac.Write([]byte("xrayctl/entry/" + name))
-		n.UUID = formatUUID(mac.Sum(nil))
+		mac.Write([]byte("xrayctl/entry/" + key))
+		entryUUID = formatUUID(mac.Sum(nil))
 	}
-	return n
+	return node{
+		Host:      n.Host,
+		UUID:      entryUUID,
+		Private:   n.Private,
+		ShortID:   n.ShortID,
+		Port:      n.Port,
+		SNI:       n.SNI,
+		Zone:      n.Zone,
+		Tag:       n.routeDisplayName(name),
+		MLKEMHint: n.MLKEMHint,
+	}
+}
+
+func isSelfAddr(host string) bool {
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	if ip.IsLoopback() {
+		return true
+	}
+	local, err := net.InterfaceAddrs()
+	if err != nil {
+		return false
+	}
+	for _, a := range local {
+		if n, ok := a.(*net.IPNet); ok && n.IP.Equal(net.IP(ip.AsSlice())) {
+			return true
+		}
+	}
+	return false
 }
 
 func (n node) checkRoutes() error {
 	for _, up := range n.Upstreams {
 		switch up.protocol() {
 		case hy2:
-			if n.Hy2 != nil && (up.Host == n.Host && up.Port == n.Hy2.Port || up.Pin != "" && up.Pin == n.Hy2.Pin) {
+			if n.Hy2 != nil && ((up.Host == n.Host || isSelfAddr(up.Host)) && up.Port == n.Hy2.Port || up.Pin != "" && up.Pin == n.Hy2.Pin) {
 				return errors.New("Hy2 上游不能指向当前入口")
 			}
 			for _, link := range n.Links {
@@ -387,15 +407,11 @@ func (n node) checkRoutes() error {
 				}
 			}
 		case socks, httpProxy:
-			loopback := false
-			if ip, err := netip.ParseAddr(up.Host); err == nil && ip.IsLoopback() {
-				loopback = true
-			}
-			if (up.Host == n.Host || loopback) && (up.Port == n.Port || n.Hy2 != nil && up.Port == n.Hy2.Port) {
+			if (up.Host == n.Host || isSelfAddr(up.Host)) && (up.Port == n.Port || n.Hy2 != nil && up.Port == n.Hy2.Port) {
 				return errors.New("代理上游不能指向当前入口")
 			}
 		default:
-			if up.Host == n.Host && up.Port == n.Port || up.UUID == n.UUID {
+			if (up.Host == n.Host || isSelfAddr(up.Host)) && up.Port == n.Port || up.UUID == n.UUID {
 				return errors.New("上游不能指向当前入口")
 			}
 		}

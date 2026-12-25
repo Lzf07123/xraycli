@@ -41,6 +41,12 @@ func PortRange(s string) (int, int, error) {
 
 // PickPort briefly binds local TCP ports without connecting to a remote host.
 func PickPort(lo, hi, exclude int) (int, error) {
+	return PickPortWithUDP(lo, hi, exclude, false)
+}
+
+// PickPortWithUDP briefly binds local TCP (and optionally UDP) ports without
+// connecting to a remote host.
+func PickPortWithUDP(lo, hi, exclude int, needUDP bool) (int, error) {
 	// Draw without replacement. Only remember slots swapped with the tail
 	// as we go, so the first try costs the same for any range.
 	swaps := make(map[int]int)
@@ -75,9 +81,22 @@ func PickPort(lo, hi, exclude int) (int, error) {
 		if err = ln.Close(); err != nil {
 			return 0, err
 		}
+		if needUDP {
+			conn, err := net.ListenUDP("udp4", &net.UDPAddr{Port: p})
+			if err != nil {
+				last = err
+				continue
+			}
+			if err = conn.Close(); err != nil {
+				return 0, err
+			}
+		}
 		return p, nil
 	}
 	if last != nil {
+		if needUDP {
+			return 0, fmt.Errorf("无可同时绑定 TCP 和 UDP 的端口，最近一次错误为 %w", last)
+		}
 		return 0, fmt.Errorf("无可绑定的 TCP 端口，最近一次错误为 %w", last)
 	}
 	return 0, errors.New("范围内没有不同的备选端口")

@@ -27,17 +27,22 @@ jobs:
           unzip -p bin/Xray-linux-64.zip xray > "$RUNNER_TEMP/xray"
           chmod 755 "$RUNNER_TEMP/xray"
           XRAY_TEST_EXE="$RUNNER_TEMP/xray" XRAY_ARCHIVES="$PWD/bin" go test -race -count=1 -cover ./...
-      - name: Install RPM packaging tools
+          XRAY_ARCHIVES="$PWD/bin" go test -tags externalcore -count=1 ./...
+      - name: Install RPM packaging and shell check tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends rpm rpm2cpio cpio
+          sudo apt-get install -y --no-install-recommends rpm rpm2cpio cpio zsh fish
       - name: Build and verify both architectures and RPMs
         run: |
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" bash scripts/release.sh --rpm
           cd dist
           sha256sum -c *.sha256
+          ./xrayctl-linux-amd64 version
+          ./xrayctl-linux-amd64 version --json
           ./xrayctl-linux-amd64 help
           ./xrayctl-linux-amd64 completion bash | bash -n
+          ./xrayctl-linux-amd64 completion zsh | zsh -n
+          ./xrayctl-linux-amd64 completion fish | fish -n
           ./xrayctl-linux-amd64 __complete -- up -- | grep -q '^--host'
           test -x xrayctl-linux-arm64
           tar -xzf xrayctl-rhel-*.tar.gz

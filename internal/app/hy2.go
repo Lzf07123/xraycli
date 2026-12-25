@@ -10,9 +10,11 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"net"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -21,8 +23,9 @@ import (
 )
 
 const (
-	vless = "vless"
-	hy2   = "hy2"
+	vless             = "vless"
+	hy2               = "hy2"
+	hy2CertWarnWindow = 30 * 24 * time.Hour
 )
 
 type hy2Listener struct {
@@ -65,6 +68,19 @@ func (r request) validateHy2() error {
 	return nil
 }
 
+func (n node) hy2UsesSamePort(r request) bool {
+	if r.noHy2 {
+		return false
+	}
+	if r.hy2Port != "" {
+		return r.hy2Port == "same"
+	}
+	if n.Hy2 != nil {
+		return !n.Hy2.Fixed
+	}
+	return r.hy2
+}
+
 func (n *node) configureHy2(r request) error {
 	if r.noHy2 {
 		n.Hy2 = nil
@@ -91,9 +107,15 @@ func (n *node) configureHy2(r request) error {
 	}
 	switch {
 	case r.hy2Cert != "":
+		if info, statErr := os.Lstat(r.hy2Cert); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
+			return errors.New("Hy2 证书链不支持符号链接（如 Certbot live 目录），请指向实际证书文件或复制为独立文件")
+		}
 		cert, err := managedFile(r.hy2Cert)
 		if err != nil || strings.TrimSpace(cert) == "" {
 			return errors.New("无法读取 Hy2 证书链")
+		}
+		if info, statErr := os.Lstat(r.hy2Key); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
+			return errors.New("Hy2 私钥不支持符号链接（如 Certbot live 目录），请指向仅所有者可访问的独立普通文件")
 		}
 		key, err := readUpstream(r.hy2Key)
 		if err != nil {
@@ -181,6 +203,28 @@ func (h *hy2Listener) checkCertificate() (time.Time, error) {
 		return leaf.NotAfter, errors.New("请检查 Hy2 证书有效期、名称和信任链")
 	}
 	return leaf.NotAfter, nil
+}
+
+func hy2CertExpiryWarning(expiry time.Time) string {
+	if expiry.IsZero() {
+		return ""
+	}
+	remaining := time.Until(expiry)
+	if remaining <= 0 || remaining > hy2CertWarnWindow {
+		return ""
+	}
+	days := int(math.Ceil(remaining.Hours() / 24))
+	if days < 1 {
+		days = 1
+	}
+	return fmt.Sprintf("Hy2 证书将在 %d 天内到期，请提前轮换或续期", days)
+}
+
+func (n node) hy2HostMismatchWarning() string {
+	if n.Hy2 == nil || n.Hy2.Pin == "" || n.Hy2.SNI == "" || n.Hy2.SNI == n.Host {
+		return ""
+	}
+	return fmt.Sprintf("Hy2 自签证书仍绑定旧地址 %s，若需随新地址更新请配合 --rotate-hy2-cert", n.Hy2.SNI)
 }
 
 func parseHy2(u *url.URL, host string, port int) (upstream, error) {

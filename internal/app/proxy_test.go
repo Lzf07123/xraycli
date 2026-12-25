@@ -314,11 +314,15 @@ func TestProxyRenderAndXrayValidation(t *testing.T) {
 	}
 }
 
-func startMockSocks5(t *testing.T, wantUser, wantPass string, allowForward bool, rejectGreeting bool) (int, func()) {
+func startMockSocks5(t *testing.T, wantUser, wantPass string, allowForward bool, rejectGreeting bool, connectReply ...byte) (int, func()) {
 	t.Helper()
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
+	}
+	replyCode := byte(0x00)
+	if len(connectReply) > 0 {
+		replyCode = connectReply[0]
 	}
 	go func() {
 		for {
@@ -374,10 +378,7 @@ func startMockSocks5(t *testing.T, wantUser, wantPass string, allowForward bool,
 					}
 					_, _ = conn.Write([]byte{0x01, 0x00})
 				}
-				if !allowForward {
-					return
-				}
-				// Read SOCKS5 CONNECT request and forward TCP stream.
+				// Read SOCKS5 CONNECT request.
 				var req [4]byte
 				if _, err := io.ReadFull(conn, req[:]); err != nil || req[0] != 0x05 || req[1] != 0x01 {
 					return
@@ -406,6 +407,14 @@ func startMockSocks5(t *testing.T, wantUser, wantPass string, allowForward bool,
 				}
 				var portBuf [2]byte
 				if _, err := io.ReadFull(conn, portBuf[:]); err != nil {
+					return
+				}
+				if replyCode != 0x00 {
+					_, _ = conn.Write([]byte{0x05, replyCode, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+					return
+				}
+				if !allowForward {
+					_, _ = conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0})
 					return
 				}
 				targetAddr := net.JoinHostPort(host, fmt.Sprintf("%d", binary.BigEndian.Uint16(portBuf[:])))
@@ -520,6 +529,8 @@ func TestProbeProxy(t *testing.T) {
 	defer stopAuth()
 	badProtoPort, stopBadProto := startMockSocks5(t, "", "", false, true)
 	defer stopBadProto()
+	refusedPort, stopRefused := startMockSocks5(t, "", "", false, false, 0x02)
+	defer stopRefused()
 	closedPort := tcpPort(t)
 
 	if err := probeProxy(ctx, upstream{Name: "s0", Host: "127.0.0.1", Port: noAuthPort, Protocol: socks}); err != nil {
@@ -537,6 +548,7 @@ func TestProbeProxy(t *testing.T) {
 		{"socks missing auth", upstream{Name: "s", Host: "127.0.0.1", Port: authPort, Protocol: socks}, errProxyAuth},
 		{"socks unexpected auth", upstream{Name: "s", Host: "127.0.0.1", Port: noAuthPort, Protocol: socks, User: "u1", Pass: "secretP1"}, errProxyAuth},
 		{"socks bad protocol", upstream{Name: "s", Host: "127.0.0.1", Port: badProtoPort, Protocol: socks}, errProxyRefused},
+		{"socks connect refused", upstream{Name: "s", Host: "127.0.0.1", Port: refusedPort, Protocol: socks}, errProxyRefused},
 		{"socks unreachable", upstream{Name: "s", Host: "127.0.0.1", Port: closedPort, Protocol: socks}, errProxyUnreachable},
 	} {
 		err := probeProxy(ctx, tc.up)
@@ -869,6 +881,29 @@ func TestProxyDiagnosticsAndPruneClassification(t *testing.T) {
 	d.checkUpstream = func(context.Context, upstream) error { return nil }
 	if removed, err := d.failedUpstreams("test", current); err == nil || len(removed) != 0 || !strings.Contains(err.Error(), "无法区分") {
 		t.Fatalf("nil probe error did not abort prune conservatively: removed=%v err=%v", removed, err)
+	}
+
+	// 4. Parallel diagnosis probes: 4 failed proxy upstreams taking 120ms each should complete in parallel.
+	d.prepareVerify = mockVerification(func(_ context.Context, entry node) error {
+		if entry.UUID == current.entry("A-OK").UUID {
+			return nil
+		}
+		return errForwarding
+	})
+	d.checkUpstream = func(ctx context.Context, _ upstream) error {
+		select {
+		case <-time.After(120 * time.Millisecond):
+			return errProxyUnreachable
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	start := time.Now()
+	if _, err := d.inspectCurrent(r.path, false); err == nil {
+		t.Fatal("expected partial failure")
+	}
+	if elapsed := time.Since(start); elapsed >= 400*time.Millisecond {
+		t.Fatalf("expected parallel proxy diagnostics (<400ms), took %v", elapsed)
 	}
 }
 

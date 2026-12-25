@@ -49,11 +49,7 @@ func showInventory(path, action string, jsonOutput bool, out io.Writer) error {
 		}
 		for _, up := range routes.Upstreams {
 			if up.Protocol == socks || up.Protocol == httpProxy {
-				proto := up.Protocol
-				if up.TLS {
-					proto = "https"
-				}
-				fmt.Fprintf(&text, "%s · %s:%d · %s · 认证 %s · UDP %s · %s\n", up.Name, up.Host, up.Port, proto, up.Auth, up.UDP, up.DisplayName)
+				fmt.Fprintf(&text, "%s · %s:%d · %s · 认证 %s · UDP %s · %s\n", up.Name, up.Host, up.Port, displayProtocol(up.Protocol, up.TLS), up.Auth, up.UDP, up.DisplayName)
 				continue
 			}
 			fmt.Fprintf(&text, "%s · %s:%d · %s · %s\n", up.Name, up.Host, up.Port, up.Protocol, up.DisplayName)

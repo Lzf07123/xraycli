@@ -21,7 +21,7 @@ go vet ./...
 | --- | --- |
 | [main.go](../main.go) 和 `core_*.go` | 进程入口、架构选择、内嵌或外置核心来源，以及成品检查 |
 | [internal/app/cli.go](../internal/app/cli.go) | 子命令、默认值、参数解析、终端提示和命令分发 |
-| [internal/app/completion.go](../internal/app/completion.go) 和 [completion_spec.go](../internal/app/completion_spec.go) | Shell 自动补齐命令树、动态只读补齐引擎及 Bash/Zsh/Fish 适配器脚本 |
+| [internal/app/completion.go](../internal/app/completion.go)、[completion_spec.go](../internal/app/completion_spec.go) 和 [completion_scripts.go](../internal/app/completion_scripts.go) | Shell 自动补齐命令树、动态只读补齐引擎及 Bash/Zsh/Fish 适配器脚本 |
 | [internal/app/deploy.go](../internal/app/deploy.go) | 部署、回滚、状态检查和凭据导出 |
 | [internal/app/upstream.go](../internal/app/upstream.go) 和 [inventory.go](../internal/app/inventory.go) | 上游导入与单条变更、线路和标签查询、修订历史 |
 | [internal/app/plan.go](../internal/app/plan.go) | 部署与回滚的文本和 JSON 预览，按公开字段构造输出 |
@@ -36,7 +36,7 @@ go vet ./...
 | [internal/probe/](../internal/probe/) | 域名列表、DNS、TLS、HTTP/2 和本机端口检查 |
 | [bin/](../bin/) | 经固定摘要验证的两份官方 ZIP。完整包在这里额外放置外置核心版 CLI |
 | [scripts/release.sh](../scripts/release.sh)、[xrayctl.spec](../scripts/xrayctl.spec) 和 [SHA256SUMS](../SHA256SUMS) | 发布输入清单、交叉编译、打包、解压复核 |
-| `releases/` 与 `dist/` | 仓库保留的旧版归档与本机构建输出。新产物只写入 Git 忽略的 `dist/` |
+| `dist/` | 本机构建与打包输出目录（已被 Git 忽略）；历史与正式发布物统一托管在 GitHub Releases |
 
 测试与实现放在同一个包内。新增子命令时同时维护帮助和[命令速查](operations.md#命令速查)。更改服务单元、配置渲染或修订数据结构时，先检查已有节点的文件比对与恢复兼容性。
 

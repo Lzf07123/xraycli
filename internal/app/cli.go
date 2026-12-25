@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -19,7 +20,18 @@ import (
 	"xrayctl/internal/probe"
 )
 
-const help = "xrayctl v1.6 · RHEL 系 VLESS + REALITY + Vision 与可选 Hysteria2\n" +
+const cliVersion = "v1.6"
+
+func writeVersion(out io.Writer, jsonOutput bool) error {
+	if jsonOutput {
+		_, err := out.Write(asJSON(object{"version": cliVersion, "core_version": core.Version}))
+		return err
+	}
+	_, err := fmt.Fprintf(out, "xrayctl %s (Xray-core %s)\n", cliVersion, core.Version)
+	return err
+}
+
+const help = "xrayctl " + cliVersion + " · RHEL 系 VLESS + REALITY + Vision 与可选 Hysteria2\n" +
 	"  up --host 节点地址 --sni-file domains.txt     按需启动 firewalld，部署节点并生成链接\n" +
 	"  up --host 节点地址 --auto-sni                 从授权资产优选，提交前验证本机 REALITY 连接\n" +
 	"  up --tag 标签                                 追加入口标签，直出时出口沿用该标签，传空字符串清空\n" +
@@ -46,6 +58,7 @@ const help = "xrayctl v1.6 · RHEL 系 VLESS + REALITY + Vision 与可选 Hyster
 	"  prune [--apply]                                预览或清理非当前、非上一修订\n" +
 	"  select                                         仅选参并放行端口，部署前使用\n" +
 	"  completion bash | zsh | fish                   输出自动补齐脚本（RPM 安装已自动配置）\n" +
+	"  version [--json]                               显示 xrayctl 版本与内置 Xray-core 版本\n" +
 	"每个命令可加 -h 查看参数。首次部署可用 --target 域名替代 --sni-file。"
 
 func (r *request) setTag(tag string) error {
@@ -229,6 +242,8 @@ func buildCommandFlagSet(action string, opts *cliOptions) (*flag.FlagSet, bool) 
 		})
 		fs.StringVar(&opts.format, "format", "uri", "uri 或 stash（带握手提示的链接）、shadowrocket（原始链接）、substore（共用 JSON 源）、substore-jsonl（每条线路两行）、universal（Sub-Store 每条线路一行）、universal-script（配套脚本，仅需配置一次）、json（Xray 客户端）")
 		fs.StringVar(&opts.out, "out", "", "保存至新文件，默认输出至终端")
+	case "version":
+		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出 CLI 与内置核心版本")
 	default:
 		return nil, false
 	}
@@ -256,6 +271,9 @@ func Run(args []string, source core.Source) error {
 		return nil
 	}
 	action := args[0]
+	if action == "--version" || action == "-version" {
+		return writeVersion(os.Stdout, false)
+	}
 	if action == "completion" {
 		return runCompletion(args[1:], os.Stdout)
 	}
@@ -299,6 +317,9 @@ func Run(args []string, source core.Source) error {
 	if fs.NArg() != 0 || r.path == "" {
 		return errors.New("参数无效，请使用子命令 -h 查看说明")
 	}
+	if action == "version" {
+		return writeVersion(os.Stdout, jsonOutput)
+	}
 	if err := r.validateHy2(); err != nil {
 		return err
 	}
@@ -319,7 +340,7 @@ func Run(args []string, source core.Source) error {
 	}
 	if action == "export" && strings.EqualFold(format, "universal-script") {
 		if route != "" || protocol == hy2 {
-			return errors.New("universal-script 是所有线路共用的脚本，不能指定 --direct 或 --upstream")
+			return errors.New("universal-script 是所有线路共用的脚本，不能指定 --direct、--upstream 或 --protocol hy2")
 		}
 		return writeExport(out, []byte(universalScript))
 	}
@@ -453,6 +474,9 @@ func Run(args []string, source core.Source) error {
 		for _, warning := range up.warnings() {
 			fmt.Println("提示 · " + warning)
 		}
+	}
+	if warn := n.hy2HostMismatchWarning(); warn != "" {
+		fmt.Println("提示 · " + warn)
 	}
 	if len(n.Upstreams) != 0 || n.Hy2 != nil {
 		fmt.Println("已逐条验证本机转发，未核对出口 IP")

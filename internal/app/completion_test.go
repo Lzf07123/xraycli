@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,10 +21,15 @@ func TestCompletionSpecMatchesFlagSets(t *testing.T) {
 	}
 	checkLeaf := func(action string, spec cmdSpec, fs *flag.FlagSet) {
 		t.Helper()
-		actual := make(map[string]bool)
+		type flagInfo struct {
+			isBool      bool
+			defaultTrue bool
+		}
+		actual := make(map[string]flagInfo)
 		fs.VisitAll(func(f *flag.Flag) {
 			bf, ok := f.Value.(boolFlag)
-			actual[f.Name] = ok && bf.IsBoolFlag()
+			isBool := ok && bf.IsBoolFlag()
+			actual[f.Name] = flagInfo{isBool: isBool, defaultTrue: isBool && f.DefValue == "true"}
 		})
 		declared := make(map[string]flagSpec, len(spec.Flags))
 		for _, f := range spec.Flags {
@@ -31,12 +37,15 @@ func TestCompletionSpecMatchesFlagSets(t *testing.T) {
 				t.Fatalf("%s: duplicate flag spec %q", action, f.Name)
 			}
 			declared[f.Name] = f
-			isBool, exists := actual[f.Name]
+			info, exists := actual[f.Name]
 			if !exists {
 				t.Fatalf("%s: completion spec declares unknown flag --%s", action, f.Name)
 			}
-			if (f.Kind == compBool) != isBool {
-				t.Fatalf("%s: flag --%s bool mismatch: spec=%v actual=%v", action, f.Name, f.Kind == compBool, isBool)
+			if (f.Kind == compBool) != info.isBool {
+				t.Fatalf("%s: flag --%s bool mismatch: spec=%v actual=%v", action, f.Name, f.Kind == compBool, info.isBool)
+			}
+			if f.DefaultTrue != info.defaultTrue {
+				t.Fatalf("%s: flag --%s DefaultTrue mismatch: spec=%v actual=%v", action, f.Name, f.DefaultTrue, info.defaultTrue)
 			}
 		}
 		for name := range actual {
@@ -678,5 +687,82 @@ printf 'CASE6:%s\n' "${COMPREPLY[*]}"
 	}
 	if !strings.Contains(got, "CASE6:subdir core.zip\n") {
 		t.Fatalf("unexpected CASE6 output:\n%s", got)
+	}
+}
+
+func TestCompletionEdgeCases(t *testing.T) {
+	// --target and --sni-dir must mutually exclude each other.
+	items, _ := completeWithEnv([]string{"--", "up", "--target", "one.test", "--"}, completionEnv{})
+	if slices.Contains(itemValues(items), "--sni-dir") {
+		t.Fatalf("--target should exclude --sni-dir, got %v", itemValues(items))
+	}
+	items, _ = completeWithEnv([]string{"--", "up", "--sni-dir", "/etc/xrayctl/sni.d", "--"}, completionEnv{})
+	if slices.Contains(itemValues(items), "--target") {
+		t.Fatalf("--sni-dir should exclude --target, got %v", itemValues(items))
+	}
+
+	// completeLocalPaths should expand ~/ when completing --flag=~/...
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if err := os.WriteFile(filepath.Join(home, "domains.txt"), []byte("one.test\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	items, dirMask := completeWithEnv([]string{"--", "up", "--sni-file=~"}, completionEnv{})
+	if got := itemValues(items); !slices.Equal(got, []string{"--sni-file=~/"}) || dirMask&compDirNoSpace == 0 {
+		t.Fatalf("~ completion got %v (dir=%d)", got, dirMask)
+	}
+	items, _ = completeWithEnv([]string{"--", "up", "--sni-file=~/dom"}, completionEnv{})
+	if got := itemValues(items); !slices.Equal(got, []string{"--sni-file=~/domains.txt"}) {
+		t.Fatalf("~/ path completion got %v", got)
+	}
+
+	// revisionItems must retain current and previous revisions even past maxCompletionRevisions.
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "selection.json")
+	revsDir := filepath.Join(dir, "revisions")
+	if err := os.MkdirAll(revsDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	curr := testNode(t)
+	prev := curr
+	prev.Port = curr.Port + 1
+	// Ensure dummy revision directories sort before curr and prev (starting with "0000...").
+	for i := range maxCompletionRevisions + 5 {
+		dummyID := fmt.Sprintf("%064x", i+1)
+		if err := os.MkdirAll(filepath.Join(revsDir, dummyID), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, n := range []node{prev, curr} {
+		b, err := n.render()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := storeNode(dir, n, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sel := selection{Schema: schema, Port: curr.Port, SNI: curr.SNI, Target: curr.SNI + ":443", Zone: curr.Zone, Revision: curr.id(), Previous: prev.id()}
+	if err := save(statePath, asJSON(sel)); err != nil {
+		t.Fatal(err)
+	}
+	env := completionEnv{statePath: statePath, checkRoot: false}
+	items, _ = completeWithEnv([]string{"--", "rollback", "--revision", ""}, env)
+	got := itemValues(items)
+	if !slices.Contains(got, prev.id()) || !slices.Contains(got, curr.id()) {
+		t.Fatalf("revisionItems dropped previous/current past cap: got %v", got)
+	}
+	if got[0] != prev.id() {
+		t.Fatalf("expected previous revision first, got %v", got)
+	}
+
+	// Version command outputs consistent text and JSON without requiring root.
+	var verBuf bytes.Buffer
+	if err := writeVersion(&verBuf, false); err != nil || !strings.Contains(verBuf.String(), "xrayctl "+cliVersion) {
+		t.Fatalf("unexpected text version: %q (%v)", verBuf.String(), err)
+	}
+	verBuf.Reset()
+	if err := writeVersion(&verBuf, true); err != nil || !strings.Contains(verBuf.String(), `"`+cliVersion+`"`) || !strings.Contains(verBuf.String(), `"core_version"`) {
+		t.Fatalf("unexpected json version: %q (%v)", verBuf.String(), err)
 	}
 }

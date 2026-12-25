@@ -15,7 +15,7 @@ fi
 source_list() { grep -vE ' \*bin/xrayctl-linux-(amd64|arm64)$' "$1"; }
 sha256sum -b "${manifest[@]}" | diff -u <(source_list SHA256SUMS) -
 XRAY_ARCHIVES="$PWD/bin" go test -count=1 -run '^TestPinnedAssets$' ./internal/core
-version=$(go run . help | awk 'NR==1 {print $2}')
+version=$(go run . version | awk 'NR==1 {print $2}')
 [[ "$version" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || exit 1
 if [[ ${GITHUB_REF_TYPE:-} == tag && $version != "$GITHUB_REF_NAME" ]]; then
   echo "Git tag does not match CLI version $version" >&2
@@ -61,6 +61,8 @@ if [[ ${1:-} == --rpm ]]; then
   go run -tags externalcore . completion zsh > "$stage/_xrayctl"
   go run -tags externalcore . completion fish > "$stage/xrayctl.fish"
   bash -n "$stage/xrayctl.bash"
+  if command -v zsh >/dev/null 2>&1; then zsh -n "$stage/_xrayctl"; fi
+  if command -v fish >/dev/null 2>&1; then fish -n "$stage/xrayctl.fish"; fi
   for cpu in x86_64 aarch64; do
     arch=amd64
     if [[ $cpu == aarch64 ]]; then arch=arm64; fi

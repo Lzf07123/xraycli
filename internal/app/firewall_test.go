@@ -9,6 +9,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"xrayctl/internal/probe"
 )
 
 type fake struct {
@@ -209,4 +212,50 @@ func TestDryRunAndFailedFirstApply(t *testing.T) {
 	if _, err := os.Stat(o.path); !os.IsNotExist(err) {
 		t.Fatal(err)
 	}
+}
+
+func TestBatchedFirewallZoneQueries(t *testing.T) {
+	d, r, _, f := setup(t)
+	d.prepareVerify = mockVerification(func(context.Context, node) error { return nil })
+	d.measure = func(_ context.Context, name string) probe.Result {
+		return probe.Result{Name: name, Passed: probe.Samples, Latency: time.Millisecond, Expiry: time.Now().Add(24 * time.Hour)}
+	}
+	r.hy2 = true
+	deployForTest(t, d, r)
+
+	zoneQueries := 0
+	orig := d.fw
+	d.fw = func(args ...string) (string, int, error) {
+		if len(args) == 1 && args[0] == "--get-active-zones" {
+			zoneQueries++
+		}
+		return orig(args...)
+	}
+
+	var buf strings.Builder
+	if err := d.status(r.path, true, &buf); err != nil {
+		t.Fatal(err)
+	}
+	if zoneQueries != 1 {
+		t.Fatalf("status queried active zones %d times for TCP+UDP, want 1", zoneQueries)
+	}
+	zoneQueries = 0
+	if _, err := d.inspectCurrent(r.path, true); err != nil {
+		t.Fatal(err)
+	}
+	if zoneQueries != 1 {
+		t.Fatalf("doctor queried active zones %d times for TCP+UDP, want 1", zoneQueries)
+	}
+	zoneQueries = 0
+	s, err := load(r.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.verifyBeforeCommit(filepath.Dir(r.path), s); err != nil {
+		t.Fatal(err)
+	}
+	if zoneQueries != 1 {
+		t.Fatalf("verifyBeforeCommit queried active zones %d times for TCP+UDP, want 1", zoneQueries)
+	}
+	_ = f
 }

@@ -13,6 +13,7 @@ type options struct {
 	path, pool, target, ports string
 	port                      int
 	rotatePort, rotateSNI     bool
+	needUDP                   bool
 	autoSNI                   bool
 	sniDir                    string
 	zone                      string
@@ -117,7 +118,7 @@ func choose(o options, old selection, activePort int, pick func([]string, string
 	}
 	port := activePort
 	if o.rotatePort || lo != hi || lo != activePort {
-		port, err = probe.PickPort(lo, hi, skip)
+		port, err = probe.PickPortWithUDP(lo, hi, skip, o.needUDP)
 	}
 	if err != nil {
 		return selection{}, err

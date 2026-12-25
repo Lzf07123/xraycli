@@ -10,7 +10,10 @@ import (
 	"time"
 )
 
-const Samples = 3
+const (
+	Samples       = 3
+	minCertMargin = 7 * 24 * time.Hour
+)
 
 type Result struct {
 	Name    string
@@ -86,9 +89,19 @@ func Rank(ctx context.Context, names []string, measure func(context.Context, str
 		}()
 	}
 	wg.Wait()
+	cutoff := time.Now().Add(minCertMargin)
+	nearExpiry := func(r Result) bool {
+		return r.Ready() && !r.Expiry.IsZero() && r.Expiry.Before(cutoff)
+	}
 	slices.SortFunc(results, func(a, b Result) int {
 		if a.Passed != b.Passed {
 			return b.Passed - a.Passed
+		}
+		if ae, be := nearExpiry(a), nearExpiry(b); ae != be {
+			if ae {
+				return 1
+			}
+			return -1
 		}
 		if a.Latency != b.Latency {
 			return cmp.Compare(a.Latency, b.Latency)
