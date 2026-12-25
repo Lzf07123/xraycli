@@ -513,12 +513,19 @@ type ControlPlaneServer struct {
 	Now            func() time.Time
 	OnStateChanged func(state ClusterState, compiled CompiledCluster)
 
-	state        ClusterState
-	spec         *ClusterSpec
-	compiled     CompiledCluster
-	specModTime  time.Time
-	stateModTime time.Time
-	limiter      bootstrapLimiter
+	state     ClusterState
+	spec      *ClusterSpec
+	compiled  CompiledCluster
+	specInfo  os.FileInfo
+	stateInfo os.FileInfo
+	limiter   bootstrapLimiter
+}
+
+func diskFileChanged(prev, cur os.FileInfo) bool {
+	if prev == nil {
+		return true
+	}
+	return !os.SameFile(prev, cur) || !cur.ModTime().Equal(prev.ModTime()) || cur.Size() != prev.Size()
 }
 
 func NewControlPlaneServer(meshDir string, issuer Issuer) (*ControlPlaneServer, error) {
@@ -555,7 +562,7 @@ func (s *ControlPlaneServer) ReloadFromDisk() error {
 				return fmt.Errorf("解析 cluster_state.json 失败，%w", err)
 			}
 			s.state = st
-			s.stateModTime = info.ModTime()
+			s.stateInfo = info
 		}
 	} else if !os.IsNotExist(err) {
 		return err
@@ -575,7 +582,7 @@ func (s *ControlPlaneServer) ReloadFromDisk() error {
 	if info, err := os.Stat(s.SpecPath); err == nil {
 		if spec, err := LoadClusterSpecFile(s.SpecPath); err == nil {
 			s.spec = &spec
-			s.specModTime = info.ModTime()
+			s.specInfo = info
 			if compiled, err := s.compileLocked(); err == nil {
 				s.compiled = compiled
 			}
@@ -585,11 +592,11 @@ func (s *ControlPlaneServer) ReloadFromDisk() error {
 }
 
 // syncDiskChangesLocked reconciles external CLI writes to cluster.yaml or
-// cluster_state.json (e.g. mesh apply, node set-role, revoke) into the running
-// control-plane server without restarting xrayctl-mesh.service.
+// cluster_state.json (e.g. mesh apply, node set-role, revoke, kick, prune)
+// into the running control-plane server using inode+mtime+size detection.
 func (s *ControlPlaneServer) syncDiskChangesLocked() {
 	reloaded := false
-	if info, err := os.Stat(s.StatePath); err == nil && info.ModTime().After(s.stateModTime) {
+	if info, err := os.Stat(s.StatePath); err == nil && diskFileChanged(s.stateInfo, info) {
 		if data, err := os.ReadFile(s.StatePath); err == nil {
 			var diskSt ClusterState
 			if json.Unmarshal(data, &diskSt) == nil && diskSt.ClusterID != "" {
@@ -641,14 +648,14 @@ func (s *ControlPlaneServer) syncDiskChangesLocked() {
 						reloaded = true
 					}
 				}
-				s.stateModTime = info.ModTime()
+				s.stateInfo = info
 			}
 		}
 	}
-	if info, err := os.Stat(s.SpecPath); err == nil && info.ModTime().After(s.specModTime) {
+	if info, err := os.Stat(s.SpecPath); err == nil && diskFileChanged(s.specInfo, info) {
 		if spec, err := LoadClusterSpecFile(s.SpecPath); err == nil {
 			s.spec = &spec
-			s.specModTime = info.ModTime()
+			s.specInfo = info
 			reloaded = true
 		}
 	}
@@ -1503,7 +1510,7 @@ func (s *ControlPlaneServer) saveStateLocked() error {
 		return err
 	}
 	if info, err := os.Stat(s.StatePath); err == nil {
-		s.stateModTime = info.ModTime()
+		s.stateInfo = info
 	}
 	return nil
 }

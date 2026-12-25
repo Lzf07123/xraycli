@@ -248,6 +248,22 @@ func (m meshSystemd) restartAgent() error {
 	return err
 }
 
+func (m meshSystemd) stopAgent() error {
+	if m.ctl == nil {
+		return nil
+	}
+	_, err := m.ctl("stop", meshAgentUnit)
+	return err
+}
+
+func (m meshSystemd) startAgent() error {
+	if m.ctl == nil {
+		return nil
+	}
+	_, err := m.ctl("start", meshAgentUnit)
+	return err
+}
+
 func (m meshSystemd) removeUnits() ([]string, error) {
 	var removed []string
 	var errs error

@@ -349,6 +349,31 @@ func (rt meshRuntime) meshDir() string {
 	return meshDirForState(rt.statePath)
 }
 
+// withControlPlaneDaemonPaused stops xrayctl-mesh.service before mutating
+// control-plane cluster_state.json from CLI and restarts it right afterward.
+// This guarantees two critical properties on real hosts (zero impact on
+// xrayctl.service data-plane traffic):
+//  1. An older running daemon (e.g. after RPM upgrade without %post scripts)
+//     can never overwrite disk changes or resurrect pruned/kicked nodes.
+//  2. The freshly started daemon immediately runs the latest xrayctl binary
+//     with the exact post-mutation state on disk.
+func (rt meshRuntime) withControlPlaneDaemonPaused(ctrlPort int, fn func() error) error {
+	if rt.systemd.ctl == nil {
+		return fn()
+	}
+	_ = rt.systemd.stopAgent()
+	var fnErr error
+	defer func() {
+		_ = fixMeshOwnership(rt.meshDir())
+		_ = rt.systemd.startAgent()
+		if ctrlPort > 0 && fnErr == nil {
+			_ = verifyControlPlaneListening(ctrlPort, 5*time.Second)
+		}
+	}()
+	fnErr = fn()
+	return fnErr
+}
+
 // --- mesh init ---
 
 // resolveControlPlaneHost resolves the direct public IPv4 address for the
@@ -1148,25 +1173,42 @@ func (rt meshRuntime) cmdApply(opts meshCLIOptions) error {
 		return writeCompiledPreview(rt.stdout, compiled, nodeHostMap(records))
 	}
 
-	// Save canonical cluster.yaml (0640) and apply to cluster state.
-	if err := mesh.WriteFileAtomic(filepath.Join(meshDir, "cluster.yaml"), specData, 0640); err != nil {
-		return err
+	ctrlPort := 0
+	if len(id.ControlPlanes) > 0 {
+		ctrlPort = id.ControlPlanes[0].ControlPort
 	}
-	compiled, err := cpSrv.ApplySpec(spec)
+	var compiled mesh.CompiledCluster
+	var syncRes meshSyncResult
+	err = rt.withControlPlaneDaemonPaused(ctrlPort, func() error {
+		// Re-read cluster state after stopping daemon so no last-millisecond heartbeat is lost.
+		freshSrv, rErr := mesh.NewControlPlaneServer(meshDir, nil)
+		if rErr != nil {
+			return rErr
+		}
+		if err := mesh.WriteFileAtomic(filepath.Join(meshDir, "cluster.yaml"), specData, 0640); err != nil {
+			return err
+		}
+		c, err := freshSrv.ApplySpec(spec)
+		if err != nil {
+			return err
+		}
+		compiled = c
+		// Push updated NodeSpec to control plane's own local agent directory and reconcile immediately!
+		// Avoid touching sync.trigger right before running reconcileMeshNode in-process so background
+		// xrayctl-sync.service does not race on selection.json.lock.
+		if selfSpec, ok := compiled.NodeSpecs[id.NodeID]; ok {
+			_ = mesh.SaveAgentSpec(meshDir, selfSpec)
+		}
+		_ = fixMeshOwnership(meshDir)
+		res, syncErr := rt.dep.reconcileMeshNode(rt.statePath, true, true, rt.subClient)
+		if syncErr != nil {
+			return fmt.Errorf("ClusterSpec gen=%d 已写入，但控制机本机协调失败：%w", compiled.DesiredGen, syncErr)
+		}
+		syncRes = res
+		return nil
+	})
 	if err != nil {
 		return err
-	}
-
-	// Push updated NodeSpec to control plane's own local agent directory and reconcile immediately!
-	// Avoid touching sync.trigger right before running reconcileMeshNode in-process so background
-	// xrayctl-sync.service does not race on selection.json.lock.
-	if selfSpec, ok := compiled.NodeSpecs[id.NodeID]; ok {
-		_ = mesh.SaveAgentSpec(meshDir, selfSpec)
-	}
-	_ = fixMeshOwnership(meshDir)
-	syncRes, syncErr := rt.dep.reconcileMeshNode(rt.statePath, true, true, rt.subClient)
-	if syncErr != nil {
-		return fmt.Errorf("ClusterSpec gen=%d 已写入，但控制机本机协调失败：%w", compiled.DesiredGen, syncErr)
 	}
 
 	// If --wait is requested, poll cluster_state.json until all nodes converge & Sub-Store synced (or timeout).
@@ -1534,28 +1576,39 @@ func (rt meshRuntime) cmdNodeDescribe(opts meshCLIOptions) error {
 }
 
 func (rt meshRuntime) cmdNodeSetRole(opts meshCLIOptions) error {
-	if _, _, err := rt.requireControlPlane(); err != nil {
+	id, _, err := rt.requireControlPlane()
+	if err != nil {
 		return err
 	}
 	if opts.node == "" || opts.role == "" {
 		return errors.New("请同时指定 --node 与 --role")
 	}
-	cpSrv, err := mesh.NewControlPlaneServer(rt.meshDir(), nil)
+	ctrlPort := 0
+	if len(id.ControlPlanes) > 0 {
+		ctrlPort = id.ControlPlanes[0].ControlPort
+	}
+	var targetHost, targetName string
+	err = rt.withControlPlaneDaemonPaused(ctrlPort, func() error {
+		cpSrv, err := mesh.NewControlPlaneServer(rt.meshDir(), nil)
+		if err != nil {
+			return err
+		}
+		if err := cpSrv.SetNodeRole(opts.node, opts.role); err != nil {
+			return err
+		}
+		_ = fixMeshOwnership(rt.meshDir())
+		st := cpSrv.StateSnapshot()
+		for _, rec := range st.Nodes {
+			if strings.EqualFold(rec.NodeName, opts.node) || rec.NodeID == opts.node {
+				targetHost = rec.Status.Host
+				targetName = rec.NodeName
+				break
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return err
-	}
-	if err := cpSrv.SetNodeRole(opts.node, opts.role); err != nil {
-		return err
-	}
-	_ = fixMeshOwnership(rt.meshDir())
-	st := cpSrv.StateSnapshot()
-	var targetHost, targetName string
-	for _, rec := range st.Nodes {
-		if strings.EqualFold(rec.NodeName, opts.node) || rec.NodeID == opts.node {
-			targetHost = rec.Status.Host
-			targetName = rec.NodeName
-			break
-		}
 	}
 	if targetName == "" {
 		targetName = opts.node
@@ -1570,7 +1623,8 @@ func (rt meshRuntime) cmdNodeSetRole(opts meshCLIOptions) error {
 }
 
 func (rt meshRuntime) cmdNodeKick(opts meshCLIOptions) error {
-	if _, _, err := rt.requireControlPlane(); err != nil {
+	id, _, err := rt.requireControlPlane()
+	if err != nil {
 		return err
 	}
 	if opts.node == "" {
@@ -1617,12 +1671,28 @@ func (rt meshRuntime) cmdNodeKick(opts meshCLIOptions) error {
 		return err
 	}
 
-	rec, err := cpSrv.KickNode(opts.node, "admin_kicked")
+	ctrlPort := 0
+	if len(id.ControlPlanes) > 0 {
+		ctrlPort = id.ControlPlanes[0].ControlPort
+	}
+	var rec mesh.ClusterNodeRecord
+	err = rt.withControlPlaneDaemonPaused(ctrlPort, func() error {
+		freshSrv, err := mesh.NewControlPlaneServer(meshDir, nil)
+		if err != nil {
+			return err
+		}
+		kicked, err := freshSrv.KickNode(opts.node, "admin_kicked")
+		if err != nil {
+			return err
+		}
+		rec = kicked
+		_ = fixMeshOwnership(meshDir)
+		_, _ = rt.dep.reconcileMeshNode(rt.statePath, true, true, rt.subClient)
+		return nil
+	})
 	if err != nil {
 		return err
 	}
-	_ = fixMeshOwnership(meshDir)
-	_, _ = rt.dep.reconcileMeshNode(rt.statePath, true, true, rt.subClient)
 	rollout, _ := rt.loadRolloutSummary()
 	if opts.jsonOutput {
 		_, err = rt.stdout.Write(asJSON(object{
@@ -1640,7 +1710,8 @@ func (rt meshRuntime) cmdNodeKick(opts meshCLIOptions) error {
 }
 
 func (rt meshRuntime) cmdNodePrune(opts meshCLIOptions) error {
-	if _, _, err := rt.requireControlPlane(); err != nil {
+	id, _, err := rt.requireControlPlane()
+	if err != nil {
 		return err
 	}
 	meshDir := rt.meshDir()
@@ -1693,12 +1764,28 @@ func (rt meshRuntime) cmdNodePrune(opts meshCLIOptions) error {
 		_, err = io.WriteString(rt.stdout, b.String())
 		return err
 	}
-	pruned, err := cpSrv.PruneRemovedNodes()
+	ctrlPort := 0
+	if len(id.ControlPlanes) > 0 {
+		ctrlPort = id.ControlPlanes[0].ControlPort
+	}
+	var pruned []mesh.ClusterNodeRecord
+	err = rt.withControlPlaneDaemonPaused(ctrlPort, func() error {
+		freshSrv, err := mesh.NewControlPlaneServer(meshDir, nil)
+		if err != nil {
+			return err
+		}
+		list, err := freshSrv.PruneRemovedNodes()
+		if err != nil {
+			return err
+		}
+		pruned = list
+		_ = fixMeshOwnership(meshDir)
+		_, _ = rt.dep.reconcileMeshNode(rt.statePath, true, true, rt.subClient)
+		return nil
+	})
 	if err != nil {
 		return err
 	}
-	_ = fixMeshOwnership(meshDir)
-	_, _ = rt.dep.reconcileMeshNode(rt.statePath, true, true, rt.subClient)
 	rollout, _ := rt.loadRolloutSummary()
 	if opts.jsonOutput {
 		_, err = rt.stdout.Write(asJSON(object{"applied": true, "pruned": toView(pruned), "rollout": rollout}))
@@ -2155,7 +2242,8 @@ func (rt meshRuntime) cmdRotateExit(opts meshCLIOptions) error {
 }
 
 func (rt meshRuntime) cmdRevoke(opts meshCLIOptions) error {
-	if _, _, err := rt.requireControlPlane(); err != nil {
+	id, _, err := rt.requireControlPlane()
+	if err != nil {
 		return err
 	}
 	if opts.node == "" {
@@ -2181,13 +2269,29 @@ func (rt meshRuntime) cmdRevoke(opts meshCLIOptions) error {
 		_, err = fmt.Fprintf(rt.stdout, "预览 · 将吊销节点 %s (公网 IP %s) 证书并从全网入口与 Sub-Store 摘除，添加 --apply 执行\n", opts.node, formatHostOrDash(host))
 		return err
 	}
-	rec, err := cpSrv.RevokeNode(opts.node, "admin_revoked")
+	ctrlPort := 0
+	if len(id.ControlPlanes) > 0 {
+		ctrlPort = id.ControlPlanes[0].ControlPort
+	}
+	var rec mesh.ClusterNodeRecord
+	err = rt.withControlPlaneDaemonPaused(ctrlPort, func() error {
+		freshSrv, err := mesh.NewControlPlaneServer(meshDir, nil)
+		if err != nil {
+			return err
+		}
+		revoked, err := freshSrv.RevokeNode(opts.node, "admin_revoked")
+		if err != nil {
+			return err
+		}
+		rec = revoked
+		_ = fixMeshOwnership(meshDir)
+		// Trigger immediate local sync & Sub-Store update on control plane.
+		_, _ = rt.dep.reconcileMeshNode(rt.statePath, true, true, rt.subClient)
+		return nil
+	})
 	if err != nil {
 		return err
 	}
-	_ = fixMeshOwnership(meshDir)
-	// Trigger immediate local sync & Sub-Store update on control plane.
-	_, _ = rt.dep.reconcileMeshNode(rt.statePath, true, true, rt.subClient)
 	rollout, _ := rt.loadRolloutSummary()
 	if opts.jsonOutput {
 		_, err = rt.stdout.Write(asJSON(object{"applied": true, "revoked_node_id": rec.NodeID, "revoked_node_name": rec.NodeName, "revoked_host": rec.Status.Host, "rollout": rollout}))

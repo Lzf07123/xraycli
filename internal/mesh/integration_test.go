@@ -935,10 +935,8 @@ func TestKickPruneAutoGCAndDiskDeletionSync(t *testing.T) {
 		t.Fatal("kicked NodeName US01 must remain reserved in UsedNames")
 	}
 
-	// Running daemon picks up deletion via TickLeases -> syncDiskChangesLocked AND auto-GCs expired JP01 (>24h)!
-	// Bump disk mtime slightly in case filesystem timestamp granularity matches init.
-	future := time.Now().Add(2 * time.Second)
-	_ = os.Chtimes(cpSrv.StatePath, future, future)
+	// Running daemon picks up same-second atomic deletion via inode (!os.SameFile)
+	// in TickLeases -> syncDiskChangesLocked AND auto-GCs expired JP01 (>168h)!
 	daemonSrv.TickLeases(now)
 	stAfter := daemonSrv.StateSnapshot()
 	if _, exists := stAfter.Nodes["us1-id"]; exists {

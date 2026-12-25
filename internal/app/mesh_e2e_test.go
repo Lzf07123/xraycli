@@ -915,10 +915,34 @@ func TestMeshNodeKickPruneAndPublicIPReporting(t *testing.T) {
 		t.Fatalf("kicked node US01 should no longer appear in remaining rollout:\n%s", kickOut)
 	}
 
-	// 4. mesh node prune --apply cleans up Removed/Offline US02 and prints its public IP + converged rollout.
+	// 4. mesh node prune --apply pauses xrayctl-mesh.service before mutating cluster_state.json
+	//    and restarts it afterward so an older running daemon can never resurrect pruned nodes!
+	var ctlCalls []string
+	var prunedBeforeStart bool
+	cpRT.systemd.ctl = func(args ...string) (string, error) {
+		call := strings.Join(args, " ")
+		ctlCalls = append(ctlCalls, call)
+		if call == "start "+meshAgentUnit {
+			srvNow, err := mesh.NewControlPlaneServer(cpRT.meshDir(), nil)
+			prunedBeforeStart = err == nil && len(srvNow.StateSnapshot().Nodes) == 1
+		}
+		return "", nil
+	}
+	// Clear ControlPort in mock identity so verifyControlPlaneListening doesn't wait 5s without a real daemon.
+	idTmp, err := mesh.LoadAgentIdentity(cpRT.meshDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	idTmp.ControlPlanes[0].ControlPort = 0
+	if err := mesh.SaveAgentIdentity(cpRT.meshDir(), idTmp); err != nil {
+		t.Fatal(err)
+	}
 	pruneOut, err := runMeshCapture(t, cpRT, "", "node", "prune", "--apply")
 	if err != nil || !strings.Contains(pruneOut, "US02") || !strings.Contains(pruneOut, "203.0.113.52") || !strings.Contains(pruneOut, "198.51.100.10") {
 		t.Fatalf("mesh node prune --apply failed:\n%s (err=%v)", pruneOut, err)
+	}
+	if len(ctlCalls) < 2 || ctlCalls[0] != "stop "+meshAgentUnit || ctlCalls[len(ctlCalls)-1] != "start "+meshAgentUnit || !prunedBeforeStart {
+		t.Fatalf("expected stop -> prune on disk -> start sequence, got calls=%v prunedBeforeStart=%v", ctlCalls, prunedBeforeStart)
 	}
 	if cpSrv3, _ := mesh.NewControlPlaneServer(cpRT.meshDir(), nil); len(cpSrv3.StateSnapshot().Nodes) != 1 {
 		t.Fatalf("expected only control plane HK01 remaining after kick+prune, got %d", len(cpSrv3.StateSnapshot().Nodes))
