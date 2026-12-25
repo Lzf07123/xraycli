@@ -864,3 +864,103 @@ func TestSubStoreRecognitionTextPlainJSONWholeFileAndFallback(t *testing.T) {
 		t.Fatalf("redirected PATCH->GET must fail: pushed=%v err=%v", pushed, err)
 	}
 }
+
+func TestKickPruneAutoGCAndDiskDeletionSync(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	ca, err := GenerateClusterCA()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cpSrv, err := NewControlPlaneServer(dir, &RootIssuer{MeshDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cpSrv.Now = func() time.Time { return now }
+
+	if err := cpSrv.InitState(ClusterState{
+		ClusterID: ca.ClusterID,
+		UsedNames: map[string]bool{"HK01": true, "US01": true, "US02": true, "JP01": true},
+		Nodes: map[string]ClusterNodeRecord{
+			"cp-id": {
+				NodeID: "cp-id", NodeName: "HK01", Region: "HK", Role: RoleEntry,
+				IsControlPlane: true, LeaseState: LeaseReady, LastHeartbeat: now,
+				Status: NodeStatus{NodeID: "cp-id", NodeName: "HK01", Host: "198.51.100.10", Role: RoleEntry, SyncPhase: PhaseConverged},
+			},
+			"us1-id": {
+				NodeID: "us1-id", NodeName: "US01", Region: "US", Role: RoleExit,
+				LeaseState: LeaseReady, LastHeartbeat: now,
+				Status: NodeStatus{NodeID: "us1-id", NodeName: "US01", Host: "203.0.113.11", Role: RoleExit, SyncPhase: PhaseConverged},
+			},
+			"us2-id": {
+				NodeID: "us2-id", NodeName: "US02", Region: "US", Role: RoleExit,
+				LeaseState: LeaseRemoved, LastHeartbeat: now.Add(-2 * time.Hour), OfflineSince: now.Add(-1 * time.Hour),
+				Status: NodeStatus{NodeID: "us2-id", NodeName: "US02", Host: "203.0.113.12", Role: RoleExit, SyncPhase: PhaseOffline},
+			},
+			"jp1-id": {
+				NodeID: "jp1-id", NodeName: "JP01", Region: "JP", Role: RoleExit,
+				LeaseState: LeaseRemoved, LastHeartbeat: now.Add(-180 * time.Hour), OfflineSince: now.Add(-170 * time.Hour),
+				Status: NodeStatus{NodeID: "jp1-id", NodeName: "JP01", Host: "203.0.113.13", Role: RoleExit, SyncPhase: PhaseOffline},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a long-running daemon server loaded in memory before CLI kicks US01.
+	daemonSrv, err := NewControlPlaneServer(dir, &RootIssuer{MeshDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	daemonSrv.Now = func() time.Time { return now }
+
+	// Cannot kick control plane itself.
+	if _, err := cpSrv.KickNode("HK01", "admin_kicked"); err == nil {
+		t.Fatal("must refuse kicking control plane itself")
+	}
+
+	// Kick US01 via CLI instance: revokes cert + deletes record + preserves UsedNames.
+	kicked, err := cpSrv.KickNode("US01", "admin_kicked")
+	if err != nil || kicked.NodeName != "US01" || kicked.Status.Host != "203.0.113.11" {
+		t.Fatalf("KickNode failed: %+v (%v)", kicked, err)
+	}
+	if _, exists := cpSrv.StateSnapshot().Nodes["us1-id"]; exists {
+		t.Fatal("kicked node US01 must be removed from cluster_state.json")
+	}
+	revoked, err := LoadRevokedStore(filepath.Join(dir, "revoked.json"))
+	if err != nil || !revoked.IsRevoked("us1-id") {
+		t.Fatalf("kicked node must be recorded in revoked.json: %v", err)
+	}
+	if !cpSrv.StateSnapshot().UsedNames["US01"] {
+		t.Fatal("kicked NodeName US01 must remain reserved in UsedNames")
+	}
+
+	// Running daemon picks up deletion via TickLeases -> syncDiskChangesLocked AND auto-GCs expired JP01 (>24h)!
+	// Bump disk mtime slightly in case filesystem timestamp granularity matches init.
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(cpSrv.StatePath, future, future)
+	daemonSrv.TickLeases(now)
+	stAfter := daemonSrv.StateSnapshot()
+	if _, exists := stAfter.Nodes["us1-id"]; exists {
+		t.Fatal("running daemon did not sync deleted kicked node US01 from disk")
+	}
+	if _, exists := stAfter.Nodes["jp1-id"]; exists {
+		t.Fatal("expired Removed node JP01 (>24h) should have been auto-GC'd")
+	}
+	if _, exists := stAfter.Nodes["us2-id"]; !exists {
+		t.Fatal("recent Removed node US02 (1h) should still exist before manual prune")
+	}
+
+	// PruneRemovedNodes removes remaining Removed node US02 cleanly.
+	pruned, err := daemonSrv.PruneRemovedNodes()
+	if err != nil || len(pruned) != 1 || pruned[0].NodeName != "US02" || pruned[0].Status.Host != "203.0.113.12" {
+		t.Fatalf("PruneRemovedNodes mismatch: %+v (%v)", pruned, err)
+	}
+	if len(daemonSrv.StateSnapshot().Nodes) != 1 {
+		t.Fatalf("only control plane HK01 should remain, got %d nodes", len(daemonSrv.StateSnapshot().Nodes))
+	}
+	summary := BuildRolloutSummary(CompiledCluster{ClusterID: ca.ClusterID}, []ClusterNodeRecord{daemonSrv.StateSnapshot().Nodes["cp-id"]}, nil)
+	if len(summary.Nodes) != 1 || summary.Nodes[0].Host != "198.51.100.10" {
+		t.Fatalf("RolloutNodeRow must include node public IP Host: %+v", summary.Nodes)
+	}
+}

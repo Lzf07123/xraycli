@@ -654,7 +654,7 @@ func (env completionEnv) meshNodeItems() []compItem {
 	for _, rec := range st.Nodes {
 		items = append(items, compItem{
 			Value: rec.NodeName,
-			Desc:  fmt.Sprintf("%s · %s · %s", rec.Role, rec.Region, rec.LeaseState),
+			Desc:  fmt.Sprintf("%s · %s · %s · %s", formatHostOrDash(rec.Status.Host), rec.Role, rec.Region, rec.LeaseState),
 		})
 	}
 	slices.SortFunc(items, func(a, b compItem) int { return strings.Compare(a.Value, b.Value) })

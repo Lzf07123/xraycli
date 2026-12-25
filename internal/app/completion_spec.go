@@ -198,7 +198,7 @@ func meshSubcommands() []cmdSpec {
 		{Name: "nodes", Desc: "列出全网节点编号、角色、版本与收敛状态", Flags: []flagSpec{
 			{Name: "json", Desc: "以 JSON 输出节点列表", Kind: compBool},
 		}},
-		{Name: "node", Desc: "查看节点详情或在线调整角色", Subcmds: []cmdSpec{
+		{Name: "node", Desc: "查看节点详情、调整角色、踢出或清理节点", Subcmds: []cmdSpec{
 			{Name: "describe", Desc: "展开节点 6 项 Conditions 与近期事件", Flags: []flagSpec{
 				{Name: "node", Desc: "集群节点编号", Kind: compDynamic, Dynamic: "mesh-node"},
 				{Name: "json", Desc: "以 JSON 输出节点详情", Kind: compBool},
@@ -208,6 +208,20 @@ func meshSubcommands() []cmdSpec {
 				{Name: "role", Desc: "新角色", Kind: compEnum, Enums: meshRoleEnums},
 				{Name: "json", Desc: "以 JSON 输出结果", Kind: compBool},
 			}},
+			{Name: "kick", Desc: "踢出集群节点（吊销证书并移除记录）", Flags: []flagSpec{
+				{Name: "node", Desc: "要踢出的集群节点编号", Kind: compDynamic, Dynamic: "mesh-node"},
+				{Name: "apply", Desc: "执行踢出并移除记录", Kind: compBool},
+				{Name: "json", Desc: "以 JSON 输出结果", Kind: compBool},
+			}},
+			{Name: "prune", Desc: "清理全部已移除/离线节点记录", Flags: []flagSpec{
+				{Name: "apply", Desc: "执行清理", Kind: compBool},
+				{Name: "json", Desc: "以 JSON 输出结果", Kind: compBool},
+			}},
+		}},
+		{Name: "kick", Desc: "踢出集群节点（mesh node kick 快捷别名）", Flags: []flagSpec{
+			{Name: "node", Desc: "要踢出的集群节点编号", Kind: compDynamic, Dynamic: "mesh-node"},
+			{Name: "apply", Desc: "执行踢出并移除记录", Kind: compBool},
+			{Name: "json", Desc: "以 JSON 输出结果", Kind: compBool},
 		}},
 		{Name: "events", Desc: "检索有界脱敏集群事件时间线", Flags: []flagSpec{
 			{Name: "node", Desc: "按节点编号过滤", Kind: compDynamic, Dynamic: "mesh-node"},

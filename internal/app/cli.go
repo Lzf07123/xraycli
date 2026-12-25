@@ -518,12 +518,12 @@ func Run(args []string, source core.Source) error {
 			return err
 		}
 		if !apply {
-			fmt.Fprintf(os.Stdout, "协调预览 · 节点 %s · gen=%d · Hy2=%s · 托管上游 %d 条 %v · 变更=%t\n仅预览，添加 --apply 执行对账。\n",
-				res.NodeName, res.DesiredGen, res.Hy2Action, len(res.ManagedUpstreams), res.ManagedUpstreams, res.Changed)
+			fmt.Fprintf(os.Stdout, "协调预览 · 节点 %s (%s) · gen=%d · Hy2=%s · 托管上游 %d 条 %v · 变更=%t\n仅预览，添加 --apply 执行对账。\n",
+				res.NodeName, formatHostOrDash(res.Host), res.DesiredGen, res.Hy2Action, len(res.ManagedUpstreams), res.ManagedUpstreams, res.Changed)
 			return nil
 		}
-		fmt.Fprintf(os.Stdout, "协调完成 · 节点 %s · applied_gen=%d · 状态 %s · 托管上游 %d 条\n",
-			res.NodeName, res.AppliedGen, res.Phase, len(res.ManagedUpstreams))
+		fmt.Fprintf(os.Stdout, "协调完成 · 节点 %s (%s) · applied_gen=%d · 状态 %s · 托管上游 %d 条\n",
+			res.NodeName, formatHostOrDash(res.Host), res.AppliedGen, res.Phase, len(res.ManagedUpstreams))
 		return nil
 	case "recover":
 		return d.recover(path, apply)

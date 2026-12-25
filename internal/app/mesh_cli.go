@@ -35,6 +35,9 @@ const meshHelp = `xrayctl mesh · 集群自动发现、协议编排与声明式�
   mesh nodes [--json]
   mesh node describe <节点编号> [--json]
   mesh node set-role --node 节点编号 --role 角色 [--json]
+  mesh node kick <节点编号> [--apply] [--json]
+  mesh node prune [--apply] [--json]
+  mesh kick <节点编号> [--apply] [--json]
   mesh events [--node 节点编号] [--level info|warn|error] [--since 1h] [--json]
   mesh status [--json]
   mesh policy local [--freeze-protocols | --unfreeze-protocols] [--json]
@@ -159,6 +162,13 @@ func buildMeshFlagSet(subAction string, opts *meshCLIOptions) (*flag.FlagSet, bo
 		fs.StringVar(&opts.node, "node", "", "目标集群节点编号")
 		fs.StringVar(&opts.role, "role", "", "新角色: entry|exit|relay|none")
 		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出结果")
+	case "node kick", "kick":
+		fs.StringVar(&opts.node, "node", "", "要踢出的集群节点编号（也可作为位置参数传入）")
+		fs.BoolVar(&opts.apply, "apply", false, "执行踢出节点（吊销证书并移除记录），默认仅预览")
+		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出结果")
+	case "node prune":
+		fs.BoolVar(&opts.apply, "apply", false, "执行清理全部已移除/离线节点记录，默认仅预览")
+		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出结果")
 	case "events":
 		fs.StringVar(&opts.node, "node", "", "按节点编号过滤")
 		fs.StringVar(&opts.level, "level", "", "按级别过滤: info|warn|error")
@@ -236,8 +246,8 @@ func runMeshCommand(args []string, rt meshRuntime) error {
 	if !ok {
 		return errors.New(meshHelp)
 	}
-	// Allow positional NODE_NAME before flags in `mesh node describe NODE_NAME --json`.
-	if subAction == "node describe" && len(flagArgs) > 0 && !strings.HasPrefix(flagArgs[0], "-") {
+	// Allow positional NODE_NAME before flags in `mesh node describe|kick NODE_NAME ...`.
+	if (subAction == "node describe" || subAction == "node kick" || subAction == "kick") && len(flagArgs) > 0 && !strings.HasPrefix(flagArgs[0], "-") {
 		opts.node = flagArgs[0]
 		flagArgs = flagArgs[1:]
 	}
@@ -247,7 +257,7 @@ func runMeshCommand(args []string, rt meshRuntime) error {
 		}
 		return err
 	}
-	if subAction == "node describe" && opts.node == "" && fs.NArg() == 1 {
+	if (subAction == "node describe" || subAction == "node kick" || subAction == "kick") && opts.node == "" && fs.NArg() == 1 {
 		opts.node = fs.Arg(0)
 	} else if fs.NArg() != 0 {
 		return errors.New("参数无效，请使用子命令 -h 查看说明")
@@ -302,6 +312,10 @@ func runMeshCommand(args []string, rt meshRuntime) error {
 		return rt.cmdNodeDescribe(opts)
 	case "node set-role":
 		return rt.cmdNodeSetRole(opts)
+	case "node kick", "kick":
+		return rt.cmdNodeKick(opts)
+	case "node prune":
+		return rt.cmdNodePrune(opts)
 	case "events":
 		return rt.cmdEvents(opts)
 	case "status":
@@ -590,6 +604,7 @@ func (rt meshRuntime) cmdInit(opts meshCLIOptions) error {
 		"cluster_id":      ca.ClusterID,
 		"node_id":         nodeID,
 		"node_name":       nodeName,
+		"host":            updated.Host,
 		"region":          reg,
 		"role":            role,
 		"control_host":    controlHost,
@@ -974,6 +989,7 @@ func (rt meshRuntime) cmdJoin(opts meshCLIOptions) error {
 		"cluster_id":      resp.ClusterID,
 		"node_id":         resp.NodeID,
 		"node_name":       resp.NodeName,
+		"host":            current.Host,
 		"name_adjusted":   resp.NameAdjusted,
 		"role":            resp.Role,
 		"region":          reg,
@@ -985,8 +1001,8 @@ func (rt meshRuntime) cmdJoin(opts meshCLIOptions) error {
 		_, err = rt.stdout.Write(asJSON(outObj))
 		return err
 	}
-	_, err = fmt.Fprintf(rt.stdout, "已加入集群 %s · 节点编号 %s (角色 %s · 地区 %s)\n已安装并启动 %s 与自动协调单元 · 当前收敛状态 %s\n",
-		resp.ClusterID, resp.NodeName, resp.Role, reg, meshAgentUnit, syncRes.Phase)
+	_, err = fmt.Fprintf(rt.stdout, "已加入集群 %s · 节点编号 %s (公网 IP %s · 角色 %s · 地区 %s)\n已安装并启动 %s 与自动协调单元 · 当前收敛状态 %s\n",
+		resp.ClusterID, resp.NodeName, current.Host, resp.Role, reg, meshAgentUnit, syncRes.Phase)
 	return err
 }
 
@@ -1015,12 +1031,17 @@ func (rt meshRuntime) cmdLeave(opts meshCLIOptions) error {
 	if err != nil {
 		return errors.New("本机当前未加入任何集群")
 	}
+	var localHost string
+	if st, stErr := mesh.LoadAgentStatus(meshDir); stErr == nil {
+		localHost = st.Host
+	}
 	if !opts.apply {
 		view := object{
 			"applied":          false,
 			"cluster_id":       id.ClusterID,
 			"node_id":          id.NodeID,
 			"node_name":        id.NodeName,
+			"host":             localHost,
 			"is_control_plane": id.IsControlPlane,
 			"actions":          []string{"通告控制机 draining", "移除集群托管 systemd 单元", "剥离托管上游并恢复单机独立代理模式", "清理 " + meshDir},
 		}
@@ -1028,7 +1049,7 @@ func (rt meshRuntime) cmdLeave(opts meshCLIOptions) error {
 			_, err = rt.stdout.Write(asJSON(view))
 			return err
 		}
-		_, err = fmt.Fprintf(rt.stdout, "预览 · 退出集群 %s · 节点 %s\n将通告控制机平滑摘除，停止并移除集群守护单元，保留本机单节点独立代理可用。添加 --apply 执行。\n", id.ClusterID, id.NodeName)
+		_, err = fmt.Fprintf(rt.stdout, "预览 · 退出集群 %s · 节点 %s (%s)\n将通告控制机平滑摘除，停止并移除集群守护单元，保留本机单节点独立代理可用。添加 --apply 执行。\n", id.ClusterID, id.NodeName, localHost)
 		return err
 	}
 
@@ -1079,10 +1100,10 @@ func (rt meshRuntime) cmdLeave(opts meshCLIOptions) error {
 	restoreStandaloneStateDirMode(rt.statePath)
 
 	if opts.jsonOutput {
-		_, err = rt.stdout.Write(asJSON(object{"applied": true, "left_cluster": id.ClusterID, "node_name": id.NodeName, "forced": opts.force}))
+		_, err = rt.stdout.Write(asJSON(object{"applied": true, "left_cluster": id.ClusterID, "node_name": id.NodeName, "host": localHost, "forced": opts.force}))
 		return err
 	}
-	_, err = fmt.Fprintf(rt.stdout, "已退出集群 %s (%s)，本机已恢复单节点独立代理模式。\n", id.ClusterID, id.NodeName)
+	_, err = fmt.Fprintf(rt.stdout, "已退出集群 %s · 节点 %s (%s)，本机已恢复单节点独立代理模式。\n", id.ClusterID, id.NodeName, localHost)
 	return err
 }
 
@@ -1124,7 +1145,7 @@ func (rt meshRuntime) cmdApply(opts meshCLIOptions) error {
 			_, err = rt.stdout.Write(asJSON(compiled))
 			return err
 		}
-		return writeCompiledPreview(rt.stdout, compiled)
+		return writeCompiledPreview(rt.stdout, compiled, nodeHostMap(records))
 	}
 
 	// Save canonical cluster.yaml (0640) and apply to cluster state.
@@ -1137,9 +1158,10 @@ func (rt meshRuntime) cmdApply(opts meshCLIOptions) error {
 	}
 
 	// Push updated NodeSpec to control plane's own local agent directory and reconcile immediately!
+	// Avoid touching sync.trigger right before running reconcileMeshNode in-process so background
+	// xrayctl-sync.service does not race on selection.json.lock.
 	if selfSpec, ok := compiled.NodeSpecs[id.NodeID]; ok {
 		_ = mesh.SaveAgentSpec(meshDir, selfSpec)
-		_ = mesh.TouchSyncTrigger(meshDir, fmt.Sprintf("apply-gen=%d", compiled.DesiredGen))
 	}
 	_ = fixMeshOwnership(meshDir)
 	syncRes, syncErr := rt.dep.reconcileMeshNode(rt.statePath, true, true, rt.subClient)
@@ -1188,7 +1210,7 @@ func (rt meshRuntime) cmdApply(opts meshCLIOptions) error {
 		}))
 		return err
 	}
-	_, _ = fmt.Fprintf(rt.stdout, "已应用 ClusterSpec (gen=%d) · 本机状态 %s\n", compiled.DesiredGen, syncRes.Phase)
+	_, _ = fmt.Fprintf(rt.stdout, "已应用 ClusterSpec (gen=%d) · 本机 %s (%s) 状态 %s\n", compiled.DesiredGen, syncRes.NodeName, formatHostOrDash(syncRes.Host), syncRes.Phase)
 	return writeRolloutText(rt.stdout, rollout)
 }
 
@@ -1231,7 +1253,37 @@ func (rt meshRuntime) waitForRollout(targetGen uint64, timeout time.Duration) (m
 	}
 }
 
-func writeCompiledPreview(out io.Writer, c mesh.CompiledCluster) error {
+func formatHostOrDash(host string) string {
+	if strings.TrimSpace(host) == "" {
+		return "-"
+	}
+	return host
+}
+
+func nodeHostMap(records []mesh.ClusterNodeRecord) map[string]string {
+	m := make(map[string]string, len(records))
+	for _, r := range records {
+		m[r.NodeID] = r.Status.Host
+	}
+	return m
+}
+
+func (rt meshRuntime) loadRolloutSummary() (mesh.RolloutSummary, error) {
+	meshDir := rt.meshDir()
+	cpSrv, err := mesh.NewControlPlaneServer(meshDir, nil)
+	if err != nil {
+		return mesh.RolloutSummary{}, err
+	}
+	st := cpSrv.StateSnapshot()
+	recs := make([]mesh.ClusterNodeRecord, 0, len(st.Nodes))
+	for _, r := range st.Nodes {
+		recs = append(recs, r)
+	}
+	metaMap, _ := mesh.LoadSubPushMetaMap(meshDir)
+	return mesh.BuildRolloutSummary(cpSrv.CompiledSnapshot(), recs, metaMap), nil
+}
+
+func writeCompiledPreview(out io.Writer, c mesh.CompiledCluster, hosts map[string]string) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "ClusterSpec 编译预览 · gen=%d · 节点 %d · 订阅 %d\n", c.DesiredGen, len(c.NodeSpecs), len(c.SubOrder))
 	ids := make([]string, 0, len(c.NodeSpecs))
@@ -1252,8 +1304,8 @@ func writeCompiledPreview(out io.Writer, c mesh.CompiledCluster) error {
 		for _, u := range ns.Upstreams {
 			ups = append(ups, u.Name)
 		}
-		fmt.Fprintf(&b, "  节点 %s (%s) · 协议 [%s] · 直出 %t · 上游 %d [%s]\n",
-			ns.NodeName, ns.Role, strings.Join(protos, ","), ns.AllowDirect, len(ups), strings.Join(ups, ","))
+		fmt.Fprintf(&b, "  节点 %-6s %-15s (%s) · 协议 [%s] · 直出 %t · 上游 %d [%s]\n",
+			ns.NodeName, formatHostOrDash(hosts[id]), ns.Role, strings.Join(protos, ","), ns.AllowDirect, len(ups), strings.Join(ups, ","))
 	}
 	for _, name := range c.SubOrder {
 		sub := c.Subscriptions[name]
@@ -1266,7 +1318,7 @@ func writeCompiledPreview(out io.Writer, c mesh.CompiledCluster) error {
 	return err
 }
 
-// --- mesh spec show / rollout status / nodes / node describe / set-role / events / status ---
+// --- mesh spec show / rollout status / nodes / node describe / set-role / kick / prune / events / status ---
 
 func (rt meshRuntime) cmdSpecShow(opts meshCLIOptions) error {
 	meshDir := rt.meshDir()
@@ -1277,7 +1329,12 @@ func (rt meshRuntime) cmdSpecShow(opts meshCLIOptions) error {
 				_, err = rt.stdout.Write(asJSON(c))
 				return err
 			}
-			return writeCompiledPreview(rt.stdout, c)
+			st := cpSrv.StateSnapshot()
+			recs := make([]mesh.ClusterNodeRecord, 0, len(st.Nodes))
+			for _, r := range st.Nodes {
+				recs = append(recs, r)
+			}
+			return writeCompiledPreview(rt.stdout, c, nodeHostMap(recs))
 		}
 		ns, err := mesh.LoadAgentSpec(meshDir)
 		if err != nil {
@@ -1346,8 +1403,8 @@ func writeRolloutText(out io.Writer, s mesh.RolloutSummary) error {
 		if n.Issue != "" {
 			extra = " · " + n.Issue
 		}
-		fmt.Fprintf(&b, "  %-6s %-4s %-5s %-8s proto=%-9s gen=%d/%d up=%-5s phase=%s%s\n",
-			n.NodeName, n.Region, n.Role, n.LeaseState, strings.Join(n.Protocols, ","), n.AppliedGen, n.DesiredGen, n.UpstreamsReady, n.Phase, extra)
+		fmt.Fprintf(&b, "  %-6s %-15s %-4s %-5s %-8s proto=%-9s gen=%d/%d up=%-5s phase=%s%s\n",
+			n.NodeName, formatHostOrDash(n.Host), n.Region, n.Role, n.LeaseState, strings.Join(n.Protocols, ","), n.AppliedGen, n.DesiredGen, n.UpstreamsReady, n.Phase, extra)
 	}
 	for _, sub := range s.Subscriptions {
 		status := "仅本地快照（未配置 Sub-Store 凭据）"
@@ -1392,10 +1449,10 @@ func (rt meshRuntime) cmdNodes(opts meshCLIOptions) error {
 		_, err = fmt.Fprintln(rt.stdout, "集群中暂无节点")
 		return err
 	}
-	fmt.Fprintf(rt.stdout, "%-6s %-6s %-6s %-8s %-10s %-10s %-8s %s\n", "NODE", "REGION", "ROLE", "LEASE", "PROTOCOLS", "GEN(A/D)", "UPSTREAM", "PHASE")
+	fmt.Fprintf(rt.stdout, "%-6s %-15s %-6s %-6s %-8s %-10s %-10s %-8s %s\n", "NODE", "IP", "REGION", "ROLE", "LEASE", "PROTOCOLS", "GEN(A/D)", "UPSTREAM", "PHASE")
 	for _, n := range summary.Nodes {
-		fmt.Fprintf(rt.stdout, "%-6s %-6s %-6s %-8s %-10s %d/%-8d %-8s %s\n",
-			n.NodeName, n.Region, n.Role, n.LeaseState, strings.Join(n.Protocols, ","), n.AppliedGen, n.DesiredGen, n.UpstreamsReady, n.Phase)
+		fmt.Fprintf(rt.stdout, "%-6s %-15s %-6s %-6s %-8s %-10s %d/%-8d %-8s %s\n",
+			n.NodeName, formatHostOrDash(n.Host), n.Region, n.Role, n.LeaseState, strings.Join(n.Protocols, ","), n.AppliedGen, n.DesiredGen, n.UpstreamsReady, n.Phase)
 	}
 	return nil
 }
@@ -1459,7 +1516,8 @@ func (rt meshRuntime) cmdNodeDescribe(opts meshCLIOptions) error {
 		return err
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "节点 %s (%s) · 地区 %s · 角色 %s · 租约 %s · 收敛 %s\n", rec.NodeName, rec.NodeID, rec.Region, rec.Role, rec.LeaseState, phase)
+	fmt.Fprintf(&b, "节点 %s (%s) · 公网 IP %s:%d · 地区 %s · 角色 %s · 租约 %s · 收敛 %s\n",
+		rec.NodeName, rec.NodeID, formatHostOrDash(rec.Status.Host), rec.Status.Port, rec.Region, rec.Role, rec.LeaseState, phase)
 	fmt.Fprintf(&b, "版本 · desired=%d seen=%d applied=%d · 修订 %s · 上报线路 %d 条\n", rec.DesiredSpec.DesiredGen, rec.Status.SeenGen, rec.Status.AppliedGen, rec.Status.ActiveRevision, len(rec.Status.PublishedRoutes))
 	b.WriteString("健康条件 (Conditions):\n")
 	for _, c := range rec.Status.Conditions {
@@ -1490,12 +1548,169 @@ func (rt meshRuntime) cmdNodeSetRole(opts meshCLIOptions) error {
 		return err
 	}
 	_ = fixMeshOwnership(rt.meshDir())
+	st := cpSrv.StateSnapshot()
+	var targetHost, targetName string
+	for _, rec := range st.Nodes {
+		if strings.EqualFold(rec.NodeName, opts.node) || rec.NodeID == opts.node {
+			targetHost = rec.Status.Host
+			targetName = rec.NodeName
+			break
+		}
+	}
+	if targetName == "" {
+		targetName = opts.node
+	}
+	rollout, _ := rt.loadRolloutSummary()
 	if opts.jsonOutput {
-		_, err = rt.stdout.Write(asJSON(object{"updated": true, "node": opts.node, "role": opts.role}))
+		_, err = rt.stdout.Write(asJSON(object{"updated": true, "node": targetName, "host": targetHost, "role": opts.role, "rollout": rollout}))
 		return err
 	}
-	_, err = fmt.Fprintf(rt.stdout, "已将节点 %s 的角色更新为 %s，并重新编译 ClusterSpec\n", opts.node, opts.role)
-	return err
+	_, _ = fmt.Fprintf(rt.stdout, "已将节点 %s (%s) 的角色更新为 %s，并重新编译 ClusterSpec\n", targetName, formatHostOrDash(targetHost), opts.role)
+	return writeRolloutText(rt.stdout, rollout)
+}
+
+func (rt meshRuntime) cmdNodeKick(opts meshCLIOptions) error {
+	if _, _, err := rt.requireControlPlane(); err != nil {
+		return err
+	}
+	if opts.node == "" {
+		return errors.New("请指定要踢出的节点编号，如 xrayctl mesh node kick US01 --apply")
+	}
+	meshDir := rt.meshDir()
+	cpSrv, err := mesh.NewControlPlaneServer(meshDir, nil)
+	if err != nil {
+		return err
+	}
+	st := cpSrv.StateSnapshot()
+	var target mesh.ClusterNodeRecord
+	found := false
+	for _, r := range st.Nodes {
+		if strings.EqualFold(r.NodeName, opts.node) || r.NodeID == opts.node {
+			target = r
+			found = true
+			break
+		}
+	}
+	if !found {
+		return fmt.Errorf("未找到集群节点 %q", opts.node)
+	}
+	if target.IsControlPlane {
+		return errors.New("不能踢出当前控制机自身，如需退群请执行 mesh leave")
+	}
+	if !opts.apply {
+		view := object{
+			"applied":     false,
+			"node_id":     target.NodeID,
+			"node_name":   target.NodeName,
+			"host":        target.Status.Host,
+			"region":      target.Region,
+			"role":        target.Role,
+			"lease_state": target.LeaseState,
+			"actions":     []string{"吊销该节点 mTLS 证书 (revoked.json)", "从集群节点列表移除记录", "重新编译 ClusterSpec 并触发全网入口摘除与 Sub-Store 同步"},
+		}
+		if opts.jsonOutput {
+			_, err = rt.stdout.Write(asJSON(view))
+			return err
+		}
+		_, err = fmt.Fprintf(rt.stdout, "预览 · 将踢出节点 %s (公网 IP %s · 地区 %s · 角色 %s · 租约 %s)\n将吊销其 mTLS 证书、移除节点记录并刷新全网入口与 Sub-Store，添加 --apply 执行。\n",
+			target.NodeName, formatHostOrDash(target.Status.Host), target.Region, target.Role, target.LeaseState)
+		return err
+	}
+
+	rec, err := cpSrv.KickNode(opts.node, "admin_kicked")
+	if err != nil {
+		return err
+	}
+	_ = fixMeshOwnership(meshDir)
+	_, _ = rt.dep.reconcileMeshNode(rt.statePath, true, true, rt.subClient)
+	rollout, _ := rt.loadRolloutSummary()
+	if opts.jsonOutput {
+		_, err = rt.stdout.Write(asJSON(object{
+			"applied":          true,
+			"kicked_node_id":   rec.NodeID,
+			"kicked_node_name": rec.NodeName,
+			"kicked_host":      rec.Status.Host,
+			"rollout":          rollout,
+		}))
+		return err
+	}
+	_, _ = fmt.Fprintf(rt.stdout, "已踢出节点 %s (公网 IP %s · ID %s)，证书已吊销并已触发全网摘除与订阅更新。\n",
+		rec.NodeName, formatHostOrDash(rec.Status.Host), rec.NodeID)
+	return writeRolloutText(rt.stdout, rollout)
+}
+
+func (rt meshRuntime) cmdNodePrune(opts meshCLIOptions) error {
+	if _, _, err := rt.requireControlPlane(); err != nil {
+		return err
+	}
+	meshDir := rt.meshDir()
+	cpSrv, err := mesh.NewControlPlaneServer(meshDir, nil)
+	if err != nil {
+		return err
+	}
+	st := cpSrv.StateSnapshot()
+	var candidates []mesh.ClusterNodeRecord
+	for _, r := range st.Nodes {
+		if !r.IsControlPlane && (r.LeaseState == mesh.LeaseRemoved || r.LeaseState == mesh.LeaseOffline) {
+			candidates = append(candidates, r)
+		}
+	}
+	slices.SortFunc(candidates, func(a, b mesh.ClusterNodeRecord) int {
+		return strings.Compare(a.NodeName, b.NodeName)
+	})
+	if len(candidates) == 0 {
+		if opts.jsonOutput {
+			_, err = rt.stdout.Write(asJSON(object{"applied": opts.apply, "pruned": []any{}}))
+			return err
+		}
+		_, err = fmt.Fprintln(rt.stdout, "当前集群没有需要清理的已移除/离线节点记录。")
+		return err
+	}
+	toView := func(recs []mesh.ClusterNodeRecord) []object {
+		out := make([]object, 0, len(recs))
+		for _, r := range recs {
+			out = append(out, object{
+				"node_id":     r.NodeID,
+				"node_name":   r.NodeName,
+				"host":        r.Status.Host,
+				"region":      r.Region,
+				"role":        r.Role,
+				"lease_state": r.LeaseState,
+			})
+		}
+		return out
+	}
+	if !opts.apply {
+		if opts.jsonOutput {
+			_, err = rt.stdout.Write(asJSON(object{"applied": false, "candidates": toView(candidates)}))
+			return err
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "预览 · 将清理以下 %d 个已移除/离线节点记录（添加 --apply 执行）：\n", len(candidates))
+		for _, r := range candidates {
+			fmt.Fprintf(&b, "  %-6s %-15s %-4s %-5s %s\n", r.NodeName, formatHostOrDash(r.Status.Host), r.Region, r.Role, r.LeaseState)
+		}
+		_, err = io.WriteString(rt.stdout, b.String())
+		return err
+	}
+	pruned, err := cpSrv.PruneRemovedNodes()
+	if err != nil {
+		return err
+	}
+	_ = fixMeshOwnership(meshDir)
+	_, _ = rt.dep.reconcileMeshNode(rt.statePath, true, true, rt.subClient)
+	rollout, _ := rt.loadRolloutSummary()
+	if opts.jsonOutput {
+		_, err = rt.stdout.Write(asJSON(object{"applied": true, "pruned": toView(pruned), "rollout": rollout}))
+		return err
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "已清理 %d 个已移除/离线节点记录：\n", len(pruned))
+	for _, r := range pruned {
+		fmt.Fprintf(&b, "  - %s (公网 IP %s · %s · %s)\n", r.NodeName, formatHostOrDash(r.Status.Host), r.Region, r.Role)
+	}
+	_, _ = io.WriteString(rt.stdout, b.String())
+	return writeRolloutText(rt.stdout, rollout)
 }
 
 func (rt meshRuntime) cmdEvents(opts meshCLIOptions) error {
@@ -1555,6 +1770,7 @@ func (rt meshRuntime) cmdStatus(opts meshCLIOptions) error {
 		"cluster_id":       id.ClusterID,
 		"node_id":          id.NodeID,
 		"node_name":        id.NodeName,
+		"host":             status.Host,
 		"region":           status.Region,
 		"role":             id.Role,
 		"is_control_plane": id.IsControlPlane,
@@ -1574,8 +1790,8 @@ func (rt meshRuntime) cmdStatus(opts meshCLIOptions) error {
 	if id.IsControlPlane {
 		kind = "控制机"
 	}
-	_, err = fmt.Fprintf(rt.stdout, "集群 %s · %s %s (%s) · 地区 %s · 角色 %s\nmTLS 证书到期 %s · 版本 applied=%d / desired=%d · 状态 %s · 协议冻结 %t\n",
-		id.ClusterID, kind, id.NodeName, id.NodeID, status.Region, id.Role, certExp.UTC().Format(time.RFC3339), status.AppliedGen, spec.DesiredGen, status.SyncPhase, policy.FreezeProtocols)
+	_, err = fmt.Fprintf(rt.stdout, "集群 %s · %s %s (%s) · 公网 IP %s · 地区 %s · 角色 %s\nmTLS 证书到期 %s · 版本 applied=%d / desired=%d · 状态 %s · 协议冻结 %t\n",
+		id.ClusterID, kind, id.NodeName, id.NodeID, formatHostOrDash(status.Host), status.Region, id.Role, certExp.UTC().Format(time.RFC3339), status.AppliedGen, spec.DesiredGen, status.SyncPhase, policy.FreezeProtocols)
 	return err
 }
 
@@ -1931,10 +2147,10 @@ func (rt meshRuntime) cmdRotateExit(opts meshCLIOptions) error {
 		Message: fmt.Sprintf("已轮换节点 %s 的集群专用出口凭据", id.NodeName),
 	})
 	if opts.jsonOutput {
-		_, err = rt.stdout.Write(asJSON(object{"applied": true, "node_name": id.NodeName, "active_revision": updated.id()}))
+		_, err = rt.stdout.Write(asJSON(object{"applied": true, "node_name": id.NodeName, "host": updated.Host, "active_revision": updated.id()}))
 		return err
 	}
-	_, err = fmt.Fprintf(rt.stdout, "已轮换节点 %s 的集群专用出口凭据，其余入口节点将在下次心跳同步后自动切换。\n", id.NodeName)
+	_, err = fmt.Fprintf(rt.stdout, "已轮换节点 %s (公网 IP %s) 的集群专用出口凭据，其余入口节点将在下次心跳同步后自动切换。\n", id.NodeName, formatHostOrDash(updated.Host))
 	return err
 }
 
@@ -1951,11 +2167,18 @@ func (rt meshRuntime) cmdRevoke(opts meshCLIOptions) error {
 		return err
 	}
 	if !opts.apply {
+		var host string
+		for _, r := range cpSrv.StateSnapshot().Nodes {
+			if strings.EqualFold(r.NodeName, opts.node) || r.NodeID == opts.node {
+				host = r.Status.Host
+				break
+			}
+		}
 		if opts.jsonOutput {
-			_, err = rt.stdout.Write(asJSON(object{"applied": false, "node": opts.node}))
+			_, err = rt.stdout.Write(asJSON(object{"applied": false, "node": opts.node, "host": host}))
 			return err
 		}
-		_, err = fmt.Fprintf(rt.stdout, "预览 · 将吊销节点 %s 证书并从全网入口与 Sub-Store 摘除，添加 --apply 执行\n", opts.node)
+		_, err = fmt.Fprintf(rt.stdout, "预览 · 将吊销节点 %s (公网 IP %s) 证书并从全网入口与 Sub-Store 摘除，添加 --apply 执行\n", opts.node, formatHostOrDash(host))
 		return err
 	}
 	rec, err := cpSrv.RevokeNode(opts.node, "admin_revoked")
@@ -1965,12 +2188,13 @@ func (rt meshRuntime) cmdRevoke(opts meshCLIOptions) error {
 	_ = fixMeshOwnership(meshDir)
 	// Trigger immediate local sync & Sub-Store update on control plane.
 	_, _ = rt.dep.reconcileMeshNode(rt.statePath, true, true, rt.subClient)
+	rollout, _ := rt.loadRolloutSummary()
 	if opts.jsonOutput {
-		_, err = rt.stdout.Write(asJSON(object{"applied": true, "revoked_node_id": rec.NodeID, "revoked_node_name": rec.NodeName}))
+		_, err = rt.stdout.Write(asJSON(object{"applied": true, "revoked_node_id": rec.NodeID, "revoked_node_name": rec.NodeName, "revoked_host": rec.Status.Host, "rollout": rollout}))
 		return err
 	}
-	_, err = fmt.Fprintf(rt.stdout, "已吊销节点 %s (%s) 并触发全网摘除。\n", rec.NodeName, rec.NodeID)
-	return err
+	_, _ = fmt.Fprintf(rt.stdout, "已吊销节点 %s (公网 IP %s · ID %s) 并触发全网摘除。\n", rec.NodeName, formatHostOrDash(rec.Status.Host), rec.NodeID)
+	return writeRolloutText(rt.stdout, rollout)
 }
 
 // --- Hidden daemon entrypoints: mesh _agent & mesh _issuer ---

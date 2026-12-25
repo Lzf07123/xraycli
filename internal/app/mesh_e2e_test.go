@@ -853,3 +853,74 @@ func TestAutoDetectPublicIPv4AndControlPlaneDirectPublicIP(t *testing.T) {
 		t.Fatalf("expected token create to upgrade legacy domain endpoint to public IPv4 198.51.100.200, got %q", payload2.Endpoint)
 	}
 }
+
+func TestMeshNodeKickPruneAndPublicIPReporting(t *testing.T) {
+	cpRT, _, _ := newMockMeshRuntime(t, "198.51.100.10", "HK")
+	if _, err := runMeshCapture(t, cpRT, "", "init", "--role", "entry", "--json"); err != nil {
+		t.Fatalf("mesh init failed: %v", err)
+	}
+
+	// Add two member records (US01 Ready, US02 Removed/Offline) into cluster state.
+	cpSrv, err := mesh.NewControlPlaneServer(cpRT.meshDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := cpSrv.StateSnapshot()
+	now := time.Now().UTC()
+	st.UsedNames["US01"] = true
+	st.UsedNames["US02"] = true
+	st.Nodes["us01-node-id"] = mesh.ClusterNodeRecord{
+		NodeID: "us01-node-id", NodeName: "US01", Region: "US", Role: mesh.RoleExit,
+		LeaseState: mesh.LeaseReady, JoinedAt: now, LastHeartbeat: now,
+		Status: mesh.NodeStatus{NodeID: "us01-node-id", NodeName: "US01", Region: "US", Role: mesh.RoleExit, Host: "203.0.113.51", Port: 54433, SyncPhase: mesh.PhaseConverged},
+	}
+	st.Nodes["us02-node-id"] = mesh.ClusterNodeRecord{
+		NodeID: "us02-node-id", NodeName: "US02", Region: "US", Role: mesh.RoleExit,
+		LeaseState: mesh.LeaseRemoved, JoinedAt: now, LastHeartbeat: now.Add(-time.Hour), OfflineSince: now.Add(-time.Hour),
+		Status: mesh.NodeStatus{NodeID: "us02-node-id", NodeName: "US02", Region: "US", Role: mesh.RoleExit, Host: "203.0.113.52", Port: 54433, SyncPhase: mesh.PhaseOffline},
+	}
+	if err := cpSrv.InitState(st); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. mesh nodes, rollout status, and node describe all include public IPv4!
+	nodesOut, err := runMeshCapture(t, cpRT, "", "nodes")
+	if err != nil || !strings.Contains(nodesOut, "198.51.100.10") || !strings.Contains(nodesOut, "203.0.113.51") || !strings.Contains(nodesOut, "203.0.113.52") {
+		t.Fatalf("mesh nodes must show public IPs:\n%s (err=%v)", nodesOut, err)
+	}
+	rolloutOut, err := runMeshCapture(t, cpRT, "", "rollout", "status")
+	if err != nil || !strings.Contains(rolloutOut, "198.51.100.10") || !strings.Contains(rolloutOut, "203.0.113.51") {
+		t.Fatalf("mesh rollout status must show public IPs:\n%s (err=%v)", rolloutOut, err)
+	}
+	descOut, err := runMeshCapture(t, cpRT, "", "node", "describe", "US01")
+	if err != nil || !strings.Contains(descOut, "203.0.113.51:54433") {
+		t.Fatalf("mesh node describe must show public IP:\n%s (err=%v)", descOut, err)
+	}
+
+	// 2. mesh node kick preview (default dry-run) prints public IP and preserves node.
+	kickPreview, err := runMeshCapture(t, cpRT, "", "node", "kick", "US01")
+	if err != nil || !strings.Contains(kickPreview, "203.0.113.51") || !strings.Contains(kickPreview, "--apply") {
+		t.Fatalf("mesh node kick preview unexpected:\n%s (err=%v)", kickPreview, err)
+	}
+	if cpSrv2, _ := mesh.NewControlPlaneServer(cpRT.meshDir(), nil); len(cpSrv2.StateSnapshot().Nodes) != 3 {
+		t.Fatal("dry-run kick must not remove node")
+	}
+
+	// 3. mesh kick US01 --apply (shortcut alias + positional arg) revokes & deletes US01 and reports IPs.
+	kickOut, err := runMeshCapture(t, cpRT, "", "kick", "US01", "--apply")
+	if err != nil || !strings.Contains(kickOut, "203.0.113.51") || !strings.Contains(kickOut, "198.51.100.10") {
+		t.Fatalf("mesh kick --apply failed or missing public IPs:\n%s (err=%v)", kickOut, err)
+	}
+	if strings.Contains(kickOut, "US01   203.0.113.51") {
+		t.Fatalf("kicked node US01 should no longer appear in remaining rollout:\n%s", kickOut)
+	}
+
+	// 4. mesh node prune --apply cleans up Removed/Offline US02 and prints its public IP + converged rollout.
+	pruneOut, err := runMeshCapture(t, cpRT, "", "node", "prune", "--apply")
+	if err != nil || !strings.Contains(pruneOut, "US02") || !strings.Contains(pruneOut, "203.0.113.52") || !strings.Contains(pruneOut, "198.51.100.10") {
+		t.Fatalf("mesh node prune --apply failed:\n%s (err=%v)", pruneOut, err)
+	}
+	if cpSrv3, _ := mesh.NewControlPlaneServer(cpRT.meshDir(), nil); len(cpSrv3.StateSnapshot().Nodes) != 1 {
+		t.Fatalf("expected only control plane HK01 remaining after kick+prune, got %d", len(cpSrv3.StateSnapshot().Nodes))
+	}
+}

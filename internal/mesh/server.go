@@ -569,6 +569,9 @@ func (s *ControlPlaneServer) ReloadFromDisk() error {
 	if s.state.UsedNames == nil {
 		s.state.UsedNames = map[string]bool{}
 	}
+	if s.state.DeletedNodeIDs == nil {
+		s.state.DeletedNodeIDs = map[string]time.Time{}
+	}
 	if info, err := os.Stat(s.SpecPath); err == nil {
 		if spec, err := LoadClusterSpecFile(s.SpecPath); err == nil {
 			s.spec = &spec
@@ -598,7 +601,22 @@ func (s *ControlPlaneServer) syncDiskChangesLocked() {
 					s.state.ControlPlanes = slices.Clone(diskSt.ControlPlanes)
 					reloaded = true
 				}
+				if len(diskSt.DeletedNodeIDs) > 0 {
+					if s.state.DeletedNodeIDs == nil {
+						s.state.DeletedNodeIDs = map[string]time.Time{}
+					}
+					for delID, delAt := range diskSt.DeletedNodeIDs {
+						s.state.DeletedNodeIDs[delID] = delAt
+						if _, exists := s.state.Nodes[delID]; exists {
+							delete(s.state.Nodes, delID)
+							reloaded = true
+						}
+					}
+				}
 				for id, dRec := range diskSt.Nodes {
+					if _, deleted := s.state.DeletedNodeIDs[id]; deleted {
+						continue
+					}
 					if cur, ok := s.state.Nodes[id]; ok {
 						if cur.Role != dRec.Role {
 							cur.Role = dRec.Role
@@ -653,6 +671,9 @@ func (s *ControlPlaneServer) InitState(st ClusterState) error {
 	}
 	if st.UsedNames == nil {
 		st.UsedNames = map[string]bool{}
+	}
+	if st.DeletedNodeIDs == nil {
+		st.DeletedNodeIDs = map[string]time.Time{}
 	}
 	st.UpdatedAt = s.now()
 	s.state = st
@@ -762,7 +783,7 @@ func (s *ControlPlaneServer) SetNodeRole(nodeName, newRole string) error {
 		_ = s.Events.Append(Event{
 			Timestamp: s.now(), Level: "info", Type: "RoleChanged",
 			NodeID: rec.NodeID, NodeName: rec.NodeName,
-			Message: fmt.Sprintf("节点 %s 角色从 %s 变更为 %s", rec.NodeName, oldRole, newRole),
+			Message: fmt.Sprintf("节点 %s (ip=%s) 角色从 %s 变更为 %s", rec.NodeName, rec.Status.Host, oldRole, newRole),
 		})
 	}
 	if cb != nil {
@@ -824,13 +845,141 @@ func (s *ControlPlaneServer) RevokeNode(nodeName, reason string) (ClusterNodeRec
 		_ = s.Events.Append(Event{
 			Timestamp: s.now(), Level: "warn", Type: "NodeRevoked",
 			NodeID: target.NodeID, NodeName: target.NodeName, Reason: reason,
-			Message: fmt.Sprintf("已吊销节点 %s (%s) 证书并从集群摘除", target.NodeName, target.NodeID),
+			Message: fmt.Sprintf("已吊销节点 %s (ip=%s, id=%s) 证书并从集群摘除", target.NodeName, target.Status.Host, target.NodeID),
 		})
 	}
 	if cb != nil {
 		cb(stateCopy, compiledCopy)
 	}
 	return target, nil
+}
+
+// KickNode revokes a member node's certificate (preventing silent reconnection),
+// completely removes its node record from cluster state, preserves its retired
+// NodeName in UsedNames, and recompiles ClusterSpec immediately.
+func (s *ControlPlaneServer) KickNode(nodeName, reason string) (ClusterNodeRecord, error) {
+	s.mu.Lock()
+	var target ClusterNodeRecord
+	found := false
+	for _, rec := range s.state.Nodes {
+		if strings.EqualFold(rec.NodeName, nodeName) || rec.NodeID == nodeName {
+			target = rec
+			found = true
+			break
+		}
+	}
+	if !found {
+		s.mu.Unlock()
+		return ClusterNodeRecord{}, fmt.Errorf("未找到集群节点 %q", nodeName)
+	}
+	if target.IsControlPlane {
+		s.mu.Unlock()
+		return ClusterNodeRecord{}, errors.New("不能踢出当前控制机自身，如需退群请执行 mesh leave")
+	}
+	now := s.now()
+	revoked, err := LoadRevokedStore(s.RevokedPath)
+	if err != nil {
+		s.mu.Unlock()
+		return ClusterNodeRecord{}, err
+	}
+	revoked.Revoke(target.NodeID, target.NodeName, reason, now)
+	if err := SaveRevokedStore(s.RevokedPath, revoked); err != nil {
+		s.mu.Unlock()
+		return ClusterNodeRecord{}, err
+	}
+	if s.state.UsedNames == nil {
+		s.state.UsedNames = map[string]bool{}
+	}
+	if s.state.DeletedNodeIDs == nil {
+		s.state.DeletedNodeIDs = map[string]time.Time{}
+	}
+	s.state.UsedNames[target.NodeName] = true
+	s.state.DeletedNodeIDs[target.NodeID] = now
+	delete(s.state.Nodes, target.NodeID)
+	if s.spec != nil {
+		s.state.SpecGen++
+		if compiled, err := s.compileLocked(); err == nil {
+			s.compiled = compiled
+		}
+	}
+	s.state.UpdatedAt = now
+	err = s.saveStateLocked()
+	stateCopy := s.cloneStateLocked()
+	compiledCopy := s.compiled
+	cb := s.OnStateChanged
+	s.mu.Unlock()
+	if err != nil {
+		return ClusterNodeRecord{}, err
+	}
+	if s.Events != nil {
+		_ = s.Events.Append(Event{
+			Timestamp: now, Level: "warn", Type: "NodeKicked",
+			NodeID: target.NodeID, NodeName: target.NodeName, Reason: reason,
+			Message: fmt.Sprintf("已踢出节点 %s (ip=%s, id=%s)，证书已吊销并从集群移除", target.NodeName, target.Status.Host, target.NodeID),
+		})
+	}
+	if cb != nil {
+		cb(stateCopy, compiledCopy)
+	}
+	return target, nil
+}
+
+// PruneRemovedNodes deletes all non-control-plane Removed/Offline node records
+// from cluster state and recompiles ClusterSpec.
+func (s *ControlPlaneServer) PruneRemovedNodes() ([]ClusterNodeRecord, error) {
+	s.mu.Lock()
+	now := s.now()
+	if s.state.DeletedNodeIDs == nil {
+		s.state.DeletedNodeIDs = map[string]time.Time{}
+	}
+	var pruned []ClusterNodeRecord
+	for id, rec := range s.state.Nodes {
+		if rec.IsControlPlane {
+			continue
+		}
+		if rec.LeaseState == LeaseRemoved || rec.LeaseState == LeaseOffline {
+			pruned = append(pruned, rec)
+			s.state.UsedNames[rec.NodeName] = true
+			s.state.DeletedNodeIDs[id] = now
+			delete(s.state.Nodes, id)
+		}
+	}
+	if len(pruned) == 0 {
+		s.mu.Unlock()
+		return nil, nil
+	}
+	slices.SortFunc(pruned, func(a, b ClusterNodeRecord) int {
+		return strings.Compare(a.NodeName, b.NodeName)
+	})
+	if s.spec != nil {
+		s.state.SpecGen++
+		if compiled, err := s.compileLocked(); err == nil {
+			s.compiled = compiled
+		}
+	}
+	s.state.UpdatedAt = now
+	err := s.saveStateLocked()
+	stateCopy := s.cloneStateLocked()
+	compiledCopy := s.compiled
+	cb := s.OnStateChanged
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if s.Events != nil {
+		var labels []string
+		for _, r := range pruned {
+			labels = append(labels, fmt.Sprintf("%s(%s)", r.NodeName, r.Status.Host))
+		}
+		_ = s.Events.Append(Event{
+			Timestamp: now, Level: "info", Type: "NodesPruned",
+			Message: fmt.Sprintf("已清理 %d 个已下线/已移除节点记录：%s", len(pruned), strings.Join(labels, ", ")),
+		})
+	}
+	if cb != nil {
+		cb(stateCopy, compiledCopy)
+	}
+	return pruned, nil
 }
 
 // TickLeases executes the Node Lease state machine transitions:
@@ -851,7 +1000,34 @@ func (s *ControlPlaneServer) TickLeases(now time.Time) bool {
 	var events []Event
 
 	for id, rec := range s.state.Nodes {
-		if rec.IsControlPlane || rec.LeaseState == LeaseRemoved || rec.LeaseState == LeaseDraining {
+		if rec.IsControlPlane || rec.LeaseState == LeaseDraining {
+			continue
+		}
+		if rec.LeaseState == LeaseRemoved {
+			removedAt := rec.OfflineSince
+			if removedAt.IsZero() {
+				removedAt = rec.DrainingSince
+			}
+			if removedAt.IsZero() {
+				removedAt = rec.LastHeartbeat
+			}
+			gcAfter := maint.TombstoneTTL.Duration
+			if gcAfter <= 0 {
+				gcAfter = 24 * time.Hour
+			}
+			if !removedAt.IsZero() && now.Sub(removedAt) >= gcAfter {
+				if s.state.DeletedNodeIDs == nil {
+					s.state.DeletedNodeIDs = map[string]time.Time{}
+				}
+				s.state.DeletedNodeIDs[id] = now.UTC()
+				delete(s.state.Nodes, id)
+				changed = true
+				events = append(events, Event{
+					Timestamp: now.UTC(), Level: "info", Type: "NodePruned",
+					NodeID: rec.NodeID, NodeName: rec.NodeName, Reason: "removed_gc_expired",
+					Message: fmt.Sprintf("已自动清理超过保留期 (%s) 的离线节点记录 %s (ip=%s)", gcAfter, rec.NodeName, rec.Status.Host),
+				})
+			}
 			continue
 		}
 		if rec.LastHeartbeat.IsZero() {
@@ -869,7 +1045,7 @@ func (s *ControlPlaneServer) TickLeases(now time.Time) bool {
 			events = append(events, Event{
 				Timestamp: now.UTC(), Level: "error", Type: "NodeOffline",
 				NodeID: rec.NodeID, NodeName: rec.NodeName, Reason: "offline_grace_exceeded",
-				Message: fmt.Sprintf("节点 %s 持续失联 %s（超过宽限期 %s），已判定离线并从上游与订阅摘除", rec.NodeName, age.Round(time.Second), offlineAfter),
+				Message: fmt.Sprintf("节点 %s (ip=%s) 持续失联 %s（超过宽限期 %s），已判定离线并从上游与订阅摘除", rec.NodeName, rec.Status.Host, age.Round(time.Second), offlineAfter),
 			})
 		} else if age >= suspectAfter && rec.LeaseState == LeaseReady {
 			rec.LeaseState = LeaseSuspect
@@ -879,7 +1055,7 @@ func (s *ControlPlaneServer) TickLeases(now time.Time) bool {
 			events = append(events, Event{
 				Timestamp: now.UTC(), Level: "warn", Type: "NodeSuspect",
 				NodeID: rec.NodeID, NodeName: rec.NodeName, Reason: "heartbeat_missed",
-				Message: fmt.Sprintf("节点 %s 连续 %d 次未续约心跳，进入 Suspect 观察期（保持现有转发不重启）", rec.NodeName, rec.MissedHeartbeats),
+				Message: fmt.Sprintf("节点 %s (ip=%s) 连续 %d 次未续约心跳，进入 Suspect 观察期（保持现有转发不重启）", rec.NodeName, rec.Status.Host, rec.MissedHeartbeats),
 			})
 		}
 	}
@@ -1053,7 +1229,7 @@ func (s *ControlPlaneServer) handleBootstrap(w http.ResponseWriter, r *http.Requ
 		_ = s.Events.Append(Event{
 			Timestamp: now, Level: "info", Type: "NodeJoined",
 			NodeID: rec.NodeID, NodeName: rec.NodeName,
-			Message: fmt.Sprintf("节点 %s (地区=%s, 角色=%s) 完成 TLS Bootstrapping 加入集群", rec.NodeName, rec.Region, rec.Role),
+			Message: fmt.Sprintf("节点 %s (ip=%s, 地区=%s, 角色=%s) 完成 TLS Bootstrapping 加入集群", rec.NodeName, rec.Status.Host, rec.Region, rec.Role),
 		})
 	}
 	if cb != nil {
@@ -1153,7 +1329,7 @@ func (s *ControlPlaneServer) handleHeartbeat(w http.ResponseWriter, r *http.Requ
 		ev = &Event{
 			Timestamp: now, Level: "info", Type: "NodeDraining",
 			NodeID: rec.NodeID, NodeName: rec.NodeName,
-			Message: fmt.Sprintf("节点 %s 主动通告下线 (draining)，已立即从上游与订阅摘除", rec.NodeName),
+			Message: fmt.Sprintf("节点 %s (ip=%s) 主动通告下线 (draining)，已立即从上游与订阅摘除", rec.NodeName, rec.Status.Host),
 		}
 	} else {
 		rec.LeaseState = LeaseReady
@@ -1162,7 +1338,7 @@ func (s *ControlPlaneServer) handleHeartbeat(w http.ResponseWriter, r *http.Requ
 			ev = &Event{
 				Timestamp: now, Level: "info", Type: "NodeRecovered",
 				NodeID: rec.NodeID, NodeName: rec.NodeName,
-				Message: fmt.Sprintf("节点 %s 心跳恢复（%s → Ready）", rec.NodeName, prevLease),
+				Message: fmt.Sprintf("节点 %s (ip=%s) 心跳恢复（%s → Ready）", rec.NodeName, rec.Status.Host, prevLease),
 			}
 		}
 	}

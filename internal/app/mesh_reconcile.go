@@ -292,6 +292,7 @@ func buildNodeStatus(
 type meshSyncResult struct {
 	Applied          bool              `json:"applied"`
 	NodeName         string            `json:"node_name"`
+	Host             string            `json:"host,omitempty"`
 	DesiredGen       uint64            `json:"desired_gen"`
 	AppliedGen       uint64            `json:"applied_gen"`
 	Phase            mesh.SyncPhase    `json:"phase"`
@@ -352,6 +353,7 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 	res := meshSyncResult{
 		Applied:    apply,
 		NodeName:   id.NodeName,
+		Host:       current.Host,
 		DesiredGen: spec.DesiredGen,
 		AppliedGen: prevStatus.AppliedGen,
 		Phase:      mesh.PhasePending,
@@ -381,6 +383,31 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 		res.Warnings = append(res.Warnings, "处于常规重启冷却期 (restartCooldown)，稍后重试")
 		st := buildNodeStatus(current, id, spec, prevStatus.AppliedGen, prevStatus.AppliedHash, mesh.PhasePending, "cooldown", "处于常规重启冷却期", nil, 0, plan.Hy2Action == mesh.Hy2Frozen, true, "", now)
 		_ = mesh.SaveAgentStatus(meshDir, st)
+		return res, nil
+	}
+
+	// Fast no-op path: if local node is already converged on the exact same
+	// DesiredGen/DesiredHash with zero data-plane changes, avoid taking the
+	// deployment state lock and re-running Xray verification; still refresh
+	// control-plane subscriptions so external Sub-Store stays up to date.
+	if !plan.HasChanges && len(plan.WarningReasons) == 0 && prevStatus.SyncPhase == mesh.PhaseConverged &&
+		prevStatus.AppliedGen == spec.DesiredGen && prevStatus.AppliedHash == spec.DesiredHash &&
+		current.Mesh != nil && (!plan.ExposeExit || current.Mesh.ExitUUID != "") && (!plan.ExposeHy2Exit || current.Mesh.ExitHy2Auth != "") {
+		newStatus := buildNodeStatus(current, id, spec, spec.DesiredGen, spec.DesiredHash, mesh.PhaseConverged, "converged", "", nil, 0, plan.Hy2Action == mesh.Hy2Frozen, true, "", now)
+		if err := mesh.SaveAgentStatus(meshDir, newStatus); err != nil {
+			return res, err
+		}
+		_ = fixMeshOwnership(meshDir)
+		res.AppliedGen = spec.DesiredGen
+		res.Phase = mesh.PhaseConverged
+		res.ActiveRevision = current.id()
+		if id.IsControlPlane {
+			pushed, subErrs := publishControlPlaneSubscriptions(meshDir, id.NodeID, &newStatus, subClient, false, "")
+			res.SubStorePushed = pushed
+			if len(subErrs) > 0 {
+				res.SubStoreErrors = subErrs
+			}
+		}
 		return res, nil
 	}
 
@@ -501,16 +528,47 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 		req.rotateHy2Cert = true
 	}
 
-	// Run transactional deployment.up().
-	updated, upErr := d.up(req)
+	// Run transactional deployment.up(), briefly retrying transient lock_busy
+	// contention when foreground CLI and background xrayctl-sync overlap.
+	var updated node
+	var upErr error
+	for attempt := 0; attempt < 4; attempt++ {
+		updated, upErr = d.up(req)
+		if upErr == nil || classifySyncError(upErr) != "lock_busy" {
+			break
+		}
+		if attempt < 3 {
+			time.Sleep(time.Duration(attempt+1) * time.Second)
+		}
+	}
 	if upErr != nil {
+		reason := classifySyncError(upErr)
+		if reason == "lock_busy" {
+			// Another xrayctl process is holding the state lock; do not misreport
+			// a SyncRollback or overwrite an already-Converged node status with Failed.
+			_ = evLog.Append(mesh.Event{
+				Timestamp: now, Level: "warn", Type: "SyncDeferred",
+				NodeID: id.NodeID, NodeName: id.NodeName, Reason: reason,
+				Message: fmt.Sprintf("协调应用 gen=%d (ip=%s) 暂缓：已有其他 xrayctl 进程持有状态锁，将在下轮自动重试", spec.DesiredGen, current.Host),
+			})
+			res.Warnings = append(res.Warnings, "状态锁正被另一进程占用，已自动延后重试")
+			res.ActiveRevision = current.id()
+			if prevStatus.SyncPhase == mesh.PhaseConverged {
+				res.Phase = mesh.PhaseConverged
+			} else {
+				res.Phase = mesh.PhasePending
+			}
+			if !forceCooldown {
+				return res, nil
+			}
+			return res, upErr
+		}
 		// Deployment rolled back and preserved the previous revision.
 		// Never advance applied_gen; report structured Failed status!
-		reason := classifySyncError(upErr)
 		_ = evLog.Append(mesh.Event{
 			Timestamp: now, Level: "error", Type: "SyncRollback",
 			NodeID: id.NodeID, NodeName: id.NodeName, Reason: reason,
-			Message: fmt.Sprintf("协调应用 gen=%d 失败并回滚保留旧修订：%s", spec.DesiredGen, upErr.Error()),
+			Message: fmt.Sprintf("协调应用 gen=%d (ip=%s) 失败并回滚保留旧修订：%s", spec.DesiredGen, current.Host, upErr.Error()),
 		})
 		st := buildNodeStatus(current, id, spec, prevStatus.AppliedGen, prevStatus.AppliedHash, mesh.PhaseFailed, reason, upErr.Error(), upstreamIssues, hy2FallbackPort, plan.Hy2Action == mesh.Hy2Frozen, true, "", now)
 		st.RetryAfter = now.Add(2 * time.Minute)
@@ -568,9 +626,10 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 	_ = evLog.Append(mesh.Event{
 		Timestamp: now, Level: "info", Type: "SpecApplied",
 		NodeID: id.NodeID, NodeName: id.NodeName,
-		Message: fmt.Sprintf("节点 %s 已生效 gen=%d (phase=%s, 上报线路=%d)", id.NodeName, spec.DesiredGen, phase, len(newStatus.PublishedRoutes)),
+		Message: fmt.Sprintf("节点 %s (ip=%s) 已生效 gen=%d (phase=%s, 上报线路=%d)", id.NodeName, updated.Host, spec.DesiredGen, phase, len(newStatus.PublishedRoutes)),
 	})
 
+	res.Host = updated.Host
 	res.AppliedGen = spec.DesiredGen
 	res.Phase = phase
 	res.ActiveRevision = updated.id()

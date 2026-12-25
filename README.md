@@ -90,9 +90,11 @@ sudo /usr/local/bin/xrayctl status --json=false
 /usr/local/bin/xrayctl up --auto-sni --tag TW
 # （粘贴步骤 3 输出的 heredoc 加入命令执行）
 
-# 5. 查看全网收敛状态、单节点 6 项 Conditions 与全局巡检
+# 5. 查看全网收敛状态、单节点 6 项 Conditions、全局巡检与踢出/清理节点
 /usr/local/bin/xrayctl mesh rollout status
 /usr/local/bin/xrayctl mesh node describe HK01
+/usr/local/bin/xrayctl mesh node kick US01 --apply   # 吊销证书并踢出节点（加 --apply 执行，默认预览）
+/usr/local/bin/xrayctl mesh node prune --apply       # 一键清理已移除/离线脏节点记录
 /usr/local/bin/xrayctl doctor --cluster
 ```
 

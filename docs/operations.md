@@ -381,7 +381,8 @@ sudo /usr/local/bin/xrayctl uninstall --purge --apply
 - 集群托管上游在 `upstream list [--json]` 中标记 `source: "mesh"`、`peer_id` 与 `peer_status`，禁止直接 `upstream update` / `remove`；可通过 `upstream policy set --exclude-peer TW01` 排除、`upstream detach --name TW01` 转为静态接管，或 `mesh policy local --freeze-protocols` 冻结单机协议变更。
 - `upstream clear` 默认仅清理静态上游、保留托管上游；如需连同托管上游一并清除请显式加 `--include-managed`。
 - `list --cluster [--sub 订阅名] [--node 编号] [--role 角色]` 与 `export --cluster [--sub 订阅名] [--format 格式]` 在控制机按订阅查看或导出已验证生效的集群线路。
-- 退群恢复单机独立模式：`sudo /usr/local/bin/xrayctl mesh leave --apply`；彻底卸载时 `uninstall --purge --apply` 会自动清理集群守护单元与 `/var/lib/xrayctl/mesh/` 目录。
+- 踢出/清理节点：控制机执行 `/usr/local/bin/xrayctl mesh node kick <节点编号> --apply`（或简写 `mesh kick <节点编号> --apply`）立即吊销其 mTLS 证书、移除节点记录并同步更新全网入口与 Sub-Store；执行 `/usr/local/bin/xrayctl mesh node prune --apply` 一键清理已离线/已移除的僵尸节点记录（超过 `tombstoneTTL` 默认 168h 的记录也会自动清理）。
+- 退群恢复单机独立模式：`/usr/local/bin/xrayctl mesh leave --apply`；彻底卸载时 `uninstall --purge --apply` 会自动清理集群守护单元与 `/var/lib/xrayctl/mesh/` 目录。
 
 ## 独立选参
 

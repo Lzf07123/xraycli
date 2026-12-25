@@ -399,6 +399,7 @@ type SubPushMeta struct {
 type RolloutNodeRow struct {
 	NodeName       string     `json:"node_name"`
 	NodeID         string     `json:"node_id"`
+	Host           string     `json:"host,omitempty"`
 	Region         string     `json:"region,omitempty"`
 	Role           string     `json:"role"`
 	LeaseState     LeaseState `json:"lease_state"`
@@ -511,6 +512,7 @@ func BuildRolloutSummary(compiled CompiledCluster, records []ClusterNodeRecord, 
 		summary.Nodes = append(summary.Nodes, RolloutNodeRow{
 			NodeName:       rec.NodeName,
 			NodeID:         rec.NodeID,
+			Host:           rec.Status.Host,
 			Region:         rec.Region,
 			Role:           rec.Role,
 			LeaseState:     rec.LeaseState,

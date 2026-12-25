@@ -675,6 +675,7 @@ type ClusterState struct {
 	NextSeq        map[string]int               `json:"next_seq"`
 	UsedNames      map[string]bool              `json:"used_names"`
 	Nodes          map[string]ClusterNodeRecord `json:"nodes"`
+	DeletedNodeIDs map[string]time.Time         `json:"deleted_node_ids,omitempty"`
 	LastCompiledAt time.Time                    `json:"last_compiled_at,omitempty"`
 	UpdatedAt      time.Time                    `json:"updated_at"`
 }
