@@ -18,10 +18,11 @@ import (
 	"time"
 
 	"xrayctl/internal/mesh"
+	"xrayctl/internal/probe"
 )
 
 const meshHelp = `xrayctl mesh · 集群自动发现、协议编排与声明式上游维护
-  mesh init [--role entry|exit|relay|none] [--name 编号] [--dry-run] [--json]
+  mesh init [--role entry|exit|relay|none] [--name 编号] [--control-host 公网IPv4] [--dry-run] [--json]
   mesh token create [--role auto|exit|entry|relay] [--name 编号] [--ttl 30m] [--uses 1] [--print-join-command] [--out 文件] [--json]
   mesh token list [--json]
   mesh token revoke --id 令牌编号 [--json]
@@ -48,32 +49,35 @@ const meshHelp = `xrayctl mesh · 集群自动发现、协议编排与声明式�
 // meshRuntime holds injectable dependencies for testing mesh CLI commands
 // end-to-end without requiring root, systemd, or public network access.
 type meshRuntime struct {
-	statePath    string
-	dep          deployment
-	systemd      meshSystemd
-	subClient    *mesh.SubStoreClient
-	issuerSocket string
-	dialOverride func(ep mesh.ControlPlaneEndpoint) (mesh.DialFunc, func(), error)
-	stdin        io.Reader
-	stdout       io.Writer
-	skipPlatform bool
+	statePath      string
+	dep            deployment
+	systemd        meshSystemd
+	subClient      *mesh.SubStoreClient
+	issuerSocket   string
+	detectPublicIP func(context.Context) (string, error)
+	dialOverride   func(ep mesh.ControlPlaneEndpoint) (mesh.DialFunc, func(), error)
+	stdin          io.Reader
+	stdout         io.Writer
+	skipPlatform   bool
 }
 
 func defaultMeshRuntime(d deployment, statePath string) meshRuntime {
 	return meshRuntime{
-		statePath:    statePath,
-		dep:          d,
-		systemd:      defaultMeshSystemd(),
-		subClient:    &mesh.SubStoreClient{},
-		issuerSocket: mesh.DefaultIssuerSocket,
-		stdin:        os.Stdin,
-		stdout:       os.Stdout,
+		statePath:      statePath,
+		dep:            d,
+		systemd:        defaultMeshSystemd(),
+		subClient:      &mesh.SubStoreClient{},
+		issuerSocket:   mesh.DefaultIssuerSocket,
+		detectPublicIP: probe.DetectPublicIPv4,
+		stdin:          os.Stdin,
+		stdout:         os.Stdout,
 	}
 }
 
 type meshCLIOptions struct {
 	role             string
 	name             string
+	controlHost      string
 	ttl              string
 	uses             int
 	printJoinCommand bool
@@ -105,6 +109,7 @@ func buildMeshFlagSet(subAction string, opts *meshCLIOptions) (*flag.FlagSet, bo
 	case "init":
 		fs.StringVar(&opts.role, "role", mesh.RoleEntry, "控制机兼任的数据面角色: entry|exit|relay|none")
 		fs.StringVar(&opts.name, "name", "", "显式指定集群识别编号（如 HK01）")
+		fs.StringVar(&opts.controlHost, "control-host", "", "显式指定控制机公网 IPv4（默认自动探测本机外部公网 IPv4）")
 		fs.BoolVar(&opts.dryRun, "dry-run", false, "仅预览初始化结果，不写入文件或服务")
 		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出结果")
 	case "token create":
@@ -332,6 +337,31 @@ func (rt meshRuntime) meshDir() string {
 
 // --- mesh init ---
 
+// resolveControlPlaneHost resolves the direct public IPv4 address for the
+// control plane endpoint (explicit override -> existing public IPv4 ->
+// auto-detected public IPv4 -> fallback).
+func (rt meshRuntime) resolveControlPlaneHost(explicit, fallback string) (string, error) {
+	if explicit != "" {
+		addr, err := address(explicit)
+		if err != nil {
+			return "", fmt.Errorf("--control-host 无效，%w", err)
+		}
+		return addr, nil
+	}
+	if probe.IsPublicIPv4(fallback) {
+		return fallback, nil
+	}
+	if rt.detectPublicIP != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		ip, err := rt.detectPublicIP(ctx)
+		cancel()
+		if err == nil && probe.IsPublicIPv4(ip) {
+			return ip, nil
+		}
+	}
+	return fallback, nil
+}
+
 func (rt meshRuntime) cmdInit(opts meshCLIOptions) error {
 	role := strings.ToLower(strings.TrimSpace(opts.role))
 	if !mesh.ValidNodeRole(role) {
@@ -342,7 +372,7 @@ func (rt meshRuntime) cmdInit(opts meshCLIOptions) error {
 		return err
 	}
 	if s.Revision == "" {
-		return errors.New("请先使用 xrayctl up --host <地址> --auto-sni --tag <地区> 部署基础 VLESS 节点，再执行 mesh init")
+		return errors.New("请先使用 xrayctl up --auto-sni --tag <地区> 部署基础 VLESS 节点，再执行 mesh init")
 	}
 	current, err := readNode(filepath.Dir(rt.statePath), s.Revision)
 	if err != nil {
@@ -360,6 +390,10 @@ func (rt meshRuntime) cmdInit(opts meshCLIOptions) error {
 	if err != nil {
 		return err
 	}
+	controlHost, err := rt.resolveControlPlaneHost(opts.controlHost, current.Host)
+	if err != nil {
+		return err
+	}
 	if opts.dryRun {
 		view := object{
 			"dry_run":      true,
@@ -369,6 +403,7 @@ func (rt meshRuntime) cmdInit(opts meshCLIOptions) error {
 			"tags":         auxTags,
 			"role":         role,
 			"host":         current.Host,
+			"control_host": controlHost,
 			"port":         current.Port,
 			"no_proxy":     role == mesh.RoleNone,
 			"single_ready": role != mesh.RoleNone,
@@ -377,7 +412,7 @@ func (rt meshRuntime) cmdInit(opts meshCLIOptions) error {
 			_, err = rt.stdout.Write(asJSON(view))
 			return err
 		}
-		_, err = fmt.Fprintf(rt.stdout, "预览 · 初始化控制机 · 编号 %s · 地区 %s · 角色 %s\n入口 %s:%d/TCP · Control-over-REALITY 零新增公网端口\n", nodeName, reg, role, current.Host, current.Port)
+		_, err = fmt.Fprintf(rt.stdout, "预览 · 初始化控制机 · 编号 %s · 地区 %s · 角色 %s\n控制机公网入口 %s:%d/TCP · Control-over-REALITY 零新增公网端口\n", nodeName, reg, role, controlHost, current.Port)
 		return err
 	}
 
@@ -445,7 +480,7 @@ func (rt meshRuntime) cmdInit(opts meshCLIOptions) error {
 		return err
 	}
 	cpEndpoint := mesh.ControlPlaneEndpoint{
-		Host:        updated.Host,
+		Host:        controlHost,
 		Port:        updated.Port,
 		SNI:         updated.SNI,
 		PublicKey:   pubKey,
@@ -538,8 +573,17 @@ func (rt meshRuntime) cmdInit(opts meshCLIOptions) error {
 		Message: fmt.Sprintf("控制机 %s (cluster=%s, role=%s) 初始化完成", nodeName, ca.ClusterID, role),
 	})
 
+	// Ensure _xrayctl-mesh can read/write its agent files BEFORE starting xrayctl-mesh.service.
+	if err := fixMeshOwnership(meshDir); err != nil {
+		return err
+	}
 	if err := rt.systemd.installUnits(true); err != nil {
 		return err
+	}
+	if rt.systemd.ctl != nil {
+		if err := verifyControlPlaneListening(ctrlPort, 5*time.Second); err != nil {
+			return err
+		}
 	}
 
 	outObj := object{
@@ -548,6 +592,7 @@ func (rt meshRuntime) cmdInit(opts meshCLIOptions) error {
 		"node_name":       nodeName,
 		"region":          reg,
 		"role":            role,
+		"control_host":    controlHost,
 		"control_port":    ctrlPort,
 		"ca_cert_hash":    ca.CACertHash,
 		"cert_expires_at": certExp.Format(time.RFC3339),
@@ -556,8 +601,8 @@ func (rt meshRuntime) cmdInit(opts meshCLIOptions) error {
 		_, err = rt.stdout.Write(asJSON(outObj))
 		return err
 	}
-	_, err = fmt.Fprintf(rt.stdout, "集群控制面已初始化 · ClusterID %s · 节点 %s (角色 %s)\n控制通道 127.0.0.1:%d (Control-over-REALITY · 零新增公网端口)\n下一步: 使用 xrayctl mesh apply -f cluster.yaml 编排订阅，或 xrayctl mesh token create --print-join-command 纳管其余节点。\n",
-		ca.ClusterID, nodeName, role, ctrlPort)
+	_, err = fmt.Fprintf(rt.stdout, "集群控制面已初始化 · ClusterID %s · 节点 %s (角色 %s)\n控制机公网入口 %s:%d/TCP → 本地回环 127.0.0.1:%d (Control-over-REALITY · 零新增公网端口)\n下一步: 使用 xrayctl mesh apply -f cluster.yaml 编排订阅，或 xrayctl mesh token create --print-join-command 纳管其余节点。\n",
+		ca.ClusterID, nodeName, role, controlHost, updated.Port, ctrlPort)
 	return err
 }
 
@@ -614,6 +659,34 @@ func (rt meshRuntime) cmdTokenCreate(opts meshCLIOptions) error {
 	}
 
 	cp := id.ControlPlanes[0]
+	// Ensure control plane endpoint always advertises its direct public IPv4 address.
+	if !probe.IsPublicIPv4(cp.Host) {
+		if detected, rErr := rt.resolveControlPlaneHost("", cp.Host); rErr == nil && probe.IsPublicIPv4(detected) {
+			cp.Host = detected
+			id.ControlPlanes[0].Host = detected
+			_ = mesh.SaveAgentIdentity(rt.meshDir(), id)
+			if cpSrv, sErr := mesh.NewControlPlaneServer(rt.meshDir(), nil); sErr == nil {
+				st := cpSrv.StateSnapshot()
+				if len(st.ControlPlanes) > 0 {
+					st.ControlPlanes[0].Host = detected
+					_ = cpSrv.InitState(st)
+				}
+			}
+		}
+	}
+	// Self-heal mesh directory permissions & ensure control-plane listener and
+	// root issuer socket are alive before issuing join tokens.
+	_ = fixMeshOwnership(rt.meshDir())
+	if rt.systemd.ctl != nil && cp.ControlPort > 0 {
+		_, sockErr := os.Stat(rt.issuerSocket)
+		if err := verifyControlPlaneListening(cp.ControlPort, 600*time.Millisecond); err != nil || sockErr != nil {
+			_ = rt.systemd.installUnits(true)
+			if err := verifyControlPlaneListening(cp.ControlPort, 5*time.Second); err != nil {
+				return err
+			}
+		}
+	}
+
 	roleHint := mesh.RoleAuto
 	if len(rec.AllowedRoles) == 1 {
 		roleHint = rec.AllowedRoles[0]
@@ -754,7 +827,7 @@ func (rt meshRuntime) cmdJoin(opts meshCLIOptions) error {
 		return err
 	}
 	if s.Revision == "" {
-		return errors.New("请先使用 xrayctl up --host <地址> --auto-sni --tag <地区> 初始化本机基础 VLESS 节点，再执行 mesh join")
+		return errors.New("请先使用 xrayctl up --auto-sni --tag <地区> 初始化本机基础 VLESS 节点，再执行 mesh join")
 	}
 	current, err := readNode(filepath.Dir(rt.statePath), s.Revision)
 	if err != nil {
@@ -845,7 +918,11 @@ func (rt meshRuntime) cmdJoin(opts meshCLIOptions) error {
 		ShortID:       current.ShortID,
 	})
 	if err != nil {
-		return fmt.Errorf("TLS Bootstrapping 加入集群失败，%w", err)
+		hint := ""
+		if strings.Contains(err.Error(), "EOF") || strings.Contains(err.Error(), "connection refused") {
+			hint = "（请确认控制机 xrayctl-mesh.service 与 xrayctl.service 均运行正常、公网端口已放行，且控制机地址为直连公网 IPv4）"
+		}
+		return fmt.Errorf("TLS Bootstrapping 加入集群失败，%w%s", err, hint)
 	}
 
 	if err := ensureMeshUserAndDirs(meshDir); err != nil {
@@ -869,6 +946,7 @@ func (rt meshRuntime) cmdJoin(opts meshCLIOptions) error {
 	if err := mesh.SaveAgentSpec(meshDir, resp.Spec); err != nil {
 		return err
 	}
+	_ = fixMeshOwnership(meshDir)
 
 	// Reconcile local node immediately (assigns NodeName, ExitUUID, unified naming, and initial spec).
 	syncRes, syncErr := rt.dep.reconcileMeshNode(rt.statePath, true, true, rt.subClient)
@@ -887,6 +965,7 @@ func (rt meshRuntime) cmdJoin(opts meshCLIOptions) error {
 		}
 	}
 
+	_ = fixMeshOwnership(meshDir)
 	if err := rt.systemd.installUnits(false); err != nil {
 		return err
 	}
@@ -997,6 +1076,7 @@ func (rt meshRuntime) cmdLeave(opts meshCLIOptions) error {
 	if err := os.RemoveAll(meshDir); err != nil {
 		return err
 	}
+	restoreStandaloneStateDirMode(rt.statePath)
 
 	if opts.jsonOutput {
 		_, err = rt.stdout.Write(asJSON(object{"applied": true, "left_cluster": id.ClusterID, "node_name": id.NodeName, "forced": opts.force}))
@@ -1061,6 +1141,7 @@ func (rt meshRuntime) cmdApply(opts meshCLIOptions) error {
 		_ = mesh.SaveAgentSpec(meshDir, selfSpec)
 		_ = mesh.TouchSyncTrigger(meshDir, fmt.Sprintf("apply-gen=%d", compiled.DesiredGen))
 	}
+	_ = fixMeshOwnership(meshDir)
 	syncRes, syncErr := rt.dep.reconcileMeshNode(rt.statePath, true, true, rt.subClient)
 	if syncErr != nil {
 		return fmt.Errorf("ClusterSpec gen=%d 已写入，但控制机本机协调失败：%w", compiled.DesiredGen, syncErr)
@@ -1406,6 +1487,7 @@ func (rt meshRuntime) cmdNodeSetRole(opts meshCLIOptions) error {
 	if err := cpSrv.SetNodeRole(opts.node, opts.role); err != nil {
 		return err
 	}
+	_ = fixMeshOwnership(rt.meshDir())
 	if opts.jsonOutput {
 		_, err = rt.stdout.Write(asJSON(object{"updated": true, "node": opts.node, "role": opts.role}))
 		return err
@@ -1832,6 +1914,7 @@ func (rt meshRuntime) cmdRotateExit(opts meshCLIOptions) error {
 	prevSt, _ := mesh.LoadAgentStatus(meshDir)
 	st := buildNodeStatus(updated, id, spec, prevSt.AppliedGen, prevSt.AppliedHash, mesh.PhaseConverged, "converged", "", nil, 0, false, true, "", time.Now().UTC())
 	_ = mesh.SaveAgentStatus(meshDir, st)
+	_ = fixMeshOwnership(meshDir)
 	_ = mesh.NewEventLog(filepath.Join(meshDir, "events.jsonl")).Append(mesh.Event{
 		Level: "info", Type: "ExitRotated", NodeID: id.NodeID, NodeName: id.NodeName,
 		Message: fmt.Sprintf("已轮换节点 %s 的集群专用出口凭据", id.NodeName),
@@ -1868,6 +1951,7 @@ func (rt meshRuntime) cmdRevoke(opts meshCLIOptions) error {
 	if err != nil {
 		return err
 	}
+	_ = fixMeshOwnership(meshDir)
 	// Trigger immediate local sync & Sub-Store update on control plane.
 	_, _ = rt.dep.reconcileMeshNode(rt.statePath, true, true, rt.subClient)
 	if opts.jsonOutput {

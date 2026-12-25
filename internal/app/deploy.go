@@ -18,16 +18,17 @@ import (
 )
 
 type deployment struct {
-	service       service
-	fw            firewallCmd
-	offlineFw     firewallCmd
-	probe         probe.CheckFunc
-	checkUpstream func(context.Context, upstream) error
-	install       func(string, func() error) error
-	discardCore   func(string) error
-	validate      func(bundle) error
-	measure       func(context.Context, string) probe.Result
-	prepareVerify func(context.Context, string, string) (routeVerifier, error)
+	service        service
+	fw             firewallCmd
+	offlineFw      firewallCmd
+	probe          probe.CheckFunc
+	checkUpstream  func(context.Context, upstream) error
+	install        func(string, func() error) error
+	discardCore    func(string) error
+	validate       func(bundle) error
+	measure        func(context.Context, string) probe.Result
+	prepareVerify  func(context.Context, string, string) (routeVerifier, error)
+	detectPublicIP func(context.Context) (string, error)
 }
 
 type request struct {
@@ -106,6 +107,16 @@ func (d deployment) prepareTargetNode(dir string, old selection, prior serviceSt
 	}
 	if r.host != "" {
 		n.Host = r.host
+	}
+	if n.Host == "" && d.detectPublicIP != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		ip, detErr := d.detectPublicIP(ctx)
+		cancel()
+		if detErr != nil || ip == "" {
+			return empty, nil, fmt.Errorf("自动探测节点外部公网 IPv4 失败（%v），请使用 --host 手动指定", detErr)
+		}
+		n.Host = ip
+		fmt.Fprintf(os.Stderr, "已自动探测节点外部公网 IPv4: %s\n", ip)
 	}
 	if err = n.editTags(r.edit, r.tags); err != nil {
 		return empty, nil, err
@@ -438,6 +449,7 @@ func notifyMeshAfterLocalEdit(statePath string, updated node) {
 	st := buildNodeStatus(updated, id, spec, prevSt.AppliedGen, prevSt.AppliedHash, phase, "converged", "", nil, 0, false, true, "", time.Now().UTC())
 	_ = mesh.SaveAgentStatus(meshDir, st)
 	_ = mesh.TouchSyncTrigger(meshDir, "local-node-updated")
+	_ = fixMeshOwnership(meshDir)
 	if id.IsControlPlane {
 		publishControlPlaneSubscriptions(meshDir, id.NodeID, &st, nil, false, "")
 	}

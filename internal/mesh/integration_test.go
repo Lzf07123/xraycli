@@ -537,3 +537,137 @@ subscriptions:
 		t.Fatalf("disambiguation mismatch: %+v", colliding)
 	}
 }
+
+func TestEventLogAppendInReadOnlyParentDirAndSystemdSocketNoUnlink(t *testing.T) {
+	// 1. EventLog.Append must succeed when parent dir is read-only (simulating systemd ProtectSystem=strict
+	// with ReadWritePaths=/var/lib/xrayctl/mesh/events.jsonl).
+	roDir := filepath.Join(t.TempDir(), "ro-mesh")
+	if err := os.MkdirAll(roDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	evPath := filepath.Join(roDir, "events.jsonl")
+	if err := os.WriteFile(evPath, nil, 0666); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(roDir, 0555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(roDir, 0755) })
+
+	evLog := NewEventLog(evPath)
+	beforeInfo, err := os.Stat(evPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := evLog.Append(Event{Level: "info", Type: "SpecApplied", NodeName: "HK01", Message: "in-place ok"}); err != nil {
+		t.Fatalf("EventLog.Append failed under read-only parent dir: %v", err)
+	}
+	afterInfo, err := os.Stat(evPath)
+	if err != nil || !os.SameFile(beforeInfo, afterInfo) {
+		t.Fatalf("EventLog.Append must preserve existing inode for systemd bind-mounts")
+	}
+	evs, err := evLog.Query(EventFilter{})
+	if err != nil || len(evs) != 1 || evs[0].Message != "in-place ok" {
+		t.Fatalf("unexpected events after in-place append: %+v (%v)", evs, err)
+	}
+
+	// 2. ServeIssuerUnixSocket with externally passed (systemd) UnixListener must NOT unlink socket on idle exit!
+	sockPath := filepath.Join(t.TempDir(), "issuer.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := ServeIssuerUnixSocket(ctx, sockPath, ln, &RootIssuer{MeshDir: t.TempDir()}, 50*time.Millisecond); err != nil {
+		t.Fatalf("ServeIssuerUnixSocket failed: %v", err)
+	}
+	if _, err := os.Lstat(sockPath); err != nil {
+		t.Fatalf("systemd-managed issuer socket was unlinked on idle exit: %v", err)
+	}
+}
+
+func TestBootstrapSyncsFreshClusterYAMLRoleByRegionWithoutRestart(t *testing.T) {
+	dir := t.TempDir()
+	ca, err := GenerateClusterCA()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvCert, srvKey, err := IssueServerCertificate(ca)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFileAtomic(filepath.Join(dir, "ca.key.json"), MarshalPrettyJSON(ca), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var tokStore TokenStore
+	plainTok, _, err := tokStore.CreateToken([]string{RoleAuto}, "", time.Hour, 2, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveTokenStore(filepath.Join(dir, "tokens.json"), tokStore); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start control plane BEFORE cluster.yaml exists (just like mesh init -> mesh apply -> mesh join).
+	cpSrv, err := NewControlPlaneServer(dir, &RootIssuer{MeshDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cpSrv.InitState(ClusterState{ClusterID: ca.ClusterID}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Write cluster.yaml externally AFTER server started (like CLI `mesh apply`).
+	specYAML := `version: 1
+nodes:
+  roleByRegion:
+    TW: exit
+subscriptions:
+  - name: s1
+    format: uri
+    routes:
+      - kind: direct
+        entry:
+          regions: [TW]
+          protocol: vless
+`
+	if err := WriteFileAtomic(filepath.Join(dir, "cluster.yaml"), []byte(specYAML), 0640); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ln, err := ListenAndServeControlPlane(ctx, 0, srvCert, srvKey, ca.CertPEM, cpSrv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	dial := func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp4", ln.Addr().String())
+	}
+	bc, err := NewBootstrapClient(ca.CACertHash, dial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bc.Close()
+
+	_, priv, _, nodeID, err := GenerateNodeKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	csr, err := CreateNodeCSR(priv, nodeID, "", RoleAuto)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := bc.Bootstrap(ctx, BootstrapRequest{
+		Token: plainTok, CSRPEM: csr, RequestedRole: RoleAuto, Region: "TW",
+		Host: "203.0.113.55", Port: 54433, SNI: "tw.example.com",
+	})
+	if err != nil {
+		t.Fatalf("bootstrap failed: %v", err)
+	}
+	if resp.Role != RoleExit {
+		t.Fatalf("expected roleByRegion TW->exit to be hot-reloaded before bootstrap, got %q", resp.Role)
+	}
+}

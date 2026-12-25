@@ -564,6 +564,7 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 	if err := mesh.SaveAgentStatus(meshDir, newStatus); err != nil {
 		return res, err
 	}
+	_ = fixMeshOwnership(meshDir)
 	_ = evLog.Append(mesh.Event{
 		Timestamp: now, Level: "info", Type: "SpecApplied",
 		NodeID: id.NodeID, NodeName: id.NodeName,
@@ -673,6 +674,7 @@ func publishControlPlaneSubscriptions(
 			rec.Status = *selfStatus
 			st.Nodes[selfNodeID] = rec
 			_ = cpSrv.InitState(st)
+			_ = fixMeshOwnership(meshDir)
 		}
 	}
 	spec, err := mesh.LoadClusterSpecFile(filepath.Join(meshDir, "cluster.yaml"))

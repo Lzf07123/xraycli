@@ -355,26 +355,26 @@ sudo /usr/local/bin/xrayctl uninstall --purge --apply
 **五步端到端运维流**：
 
 ```bash
-# 1. 控制机（兼任入口）初始化基础 VLESS + 地区 tag 并建群（单机即可直接代理）
-sudo /usr/local/bin/xrayctl up --host hk.example.com --auto-sni --tag HK
-sudo /usr/local/bin/xrayctl mesh init --role entry
+# 1. 控制机（兼任入口）初始化基础 VLESS + 地区 tag（省略 --host 自动探测公网 IPv4）并建群（单机即可直接代理，控制机直用公网 IPv4）
+/usr/local/bin/xrayctl up --auto-sni --tag HK
+/usr/local/bin/xrayctl mesh init --role entry
 
 # 2. 导入 0600 私有 Sub-Store 凭据，预览并应用声明式 cluster.yaml
-sudo /usr/local/bin/xrayctl mesh sub set --file /root/substore.secret.yaml
-sudo /usr/local/bin/xrayctl mesh apply -f /etc/xrayctl/cluster.yaml --dry-run
-sudo /usr/local/bin/xrayctl mesh apply -f /etc/xrayctl/cluster.yaml --wait
-sudo /usr/local/bin/xrayctl mesh sub test
+/usr/local/bin/xrayctl mesh sub set --file /root/substore.secret.yaml
+/usr/local/bin/xrayctl mesh apply -f /etc/xrayctl/cluster.yaml --dry-run
+/usr/local/bin/xrayctl mesh apply -f /etc/xrayctl/cluster.yaml --wait
+/usr/local/bin/xrayctl mesh sub test
 
-# 3. 签发复制即用短期入群口令（--role auto 按 roleByRegion 自动赋角色）
-sudo /usr/local/bin/xrayctl mesh token create --role auto --ttl 2h --uses 5 --print-join-command
+# 3. 签发复制即用短期入群口令（默认 root 环境免 sudo；--role auto 按 roleByRegion 自动赋角色）
+/usr/local/bin/xrayctl mesh token create --role auto --ttl 2h --uses 5 --print-join-command
 
-# 4. 新节点仅需初始化基础 VLESS + 地区 tag，粘贴加入口令回车即自动编号、派生协议与挂载上游
-sudo /usr/local/bin/xrayctl up --host tw.example.com --auto-sni --tag TW
+# 4. 新节点仅需初始化基础 VLESS + 地区 tag（自动探测公网 IPv4），粘贴加入口令回车即自动编号、派生协议与挂载上游
+/usr/local/bin/xrayctl up --auto-sni --tag TW
 
 # 5. 查看全网收敛状态、节点详情、事件与全局巡检
-sudo /usr/local/bin/xrayctl mesh rollout status
-sudo /usr/local/bin/xrayctl mesh node describe HK01
-sudo /usr/local/bin/xrayctl doctor --cluster
+/usr/local/bin/xrayctl mesh rollout status
+/usr/local/bin/xrayctl mesh node describe HK01
+/usr/local/bin/xrayctl doctor --cluster
 ```
 
 **托管上游与本机覆盖**：

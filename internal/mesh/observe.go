@@ -87,7 +87,28 @@ func (l *EventLog) Append(ev Event, extraSecrets ...string) error {
 		b.Write(line)
 		b.WriteByte('\n')
 	}
-	return WriteFileAtomic(l.path, []byte(b.String()), 0640)
+	data := []byte(b.String())
+	if info, statErr := os.Lstat(l.path); statErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return fmt.Errorf("事件日志路径 %s 必须为普通文件", l.path)
+		}
+		// Update existing events.jsonl in place so root writes never replace
+		// the inode (preserving group ownership and systemd ProtectSystem=strict
+		// ReadWritePaths bind mounts).
+		f, openErr := os.OpenFile(l.path, os.O_WRONLY|os.O_TRUNC, 0660)
+		if openErr != nil {
+			return openErr
+		}
+		_, wErr := f.Write(data)
+		if wErr == nil {
+			wErr = f.Sync()
+		}
+		if cErr := f.Close(); wErr == nil {
+			wErr = cErr
+		}
+		return wErr
+	}
+	return WriteFileAtomic(l.path, data, 0660)
 }
 
 func (l *EventLog) Query(filter EventFilter) ([]Event, error) {

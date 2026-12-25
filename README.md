@@ -72,28 +72,28 @@ sudo /usr/local/bin/xrayctl status --json=false
 所有机器未入群时 100% 独立运行；需要多机自动发现、协议自动派生与 Sub-Store 同步时，在控制机初始化集群即可（控制机可兼任业务入口，且仅 1 台控制机时依然立即可用）：
 
 ```bash
-# 1. 控制机初始化基础 VLESS + 地区 tag，并建立集群控制面（零新增公网端口）
-sudo /usr/local/bin/xrayctl up --host hk.example.com --auto-sni --tag HK
-sudo /usr/local/bin/xrayctl mesh init --role entry
+# 1. 控制机初始化基础 VLESS + 地区 tag（省略 --host 自动探测外部公网 IPv4），并建立集群控制面（控制机直用公网 IPv4，零新增公网端口）
+/usr/local/bin/xrayctl up --auto-sni --tag HK
+/usr/local/bin/xrayctl mesh init --role entry
 
 # 2. 导出配置模板，导入 0600 私有 Sub-Store 凭据，预览并应用 cluster.yaml
 /usr/local/bin/xrayctl mesh spec init-template --out /etc/xrayctl/cluster.yaml
-sudo /usr/local/bin/xrayctl mesh sub set --file /root/substore.secret.yaml
-sudo /usr/local/bin/xrayctl mesh apply -f /etc/xrayctl/cluster.yaml --dry-run
-sudo /usr/local/bin/xrayctl mesh apply -f /etc/xrayctl/cluster.yaml --wait
-sudo /usr/local/bin/xrayctl mesh sub test
+/usr/local/bin/xrayctl mesh sub set --file /root/substore.secret.yaml
+/usr/local/bin/xrayctl mesh apply -f /etc/xrayctl/cluster.yaml --dry-run
+/usr/local/bin/xrayctl mesh apply -f /etc/xrayctl/cluster.yaml --wait
+/usr/local/bin/xrayctl mesh sub test
 
-# 3. 签发短期复制即用加入口令（--role auto 按 cluster.yaml roleByRegion 自动赋角色）
-sudo /usr/local/bin/xrayctl mesh token create --role auto --ttl 2h --uses 5 --print-join-command
+# 3. 签发短期复制即用加入口令（默认 root 环境免 sudo；--role auto 按 cluster.yaml roleByRegion 自动赋角色）
+/usr/local/bin/xrayctl mesh token create --role auto --ttl 2h --uses 5 --print-join-command
 
-# 4. 每台新节点只需部署基础 VLESS + 地区 tag，粘贴加入口令回车即自动纳管、派生协议与同步订阅
-sudo /usr/local/bin/xrayctl up --host tw.example.com --auto-sni --tag TW
+# 4. 每台新节点只需部署基础 VLESS + 地区 tag（自动探测公网 IPv4），粘贴加入口令回车即自动纳管、派生协议与同步订阅
+/usr/local/bin/xrayctl up --auto-sni --tag TW
 # （粘贴步骤 3 输出的 heredoc 加入命令执行）
 
 # 5. 查看全网收敛状态、单节点 6 项 Conditions 与全局巡检
-sudo /usr/local/bin/xrayctl mesh rollout status
-sudo /usr/local/bin/xrayctl mesh node describe HK01
-sudo /usr/local/bin/xrayctl doctor --cluster
+/usr/local/bin/xrayctl mesh rollout status
+/usr/local/bin/xrayctl mesh node describe HK01
+/usr/local/bin/xrayctl doctor --cluster
 ```
 
 完整配置注释模板见 [cluster.example.yaml](cluster.example.yaml) 与 [substore.secret.example.yaml](substore.secret.example.yaml)。

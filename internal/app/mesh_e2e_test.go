@@ -784,3 +784,72 @@ func TestRealXrayControlOverRealityFullBootstrapAndHeartbeat(t *testing.T) {
 		t.Fatalf("real Control-over-REALITY mTLS heartbeat failed: %+v (%v)", hbResp, err)
 	}
 }
+
+func TestAutoDetectPublicIPv4AndControlPlaneDirectPublicIP(t *testing.T) {
+	// 1. Node deployment without --host auto-detects external public IPv4.
+	d, r, _, _ := setup(t)
+	d.detectPublicIP = func(context.Context) (string, error) { return "198.51.100.77", nil }
+	r.host = ""
+	r.tags = []string{"TW"}
+	n := deployForTest(t, d, r)
+	if n.Host != "198.51.100.77" {
+		t.Fatalf("expected auto-detected public IPv4 198.51.100.77, got %q", n.Host)
+	}
+
+	// 2. Control plane deployed with a domain name still advertises its direct public IPv4 in mesh init & join token!
+	cpRT, _, _ := newMockMeshRuntime(t, "hk.example.com", "HK")
+	cpRT.detectPublicIP = func(context.Context) (string, error) { return "203.0.113.99", nil }
+
+	initOut, err := runMeshCapture(t, cpRT, "", "init", "--role", "entry", "--json")
+	if err != nil || !strings.Contains(initOut, `"control_host": "203.0.113.99"`) {
+		t.Fatalf("mesh init did not use control plane public IPv4: err=%v out=%s", err, initOut)
+	}
+
+	tokJSON, err := runMeshCapture(t, cpRT, "", "token", "create", "--role", "auto", "--json")
+	if err != nil {
+		t.Fatalf("token create failed: %v", err)
+	}
+	var tokResp struct {
+		JoinToken   string `json:"join_token"`
+		JoinCommand string `json:"join_command"`
+	}
+	if err := json.Unmarshal([]byte(tokJSON), &tokResp); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(tokResp.JoinCommand, "sudo") || !strings.HasPrefix(tokResp.JoinCommand, "xrayctl mesh join --token-stdin") {
+		t.Fatalf("join command must not include sudo: %q", tokResp.JoinCommand)
+	}
+	payload, err := mesh.DecodeJoinToken(tokResp.JoinToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, _, err := net.SplitHostPort(payload.Endpoint)
+	if err != nil || host != "203.0.113.99" {
+		t.Fatalf("join token control plane endpoint must use public IPv4 203.0.113.99, got %q", payload.Endpoint)
+	}
+
+	// 3. Existing control plane that previously stored a domain name upgrades to public IPv4 on token create.
+	id, err := mesh.LoadAgentIdentity(cpRT.meshDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	id.ControlPlanes[0].Host = "legacy.example.com"
+	if err := mesh.SaveAgentIdentity(cpRT.meshDir(), id); err != nil {
+		t.Fatal(err)
+	}
+	cpRT.detectPublicIP = func(context.Context) (string, error) { return "198.51.100.200", nil }
+	tokJSON2, err := runMeshCapture(t, cpRT, "", "token", "create", "--role", "exit", "--json")
+	if err != nil {
+		t.Fatalf("second token create failed: %v", err)
+	}
+	if err := json.Unmarshal([]byte(tokJSON2), &tokResp); err != nil {
+		t.Fatal(err)
+	}
+	payload2, err := mesh.DecodeJoinToken(tokResp.JoinToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if host2, _, _ := net.SplitHostPort(payload2.Endpoint); host2 != "198.51.100.200" {
+		t.Fatalf("expected token create to upgrade legacy domain endpoint to public IPv4 198.51.100.200, got %q", payload2.Endpoint)
+	}
+}

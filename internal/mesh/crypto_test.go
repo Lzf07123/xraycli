@@ -198,8 +198,8 @@ func TestJoinTokenAndTokenStoreBoundaries(t *testing.T) {
 		t.Fatalf("unexpected join URI length %d: %s", len(uri), uri)
 	}
 	cmd := FormatJoinCommand(uri, RoleAuto, "")
-	if !strings.Contains(cmd, "--token-stdin") || !strings.Contains(cmd, "<<'EOF'") {
-		t.Fatalf("join command must use heredoc + --token-stdin: %s", cmd)
+	if !strings.HasPrefix(cmd, "xrayctl mesh join --token-stdin") || strings.Contains(cmd, "sudo") || !strings.Contains(cmd, "<<'EOF'") {
+		t.Fatalf("join command must use heredoc + --token-stdin without sudo: %s", cmd)
 	}
 	decoded, err := DecodeJoinToken(uri)
 	if err != nil || decoded.Endpoint != payload.Endpoint || decoded.FullCACertHash() != ca.CACertHash {

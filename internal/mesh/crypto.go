@@ -492,9 +492,10 @@ func DecodeJoinToken(raw string) (JoinPayload, error) {
 
 // FormatJoinCommand produces the copy-paste heredoc command that passes the
 // token via stdin so it never appears in ps/process arguments.
+// Hosts running join are expected to have root privileges (no sudo prefix).
 func FormatJoinCommand(joinURI, role, nodeName string) string {
 	var args []string
-	args = append(args, "sudo xrayctl mesh join --token-stdin")
+	args = append(args, "xrayctl mesh join --token-stdin")
 	if role != "" {
 		args = append(args, "--role "+role)
 	}

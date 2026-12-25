@@ -9,4 +9,5 @@ import (
 
 var clientProcess *syscall.SysProcAttr
 
-func rootOwned(os.FileInfo) bool { return false }
+func rootOwned(os.FileInfo) bool      { return false }
+func meshGroupOwned(os.FileInfo) bool { return false }

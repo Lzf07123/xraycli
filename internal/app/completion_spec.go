@@ -85,7 +85,7 @@ func deployFlags(includeUpOnly bool) []flagSpec {
 		flagSpec{Name: "rotate-hy2-cert", Desc: "重新生成 Hy2 自签证书", Kind: compBool, Exclusive: []string{"no-hy2", "hy2-cert", "hy2-key"}},
 		flagSpec{Name: "rotate-hy2-password", Desc: "更换指定上游或 @direct 的 Hy2 入口密码", Kind: compDynamic, Dynamic: "hy2-password-target", Exclusive: []string{"no-hy2"}},
 		flagSpec{Name: "force", Desc: "覆盖与当前修订不一致的托管 server.json", Kind: compBool},
-		flagSpec{Name: "host", Desc: "客户端连接的服务器 IPv4 或域名", Kind: compString},
+		flagSpec{Name: "host", Desc: "客户端连接的服务器 IPv4 或域名（省略时自动探测公网 IPv4）", Kind: compString},
 		flagSpec{Name: "tag", Desc: "追加入口标签（可重复指定，传空清空）", Kind: compString, Repeatable: true},
 		flagSpec{Name: "allow-direct", Desc: "中转时同时提供本机直出线路", Kind: compBool, Exclusive: []string{"no-direct"}},
 		flagSpec{Name: "no-direct", Desc: "停用本机直出，至少保留一个上游", Kind: compBool, Exclusive: []string{"allow-direct"}},
@@ -138,6 +138,7 @@ func meshSubcommands() []cmdSpec {
 		{Name: "init", Desc: "初始化集群控制面与 Cluster CA", Flags: []flagSpec{
 			{Name: "role", Desc: "控制机兼任角色", Kind: compEnum, Enums: meshRoleEnums},
 			{Name: "name", Desc: "显式指定集群识别编号（如 HK01）", Kind: compString},
+			{Name: "control-host", Desc: "显式指定控制机公网 IPv4（默认自动探测）", Kind: compString},
 			{Name: "dry-run", Desc: "仅预览初始化结果", Kind: compBool},
 			{Name: "json", Desc: "以 JSON 输出结果", Kind: compBool},
 		}},

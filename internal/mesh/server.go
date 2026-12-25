@@ -322,6 +322,7 @@ func IssuerHTTPHandler(issuer *RootIssuer) http.Handler {
 // ServeIssuerUnixSocket listens on sockPath (or provided listener) and serves
 // RootIssuer until ctx is cancelled or idleTimeout elapses.
 func ServeIssuerUnixSocket(ctx context.Context, sockPath string, ln net.Listener, issuer *RootIssuer, idleTimeout time.Duration) error {
+	systemdManaged := ln != nil
 	if ln == nil {
 		if err := os.MkdirAll(filepath.Dir(sockPath), 0755); err != nil {
 			return err
@@ -333,6 +334,12 @@ func ServeIssuerUnixSocket(ctx context.Context, sockPath string, ln net.Listener
 			return err
 		}
 		_ = os.Chmod(sockPath, 0660)
+	}
+	if systemdManaged {
+		// Never unlink a systemd-activated socket path when exiting on idle timeout!
+		if ul, ok := ln.(*net.UnixListener); ok {
+			ul.SetUnlinkOnClose(false)
+		}
 	}
 	defer ln.Close()
 
@@ -587,6 +594,10 @@ func (s *ControlPlaneServer) syncDiskChangesLocked() {
 					s.state.SpecGen = diskSt.SpecGen
 					reloaded = true
 				}
+				if len(diskSt.ControlPlanes) > 0 && !slices.Equal(diskSt.ControlPlanes, s.state.ControlPlanes) {
+					s.state.ControlPlanes = slices.Clone(diskSt.ControlPlanes)
+					reloaded = true
+				}
 				for id, dRec := range diskSt.Nodes {
 					if cur, ok := s.state.Nodes[id]; ok {
 						if cur.Role != dRec.Role {
@@ -827,6 +838,7 @@ func (s *ControlPlaneServer) RevokeNode(nodeName, reason string) (ClusterNodeRec
 // Suspect -> Offline -> Removed (after offlineGrace, triggers recompile & Sub-Store update).
 func (s *ControlPlaneServer) TickLeases(now time.Time) bool {
 	s.mu.Lock()
+	s.syncDiskChangesLocked()
 	maint := DefaultMaintenanceConfig()
 	if s.spec != nil {
 		maint = s.spec.Nodes.Maintenance
@@ -952,6 +964,7 @@ func (s *ControlPlaneServer) handleBootstrap(w http.ResponseWriter, r *http.Requ
 	}
 
 	s.mu.Lock()
+	s.syncDiskChangesLocked()
 	region := NormalizeRegion(req.Region)
 	assignedRole, err := ResolveRole(s.spec, region, req.RequestedRole, peek.AllowedRoles)
 	if err != nil {

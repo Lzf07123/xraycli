@@ -32,8 +32,8 @@ func writeVersion(out io.Writer, jsonOutput bool) error {
 }
 
 const help = "xrayctl " + cliVersion + " · RHEL 系 VLESS + REALITY + Vision 与可选 Hysteria2\n" +
-	"  up --host 节点地址 --sni-file domains.txt     按需启动 firewalld，部署节点并生成链接\n" +
-	"  up --host 节点地址 --auto-sni                 从授权资产优选，提交前验证本机 REALITY 连接\n" +
+	"  up [--host 节点地址] --sni-file domains.txt   按需启动 firewalld，部署节点并生成链接（省略 --host 自动探测公网 IPv4）\n" +
+	"  up [--host 节点地址] --auto-sni               从授权资产优选，提交前验证本机 REALITY 连接（省略 --host 自动探测公网 IPv4）\n" +
 	"  up --tag 标签                                 追加入口标签，直出时出口沿用该标签，传空字符串清空\n" +
 	"  up --allow-direct | --no-direct               中转时启用或停用本机直出线路\n" +
 	"  up --hy2 [--hy2-port same|端口] | --no-hy2   启用或关闭应急 UDP 入口，省略保留原设置\n" +
@@ -102,8 +102,16 @@ func prompt(r *request) error {
 	}
 	asked := false
 	if r.host == "" {
-		r.host = ask("请输入客户端连接的服务器 IPv4 或域名 > ")
-		asked = true
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		ip, detErr := probe.DetectPublicIPv4(ctx)
+		cancel()
+		if detErr == nil && ip != "" {
+			r.host = ip
+			fmt.Fprintf(os.Stderr, "已自动探测节点外部公网 IPv4: %s\n", ip)
+		} else {
+			r.host = ask("请输入客户端连接的服务器 IPv4 或域名 > ")
+			asked = true
+		}
 	}
 	if old.SNI == "" && r.pool == "" && r.target == "" && !r.autoSNI {
 		r.pool = ask("请输入授权域名列表文件路径，每行一个域名 > ")
@@ -177,7 +185,7 @@ func buildCommandFlagSet(action string, opts *cliOptions) (*flag.FlagSet, bool) 
 			fs.BoolVar(&r.rotateHy2Cert, "rotate-hy2-cert", false, "重新生成自签证书，所有 Hy2 入口链接及引用方须更新指纹")
 			fs.StringVar(&r.rotateHy2Password, "rotate-hy2-password", "", "仅更换指定上游或 @direct 的 Hy2 入口密码")
 			fs.BoolVar(&r.force, "force", false, "允许覆盖与当前修订不一致的托管 server.json，覆盖时会重启服务")
-			fs.StringVar(&r.host, "host", "", "客户端使用的服务器 IPv4 或域名，首次必填")
+			fs.StringVar(&r.host, "host", "", "客户端使用的服务器 IPv4 或域名，省略时自动探测外部公网 IPv4")
 			fs.Func("tag", "追加入口标签，直出时 in 和 out 共用标签。可重复指定，按顺序去重并用连字符连接，每个最多 128 个字符，传空字符串清空标签", r.setTag)
 			fs.BoolVar(&r.allowDirect, "allow-direct", false, "中转时同时提供本机直出链接，省略时保留原设置")
 			fs.BoolVar(&r.noDirect, "no-direct", false, "停用本机直出，至少保留一个上游")
@@ -316,16 +324,17 @@ func Run(args []string, source core.Source) error {
 	}
 	if action == "mesh" {
 		d := deployment{
-			service:       systemService(),
-			fw:            firewallCLI,
-			offlineFw:     offlineFirewallCLI,
-			probe:         probe.Check,
-			checkUpstream: probeUpstream,
-			measure:       probe.Measure,
-			prepareVerify: prepareVerification,
-			install:       func(path string, before func() error) error { return ensureCore(path, source, before) },
-			discardCore:   discardCore,
-			validate:      func(b bundle) error { return verifyConfigs(corePath, b) },
+			service:        systemService(),
+			fw:             firewallCLI,
+			offlineFw:      offlineFirewallCLI,
+			probe:          probe.Check,
+			checkUpstream:  probeUpstream,
+			measure:        probe.Measure,
+			prepareVerify:  prepareVerification,
+			detectPublicIP: probe.DetectPublicIPv4,
+			install:        func(path string, before func() error) error { return ensureCore(path, source, before) },
+			discardCore:    discardCore,
+			validate:       func(b bundle) error { return verifyConfigs(corePath, b) },
 		}
 		return runMeshCommand(args[1:], defaultMeshRuntime(d, defaultState))
 	}
@@ -467,16 +476,17 @@ func Run(args []string, source core.Source) error {
 		}
 	}
 	d := deployment{
-		service:       systemService(),
-		fw:            firewallCLI,
-		offlineFw:     offlineFirewallCLI,
-		probe:         probe.Check,
-		checkUpstream: probeUpstream,
-		measure:       probe.Measure,
-		prepareVerify: prepareVerification,
-		install:       func(path string, before func() error) error { return ensureCore(path, source, before) },
-		discardCore:   discardCore,
-		validate:      func(b bundle) error { return verifyConfigs(corePath, b) },
+		service:        systemService(),
+		fw:             firewallCLI,
+		offlineFw:      offlineFirewallCLI,
+		probe:          probe.Check,
+		checkUpstream:  probeUpstream,
+		measure:        probe.Measure,
+		prepareVerify:  prepareVerification,
+		detectPublicIP: probe.DetectPublicIPv4,
+		install:        func(path string, before func() error) error { return ensureCore(path, source, before) },
+		discardCore:    discardCore,
+		validate:       func(b bundle) error { return verifyConfigs(corePath, b) },
 	}
 	if path != defaultState {
 		d.service = service{}

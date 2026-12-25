@@ -73,6 +73,13 @@ func preparePath(path string, dry bool) error {
 			permMask := os.FileMode(0022)
 			if p == stateDir {
 				permMask = 0077
+				// When joined to a mesh cluster, /var/lib/xrayctl may use 0710
+				// (root:_xrayctl-mesh) so the low-privilege agent can traverse
+				// into /var/lib/xrayctl/mesh/agent without listing or reading
+				// root-only files like selection.json or revisions/.
+				if info.Mode().Perm() == 0710 && meshGroupOwned(info) {
+					permMask = 0067
+				}
 			}
 			if !rootOwned(info) || info.Mode().Perm()&permMask != 0 || (p == abs && !info.Mode().IsRegular()) || (p != abs && !info.IsDir()) {
 				return fmt.Errorf("状态路径 %s 必须由 root 所有，不可为符号链接或允许其他用户访问", p)
