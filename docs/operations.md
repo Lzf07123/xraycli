@@ -28,8 +28,8 @@
 | `export` | 默认仅导出日常线路，`--protocol vless` 或 `--protocol hy2` 选择入口，`--upstream 名称` 或 `--direct` 选择出口 |
 | `rollback` | 切换到上一修订，自动化重试用 `--revision` 固定目标。加 `--dry-run` 仅预览 |
 | `recover` | 预览如何处理未完成的变更 |
-| `prune` | 预览可以删除的历史修订 |
-| `uninstall` | 预览卸载范围 |
+| `prune` | 预览可以删除的历史修订，支持 `--all` 和 `--json` |
+| `uninstall` | 预览卸载与端口清理范围，支持 `--purge`、`--remove-core`、`--force`、`--resolve-pending` 和 `--json` |
 | `select` | 部署前独立选参并写入运行时和永久防火墙规则，不启动服务 |
 | `completion bash \| zsh \| fish` | 输出对应 Shell 的自动补齐脚本到标准输出（仅 RPM 安装自动配置到系统目录） |
 | `version [--json]` | 显示 xrayctl 版本与内置 Xray-core 版本 |
@@ -300,18 +300,27 @@ sudo /usr/local/bin/xrayctl recover
 
 ## 清理与卸载
 
-下表列出的命令均为预览。确认后在原命令末尾加 `--apply`。**删除修订不可撤销。**
+下表列出的命令均为预览（均支持 `--json` 输出结构化预览或执行报告，不含任何访问凭据）。确认后在原命令末尾加 `--apply`。**删除修订不可撤销。**
 
 | 预览命令 | 确认执行后的结果 |
 | --- | --- |
 | `sudo /usr/local/bin/xrayctl prune` | 保留当前及上一修订，清理其余内容可验证的修订 |
-| `sudo /usr/local/bin/xrayctl uninstall` | 停止并禁用服务，移除托管单元、当前服务端配置、选参状态和本工具添加的规则。保留独立核心和历史修订 |
-| `sudo /usr/local/bin/xrayctl uninstall --remove-core` | 额外删除摘要匹配的专用核心。卸载提交后才执行，清理失败可单独重试 |
+| `sudo /usr/local/bin/xrayctl uninstall` | 停止并禁用服务，移除托管单元、当前服务端配置、选参状态和本工具管理的 TCP/UDP 防火墙规则；逐条列明保留的非托管规则并审计历史修订遗留端口。保留独立核心和历史修订 |
+| `sudo /usr/local/bin/xrayctl uninstall --remove-core` | 额外删除全部摘要匹配的固定版本独立核心（含核心升级遗留的旧版本）。卸载提交后才执行，清理失败可单独重试 |
+| `sudo /usr/local/bin/xrayctl uninstall --purge` | **一步完整清理**：先事务性卸载节点、服务与托管端口并验证端口释放；提交后再清理全部可验证的历史修订（含 `.pruning-*`）、全部固定版本独立核心，以及仅剩状态锁时的空 `revisions/`、`selection.json.lock` 和 `/var/lib/xrayctl` |
+| `sudo /usr/local/bin/xrayctl uninstall --force [--purge]` | 允许移除内容已与当前修订偏离的托管 `server.json`（沿用 `up --force` 的预检 SHA-256 精确校验），仍严格拒绝被修改的服务单元或符号链接 |
+| `sudo /usr/local/bin/xrayctl uninstall --resolve-pending [--purge]` | 校验 `selection.json.pending` 后直接拆解中断的变更及其关联服务与新旧托管端口，无需先运行 `recover` 重启故障旧服务 |
 | `sudo /usr/local/bin/xrayctl prune --all` | 仅限没有已部署节点时，清理所有可验证的修订及其中的凭据 |
 
-**清理中断后**，重新执行对应的预览命令。v0.7 会标出可以继续清理的修订。确认列表后再加 `--apply`，这会同时清理列表中其他符合条件的修订。此过程不需要 `recover`。
+**端口清理与审计语义**：
+- 清理逐条列出每个端口在 `runtime` 和 `permanent` 层的归属与动作（`remove`、`already_absent`、`keep_unmanaged`、`absent`、`skipped_offline`、`zone_removed`）。部署前已存在的非托管规则绝不会自动删除，但会显式输出警告提醒该端口仍对外开放。
+- 若 `firewalld` 当前未运行（退出码 252），清理**不会自动启动 `firewalld`**（避免意外激活永久策略阻断管理连接），而是通过 `/usr/bin/firewall-offline-cmd` 离线查询并移除受管的永久端口规则。
+- 若原防火墙区域已被删除（`INVALID_ZONE`），经确认区域已不存在后将跳过对应规则而不会卡死清理。
+- 卸载提交前会复核目标规则已清除、托管单元已彻底卸载且原服务主进程已释放 TCP/UDP 监听套接字；同时对历史修订曾用过但仍在 firewalld 中开放的端口执行只读审计并输出核查提示（不自动删除）。云安全组和 NAT 映射需人工同步回收（`external: unverified`）。
 
-清理会跳过手工改动、存在链接、含额外文件或没有清理标记的残缺目录。旧版中断遗留的残缺目录需要人工核对。清理历史文件不会撤销仍然有效的凭据。卸载不会移除 CLI 或其他 Xray 服务。再次部署会生成新凭据。
+**清理中断后**，重新执行对应的预览或 `--apply` 命令即可幂等续清。`--purge` 在卸载提交后才开始删除修订与核心，中断后重跑 `uninstall --purge --apply` 会自动续清剩余 `.pruning-*` 修订、核心和空目录，无需 `recover`。
+
+清理会跳过手工改动、存在链接、含额外文件或没有清理标记的残缺目录，并在存在异常或未知文件时自动保留对应目录与 `.lock` 同时列出保留原因。清理不会移除 `/etc/xrayctl/sni.d/` 用户资产、其他 Xray 服务或 CLI 本体；如需移除 CLI，请另行执行 `sudo dnf remove xrayctl` 或删除 `/usr/local/bin/xrayctl`。再次部署会生成新凭据。
 
 ## 独立选参
 

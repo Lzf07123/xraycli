@@ -19,6 +19,7 @@ import (
 type deployment struct {
 	service       service
 	fw            firewallCmd
+	offlineFw     firewallCmd
 	probe         probe.CheckFunc
 	checkUpstream func(context.Context, upstream) error
 	install       func(string, func() error) error

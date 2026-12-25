@@ -103,7 +103,11 @@ func (d deployment) apply(path string, old, next selection, prior serviceState, 
 				return err
 			}
 		}
-		if err := d.verifyBeforeCommit(filepath.Dir(path), next); err != nil {
+		if next.Schema == "" {
+			if err := d.verifyUninstallBeforeCommit(filepath.Dir(path), old, prior, changes); err != nil {
+				return fmt.Errorf("提交前检查失败，%w", err)
+			}
+		} else if err := d.verifyBeforeCommit(filepath.Dir(path), next); err != nil {
 			return fmt.Errorf("提交前检查失败，%w", err)
 		}
 		current, err := load(path)
@@ -179,6 +183,37 @@ func (d deployment) verifyBeforeCommit(dir string, next selection) error {
 	return d.service.checkRunning(state, next)
 }
 
+func (d deployment) verifyUninstallBeforeCommit(dir string, old selection, prior serviceState, changes []change) error {
+	for _, c := range changes {
+		present, err := d.fw.present(c.Rule)
+		if err != nil {
+			return err
+		}
+		if present != c.On {
+			return fmt.Errorf("防火墙规则未按预期清除 %s %d/%s (%s)", c.Rule.Zone, c.Rule.Port, c.Rule.protocol(), c.Rule.layer())
+		}
+	}
+	if old.Revision == "" || d.service.unit == "" {
+		return nil
+	}
+	state, err := d.service.inspect()
+	if err != nil {
+		return err
+	}
+	if state.loaded || state.active || state.pid > 0 {
+		return errors.New("托管服务仍处于加载或运行状态")
+	}
+	if !d.service.portsReleased(prior, old) {
+		return errors.New("原服务进程仍持有监听端口")
+	}
+	for _, p := range []string{d.service.unit, filepath.Join(dir, "server.json")} {
+		if _, err := os.Lstat(p); !os.IsNotExist(err) {
+			return fmt.Errorf("托管文件仍存在 %s", p)
+		}
+	}
+	return nil
+}
+
 func readTransaction(path string) (transaction, error) {
 	var t transaction
 	journal := path + ".pending"
@@ -199,7 +234,7 @@ func readTransaction(path string) (transaction, error) {
 		len(t.Attempted) > 8 {
 		return t, errors.New("恢复记录格式错误")
 	}
-	if t.OverwriteHash != "" && (t.Old.Revision == "" || t.Next.Revision == "" || !revisionID.MatchString(t.OverwriteHash)) {
+	if t.OverwriteHash != "" && (t.Old.Revision == "" || (t.Next.Revision == "" && t.Next != (selection{})) || !revisionID.MatchString(t.OverwriteHash)) {
 		return t, errors.New("服务端配置覆盖记录无效")
 	}
 	if t.Preparing || t.NewCore || t.NewRevision {
@@ -245,6 +280,19 @@ func (d deployment) resolve(path string, t transaction) error {
 			err = d.service.restore(filepath.Dir(path), t)
 		}
 		restoreFailed := err != nil
+		fw := d.fw
+		if len(t.Attempted) > 0 && d.offlineFw != nil && errors.Is(d.fw.checkRunning(), errFirewalldStopped) {
+			allPermanent := true
+			for _, c := range t.Attempted {
+				if !c.Rule.Permanent {
+					allPermanent = false
+					break
+				}
+			}
+			if allPermanent {
+				fw = (cleanupFirewall{online: d.fw, offline: d.offlineFw, stopped: true}).asFirewallCmd()
+			}
+		}
 		for i := len(t.Attempted) - 1; i >= 0; i-- {
 			c := t.Attempted[i]
 			// Withdraw new rules even on recovery failure. Reopen old ports
@@ -252,9 +300,9 @@ func (d deployment) resolve(path string, t transaction) error {
 			if restoreFailed && !c.On {
 				continue
 			}
-			present, e := d.fw.present(c.Rule)
+			present, e := fw.present(c.Rule)
 			if e == nil && present == c.On {
-				e = d.fw.set(c.Rule, !c.On)
+				e = fw.set(c.Rule, !c.On)
 			}
 			if e != nil {
 				err = errors.Join(err, fmt.Errorf("无法还原规则 %v %w", c.Rule, e))
@@ -366,4 +414,62 @@ func (d deployment) recover(path string, apply bool) error {
 	}
 	fmt.Println("恢复记录已处理")
 	return nil
+}
+
+// teardownPending cleanly dismantles a validated interrupted transaction
+// without restarting the previous service. Keep .pending durable until every
+// service, rule, and staged file has been removed and verified.
+func (d deployment) teardownPending(path string, t transaction, committed bool, prior serviceState, changes []change) error {
+	if committed {
+		return removeFile(path + ".pending")
+	}
+	dir := filepath.Dir(path)
+	if t.serviceChange() && d.service.unit != "" {
+		if err := d.service.remove(dir, prior); err != nil {
+			return err
+		}
+	}
+	for _, c := range changes {
+		present, err := d.fw.present(c.Rule)
+		if err != nil {
+			return err
+		}
+		if present {
+			if err := d.fw.set(c.Rule, false); err != nil {
+				return err
+			}
+		}
+	}
+	checkSel := t.Old
+	if checkSel.Revision == "" {
+		checkSel = t.Next
+	}
+	if err := d.verifyUninstallBeforeCommit(dir, checkSel, prior, changes); err != nil {
+		return fmt.Errorf("拆解中断变更复核失败，%w", err)
+	}
+	if t.Next.Port != 0 && d.service.unit != "" && !d.service.portsReleased(prior, t.Next) {
+		return errors.New("原服务进程仍持有新监听端口")
+	}
+	if t.NewRevision {
+		if err := discardRevision(dir, t.Next.Revision); err != nil {
+			return err
+		}
+	}
+	if t.NewCore {
+		if err := d.discardCore(t.Next.version()); err != nil {
+			return err
+		}
+	}
+	if t.Old.Schema != "" {
+		// Transition the journal to a completed uninstall before unlinking selection.json
+		// so even a crash between the two unlinks resolves cleanly as committed.
+		final := transaction{Old: t.Old, Next: selection{}}
+		if err := save(path+".pending", asJSON(final)); err != nil {
+			return err
+		}
+		if err := removeFile(path); err != nil {
+			return err
+		}
+	}
+	return removeFile(path + ".pending")
 }

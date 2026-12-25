@@ -54,8 +54,8 @@ const help = "xrayctl " + cliVersion + " · RHEL 系 VLESS + REALITY + Vision �
 	"  export --format universal-script              输出 Sub-Store 脚本，配合 universal 单行节点按客户端适配\n" +
 	"  rollback [--revision 修订号] [--dry-run]       回到指定修订，省略时切换到上一修订\n" +
 	"  recover [--apply]                              预览或恢复中断的变更\n" +
-	"  uninstall [--apply]                            预览或移除托管服务与规则，保留修订\n" +
-	"  prune [--apply]                                预览或清理非当前、非上一修订\n" +
+	"  uninstall [--purge] [--json] [--apply]         预览或移除托管服务、端口与规则，--purge 完整清理修订、核心与目录\n" +
+	"  prune [--all] [--json] [--apply]               预览或清理非当前、非上一历史修订\n" +
 	"  select                                         仅选参并放行端口，部署前使用\n" +
 	"  completion bash | zsh | fish                   输出自动补齐脚本（RPM 安装已自动配置）\n" +
 	"  version [--json]                               显示 xrayctl 版本与内置 Xray-core 版本\n" +
@@ -125,6 +125,8 @@ type cliOptions struct {
 	apply          bool
 	all            bool
 	removeCore     bool
+	purge          bool
+	resolvePending bool
 	direct         bool
 	query          bool
 	format         string
@@ -223,9 +225,14 @@ func buildCommandFlagSet(action string, opts *cliOptions) (*flag.FlagSet, bool) 
 		fs.BoolVar(&opts.apply, "apply", false, "执行变更，默认仅预览")
 		if action == "prune" {
 			fs.BoolVar(&opts.all, "all", false, "仅限无已部署节点时，清理全部可验证的修订")
+			fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出修订清理预览或结果")
 		}
 		if action == "uninstall" {
-			fs.BoolVar(&opts.removeCore, "remove-core", false, "额外删除摘要匹配的独立核心")
+			fs.BoolVar(&opts.removeCore, "remove-core", false, "额外删除全部摘要匹配的独立核心")
+			fs.BoolVar(&opts.purge, "purge", false, "完整清理节点、托管端口、全部已校验修订、全部固定版本核心及空状态目录")
+			fs.BoolVar(&r.force, "force", false, "允许卸载内容已改动的托管 server.json，仍校验服务单元与修订")
+			fs.BoolVar(&opts.resolvePending, "resolve-pending", false, "校验并直接拆解中断的 .pending 变更与关联端口")
+			fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出清理预览或结果，不输出凭据")
 		}
 		if action == "recover" || action == "uninstall" {
 			fs.StringVar(&r.path, "state", defaultState, "独立 select 使用的状态文件")
@@ -373,7 +380,7 @@ func Run(args []string, source core.Source) error {
 	if e != nil {
 		return e
 	}
-	if e = preparePath(path, query || r.dry || action == "status" || action == "export" || action == "diff" || diagnostic); e != nil {
+	if e = preparePath(path, query || r.dry || action == "status" || action == "export" || action == "diff" || action == "uninstall" || action == "prune" || action == "recover" || diagnostic); e != nil {
 		if diagnostic && jsonOutput {
 			return diagnosticFailure(os.Stdout, "path", "请检查状态文件路径、所有者和权限")
 		}
@@ -386,7 +393,7 @@ func Run(args []string, source core.Source) error {
 		return showInventory(path, action, jsonOutput, os.Stdout)
 	}
 	r.path = path
-	if action == "recover" {
+	if action == "recover" || (action == "uninstall" && opts.resolvePending) {
 		if e = preparePath(path+".pending", true); e != nil {
 			return e
 		}
@@ -405,6 +412,7 @@ func Run(args []string, source core.Source) error {
 	d := deployment{
 		service:       systemService(),
 		fw:            firewallCLI,
+		offlineFw:     offlineFirewallCLI,
 		probe:         probe.Check,
 		checkUpstream: probeUpstream,
 		measure:       probe.Measure,
@@ -433,13 +441,28 @@ func Run(args []string, source core.Source) error {
 	case "recover":
 		return d.recover(path, apply)
 	case "prune":
-		return d.prune(path, apply, all)
+		return d.pruneWithOptions(pruneOptions{
+			path:       path,
+			apply:      apply,
+			all:        all,
+			jsonOutput: jsonOutput,
+			out:        os.Stdout,
+		})
 	case "upstream prune":
 		r.edit, r.preview = action, os.Stdout
 		_, err := d.up(r)
 		return err
 	case "uninstall":
-		return d.uninstall(path, apply, removeCore)
+		return d.uninstallWithOptions(uninstallOptions{
+			path:           path,
+			apply:          apply,
+			removeCore:     removeCore,
+			purge:          opts.purge,
+			force:          r.force,
+			resolvePending: opts.resolvePending,
+			jsonOutput:     jsonOutput,
+			out:            os.Stdout,
+		})
 	case "export":
 		return exportProtocol(path, format, out, route, protocol)
 	case "select":

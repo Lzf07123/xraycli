@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -530,5 +531,454 @@ func TestPruneRequiresValidStagingAndOrder(t *testing.T) {
 				t.Fatal("removed unverified revision", err)
 			}
 		})
+	}
+}
+
+func TestUninstallPurgeCompleteNodeAndPorts(t *testing.T) {
+	parent := t.TempDir()
+	stateDir := filepath.Join(parent, "xrayctl")
+	if err := os.Mkdir(stateDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	unitDir := t.TempDir()
+	coreDir := t.TempDir()
+
+	m := &testManager{unit: filepath.Join(unitDir, unitName)}
+	// Mirror server.json lookup in testManager.ctl by placing unit inside stateDir when testing restart.
+	m.unit = filepath.Join(stateDir, unitName)
+	f := newFake()
+	svc := service{
+		unit:    m.unit,
+		ctl:     m.ctl,
+		owns:    func(pid, port int) bool { return m.active && pid == 38 && m.port == port },
+		ownsUDP: func(pid, port int) bool { return m.active && pid == 38 && m.udpPort == port },
+		label:   func(string) error { return nil },
+	}
+	d := deployment{
+		service:       svc,
+		fw:            f.cmd,
+		offlineFw:     f.offlineCmd,
+		probe:         func(context.Context, string) error { return nil },
+		prepareVerify: mockVerification(func(context.Context, node) error { return nil }),
+		install:       func(string, func() error) error { return nil },
+		validate:      func(bundle) error { return nil },
+	}
+	statePath := filepath.Join(stateDir, "selection.json")
+
+	// Deploy first revision on port1, then rotate to port2 + Hy2 UDP while keeping an unmanaged permanent rule on port2.
+	port1 := tcpPort(t)
+	r := request{options: options{path: statePath, target: "site.example.com", port: port1}, host: "203.0.113.5"}
+	first := deployForTest(t, d, r)
+
+	port2 := tcpPort(t)
+	if port2 == port1 {
+		port2 = port1 + 1
+	}
+	unmanagedCurrentPerm := fmt.Sprintf("--zone=public %d/tcp permanent", port2)
+	f.rules[unmanagedCurrentPerm] = true
+	r.port = port2
+	r.hy2 = true
+	r.hy2Port = "same"
+	current := deployForTest(t, d, r)
+
+	// Re-open the historical port1 permanent rule externally to test read-only residual port auditing.
+	historicalRule := fmt.Sprintf("--zone=public %d/tcp permanent", port1)
+	f.rules[historicalRule] = true
+
+	// Plant an interrupted staged revision (.pruning-<id>) to verify resumption.
+	stagedNode := testNode(t)
+	stagedBundle, err := stagedNode.render()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := storeNode(stateDir, stagedNode, stagedBundle); err != nil {
+		t.Fatal(err)
+	}
+	stagedDest := filepath.Join(stateDir, "revisions", prunePrefix+stagedNode.id())
+	if err := os.Rename(filepath.Join(stateDir, "revisions", stagedNode.id()), stagedDest); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeFile(filepath.Join(stagedDest, "uri.txt")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Plant two pinned cores (current + legacy) and one unknown core binary.
+	coreCurrData := []byte("xray-core-" + core.Version)
+	coreOldData := []byte("xray-core-26.10.0")
+	coreUnknownPath := filepath.Join(coreDir, "xrayctl-core-custom")
+	coreCurrPath := filepath.Join(coreDir, "xrayctl-core-"+core.Version)
+	coreOldPath := filepath.Join(coreDir, "xrayctl-core-26.10.0")
+	for p, data := range map[string][]byte{
+		coreCurrPath:    coreCurrData,
+		coreOldPath:     coreOldData,
+		coreUnknownPath: []byte("custom-binary"),
+	} {
+		if err := os.WriteFile(p, data, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	coreList := func() []string { return []string{"26.10.0", core.Version} }
+	coreArchive := func(ver, _ string) (core.Asset, bool) {
+		switch ver {
+		case core.Version:
+			return core.Asset{ExeHash: core.Digest(coreCurrData)}, true
+		case "26.10.0":
+			return core.Asset{ExeHash: core.Digest(coreOldData)}, true
+		default:
+			return core.Asset{}, false
+		}
+	}
+
+	secrets := []string{current.UUID, current.Private, current.ShortID, current.Hy2.Key, "vless://", "hysteria2://", first.UUID}
+	beforeRules := maps.Clone(f.rules)
+	writesBefore := f.writes
+
+	// Preview --purge --json: must inspect everything without mutating host state or leaking secrets.
+	var out bytes.Buffer
+	opts := uninstallOptions{
+		path:        statePath,
+		apply:       false,
+		purge:       true,
+		jsonOutput:  true,
+		out:         &out,
+		coreDir:     coreDir,
+		coreArchive: coreArchive,
+		coreList:    coreList,
+	}
+	if err := d.uninstallWithOptions(opts); err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range secrets {
+		if secret != "" && strings.Contains(out.String(), secret) {
+			t.Fatal("purge preview leaked secret")
+		}
+	}
+	if !m.active || !maps.Equal(f.rules, beforeRules) || f.writes != writesBefore {
+		t.Fatal("purge preview mutated host state")
+	}
+	var preview cleanupReport
+	if err := json.Unmarshal(out.Bytes(), &preview); err != nil {
+		t.Fatal("invalid preview JSON", err)
+	}
+	if !preview.OK || preview.Applied || preview.Mode != "purge" || preview.FirewallMode != "online" {
+		t.Fatalf("unexpected preview header: %+v", preview)
+	}
+	if preview.Revisions == nil || preview.Revisions.Planned != 3 || preview.Revisions.Resumed != 1 || preview.Revisions.Skipped != 0 {
+		t.Fatalf("unexpected revision preview: %+v", preview.Revisions)
+	}
+	if len(preview.ResidualPorts) != 1 || preview.ResidualPorts[0].Port != port1 || preview.ResidualPorts[0].Action != "audit_only" {
+		t.Fatalf("expected historical port audit for %d, got %+v", port1, preview.ResidualPorts)
+	}
+	foundUnmanaged := false
+	for _, item := range preview.Firewall {
+		if item.Port == port2 && item.Protocol == "tcp" && item.Layer == "permanent" && item.Action == "keep_unmanaged" && !item.Managed {
+			foundUnmanaged = true
+		}
+	}
+	if !foundUnmanaged {
+		t.Fatalf("missing keep_unmanaged classification in %+v", preview.Firewall)
+	}
+
+	// Execute --purge --apply --json.
+	out.Reset()
+	opts.apply = true
+	if err := d.uninstallWithOptions(opts); err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range secrets {
+		if secret != "" && strings.Contains(out.String(), secret) {
+			t.Fatal("purge apply leaked secret")
+		}
+	}
+	var applied cleanupReport
+	if err := json.Unmarshal(out.Bytes(), &applied); err != nil {
+		t.Fatal("invalid apply JSON", err)
+	}
+	if !applied.OK || !applied.Applied || applied.Service == nil || applied.Service.Status != "removed" || applied.Service.PortsReleased == nil || !*applied.Service.PortsReleased {
+		t.Fatalf("unexpected apply service report: %+v", applied.Service)
+	}
+	if applied.Revisions == nil || applied.Revisions.Removed != 3 || applied.Revisions.Resumed != 1 {
+		t.Fatalf("unexpected revision apply report: %+v", applied.Revisions)
+	}
+	if m.active || m.enabled || m.loaded {
+		t.Fatal("service not removed")
+	}
+	// Only unmanaged current permanent rule and historical rule must survive.
+	wantRules := map[string]bool{unmanagedCurrentPerm: true, historicalRule: true}
+	if !maps.Equal(f.rules, wantRules) {
+		t.Fatalf("unexpected remaining firewall rules: got %v want %v", f.rules, wantRules)
+	}
+	for _, gone := range []string{coreCurrPath, coreOldPath, stateDir} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be removed, err=%v", gone, err)
+		}
+	}
+	if _, err := os.Stat(coreUnknownPath); err != nil {
+		t.Fatal("deleted unknown core binary", err)
+	}
+
+	// Re-running --purge --apply after complete cleanup must be idempotent and must not recreate stateDir.
+	out.Reset()
+	if err := d.uninstallWithOptions(opts); err != nil {
+		t.Fatal("idempotent purge failed", err)
+	}
+	if _, err := os.Stat(stateDir); !os.IsNotExist(err) {
+		t.Fatal("idempotent purge recreated state directory")
+	}
+}
+
+func TestUninstallPurgeRetainsUnknownAndTamperedEntries(t *testing.T) {
+	parent := t.TempDir()
+	stateDir := filepath.Join(parent, "xrayctl")
+	if err := os.Mkdir(stateDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	d, r, _, _ := setup(t)
+	r.path = filepath.Join(stateDir, "selection.json")
+	d.service.unit = filepath.Join(stateDir, unitName)
+	// Point testManager unit to stateDir by rebuilding setup against stateDir.
+	m := &testManager{unit: filepath.Join(stateDir, unitName)}
+	f := newFake()
+	d.service.ctl = m.ctl
+	d.service.owns = func(pid, port int) bool { return m.active && pid == 38 && m.port == port }
+	d.service.ownsUDP = func(pid, port int) bool { return m.active && pid == 38 && m.udpPort == port }
+	d.fw = f.cmd
+
+	first := deployForTest(t, d, r)
+	r.host = "host2.example.com"
+	deployForTest(t, d, r)
+
+	// Tamper with first revision and add an unknown file inside stateDir.
+	if err := save(filepath.Join(stateDir, "revisions", first.id(), "uri.txt"), []byte("edited")); err != nil {
+		t.Fatal(err)
+	}
+	unknownFile := filepath.Join(stateDir, "backup.txt")
+	if err := save(unknownFile, []byte("keep")); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	err := d.uninstallWithOptions(uninstallOptions{
+		path:       r.path,
+		apply:      true,
+		purge:      true,
+		jsonOutput: true,
+		out:        &out,
+		coreDir:    t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got cleanupReport
+	if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Revisions == nil || got.Revisions.Removed != 1 || got.Revisions.Skipped != 1 {
+		t.Fatalf("unexpected revisions report: %+v", got.Revisions)
+	}
+	if _, err := os.Stat(unknownFile); err != nil {
+		t.Fatal("deleted unknown user file")
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "revisions", first.id(), "uri.txt")); err != nil {
+		t.Fatal("deleted tampered revision")
+	}
+	retainedDir := false
+	for _, dirItem := range got.Directories {
+		if dirItem.Path == stateDir && dirItem.Action == "retained" {
+			retainedDir = true
+		}
+	}
+	if !retainedDir {
+		t.Fatalf("expected stateDir retained in report: %+v", got.Directories)
+	}
+}
+
+func TestUninstallOfflineFirewallAndInvalidZone(t *testing.T) {
+	t.Run("offline-firewalld", func(t *testing.T) {
+		d, r, m, f := setup(t)
+		d.offlineFw = f.offlineCmd
+		d.prepareVerify = mockVerification(func(context.Context, node) error { return nil })
+		r.hy2 = true
+		n := deployForTest(t, d, r)
+		// Simulate firewalld stopped after deployment; runtime rules disappear while permanent XML remains.
+		f.inactive = true
+		delete(f.rules, fmt.Sprintf("--zone=public %d/tcp", n.Port))
+		delete(f.rules, fmt.Sprintf("--zone=public %d/udp", n.udpPort()))
+
+		var out bytes.Buffer
+		opts := uninstallOptions{path: r.path, apply: false, jsonOutput: true, out: &out}
+		if err := d.uninstallWithOptions(opts); err != nil {
+			t.Fatal(err)
+		}
+		var preview cleanupReport
+		if err := json.Unmarshal(out.Bytes(), &preview); err != nil {
+			t.Fatal(err)
+		}
+		if preview.FirewallMode != "offline" {
+			t.Fatalf("expected offline firewall mode, got %q", preview.FirewallMode)
+		}
+		out.Reset()
+		opts.apply = true
+		if err := d.uninstallWithOptions(opts); err != nil {
+			t.Fatal(err)
+		}
+		if m.active || m.loaded || len(f.rules) != 0 {
+			t.Fatalf("offline cleanup left service or permanent rules: active=%v rules=%v", m.active, f.rules)
+		}
+	})
+
+	t.Run("invalid-zone", func(t *testing.T) {
+		d, r, m, f := setup(t)
+		f.zones = "vpn\n  interfaces: eth0"
+		r.zone = "vpn"
+		deployForTest(t, d, r)
+		f.removedZones = map[string]bool{"vpn": true}
+
+		var out bytes.Buffer
+		if err := d.uninstallWithOptions(uninstallOptions{path: r.path, apply: true, jsonOutput: true, out: &out}); err != nil {
+			t.Fatal(err)
+		}
+		var got cleanupReport
+		if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if m.active || m.loaded {
+			t.Fatal("service still loaded after invalid-zone uninstall")
+		}
+		if len(got.Firewall) == 0 || got.Firewall[0].Action != "zone_removed" {
+			t.Fatalf("expected zone_removed firewall items, got %+v", got.Firewall)
+		}
+	})
+}
+
+func TestUninstallForceDriftedServerConfig(t *testing.T) {
+	d, r, m, f := setup(t)
+	deployForTest(t, d, r)
+	dir := filepath.Dir(r.path)
+	serverPath := filepath.Join(dir, "server.json")
+	if err := save(serverPath, []byte("manual-drift")); err != nil {
+		t.Fatal(err)
+	}
+	// Without --force, uninstall must reject drifted server.json.
+	if err := d.uninstallWithOptions(uninstallOptions{path: r.path, apply: true, out: &bytes.Buffer{}}); err == nil {
+		t.Fatal("accepted drifted server.json without --force")
+	}
+	// Force preview reports ForceServerConfig without mutating anything.
+	var out bytes.Buffer
+	if err := d.uninstallWithOptions(uninstallOptions{path: r.path, apply: false, force: true, jsonOutput: true, out: &out}); err != nil {
+		t.Fatal(err)
+	}
+	var preview cleanupReport
+	if err := json.Unmarshal(out.Bytes(), &preview); err != nil || preview.Service == nil || !preview.Service.ForceServerConfig {
+		t.Fatalf("expected force_server_config in preview: %s (%v)", out.String(), err)
+	}
+	// Force apply failure mid-way must roll back cleanly to the verified revision config.
+	f.fail = fmt.Sprintf("--zone=public --remove-port=%d/tcp", m.port)
+	if err := d.uninstallWithOptions(uninstallOptions{path: r.path, apply: true, force: true, out: &bytes.Buffer{}}); err == nil {
+		t.Fatal("expected uninstall rollback on firewall failure")
+	}
+	f.fail = ""
+	if err := checkPending(r.path); err != nil {
+		t.Fatal("left pending journal after force rollback", err)
+	}
+	if err := d.status(r.path, true, &bytes.Buffer{}); err != nil {
+		t.Fatal("service not restored after force uninstall rollback", err)
+	}
+	// Drift server.json again and complete force uninstall.
+	if err := save(serverPath, []byte("manual-drift-2")); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.uninstallWithOptions(uninstallOptions{path: r.path, apply: true, force: true, out: &bytes.Buffer{}}); err != nil {
+		t.Fatal(err)
+	}
+	if m.active || m.loaded || len(f.rules) != 0 {
+		t.Fatal("force uninstall left service or rules")
+	}
+	// Even with --force, a tampered systemd unit must still be rejected.
+	deployForTest(t, d, r)
+	if err := saveMode(m.unit, []byte("foreign-unit"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.uninstallWithOptions(uninstallOptions{path: r.path, apply: true, force: true, out: &bytes.Buffer{}}); err == nil {
+		t.Fatal("force uninstall removed foreign systemd unit")
+	}
+}
+
+func TestUninstallResolvePendingBrokenOldService(t *testing.T) {
+	d, r, m, f := setup(t)
+	first := deployForTest(t, d, r)
+	r.rotatePort = true
+	interruptWrite(t, d, func(c deployment) error {
+		_, err := c.up(r)
+		return err
+	})
+	txn, err := readTransaction(r.path)
+	if err != nil || len(txn.Attempted) != 1 {
+		t.Fatal("expected pending rotation transaction", err)
+	}
+	// Simulate broken old service so recover --apply would fail on restart.
+	m.fail = "restart"
+	if err := d.uninstallWithOptions(uninstallOptions{path: r.path, apply: true, out: &bytes.Buffer{}}); err == nil || !strings.Contains(err.Error(), "resolve-pending") {
+		t.Fatal("expected pending error guiding to resolve-pending", err)
+	}
+	// Preview --resolve-pending lists both old and newly opened ports without mutations.
+	var out bytes.Buffer
+	beforeRules := maps.Clone(f.rules)
+	if err := d.uninstallWithOptions(uninstallOptions{path: r.path, apply: false, resolvePending: true, jsonOutput: true, out: &out}); err != nil {
+		t.Fatal(err)
+	}
+	if !maps.Equal(f.rules, beforeRules) {
+		t.Fatal("resolve-pending preview modified rules")
+	}
+	var preview cleanupReport
+	if err := json.Unmarshal(out.Bytes(), &preview); err != nil || !preview.PendingResolved {
+		t.Fatalf("unexpected resolve-pending preview: %s (%v)", out.String(), err)
+	}
+	var plannedPorts []int
+	for _, item := range preview.Firewall {
+		if item.Action == "remove" {
+			plannedPorts = append(plannedPorts, item.Port)
+		}
+	}
+	if !slices.Contains(plannedPorts, first.Port) || !slices.Contains(plannedPorts, txn.Next.Port) {
+		t.Fatalf("expected both old (%d) and new (%d) ports in teardown plan, got %v", first.Port, txn.Next.Port, plannedPorts)
+	}
+	// Apply --resolve-pending --purge cleanly tears down without calling restart.
+	out.Reset()
+	if err := d.uninstallWithOptions(uninstallOptions{path: r.path, apply: true, resolvePending: true, purge: true, jsonOutput: true, out: &out, coreDir: t.TempDir()}); err != nil {
+		t.Fatal(err)
+	}
+	if m.active || m.loaded || len(f.rules) != 0 {
+		t.Fatalf("resolve-pending left service or rules: active=%v rules=%v", m.active, f.rules)
+	}
+	if _, err := os.Stat(r.path + ".pending"); !os.IsNotExist(err) {
+		t.Fatal("pending journal left behind")
+	}
+	if _, err := os.Stat(r.path); !os.IsNotExist(err) {
+		t.Fatal("selection.json left behind")
+	}
+}
+
+func TestPruneJSONOutput(t *testing.T) {
+	d, r, _, _ := setup(t)
+	for i := range 3 {
+		r.host = fmt.Sprintf("host%d.example.com", i)
+		deployForTest(t, d, r)
+	}
+	var out bytes.Buffer
+	if err := d.pruneWithOptions(pruneOptions{path: r.path, apply: false, jsonOutput: true, out: &out}); err != nil {
+		t.Fatal(err)
+	}
+	var preview pruneReport
+	if err := json.Unmarshal(out.Bytes(), &preview); err != nil || !preview.OK || preview.Applied || preview.Planned != 1 || preview.Removed != 0 {
+		t.Fatalf("unexpected prune preview JSON: %s (%v)", out.String(), err)
+	}
+	out.Reset()
+	if err := d.pruneWithOptions(pruneOptions{path: r.path, apply: true, jsonOutput: true, out: &out}); err != nil {
+		t.Fatal(err)
+	}
+	var applied pruneReport
+	if err := json.Unmarshal(out.Bytes(), &applied); err != nil || !applied.OK || !applied.Applied || applied.Planned != 1 || applied.Removed != 1 {
+		t.Fatalf("unexpected prune apply JSON: %s (%v)", out.String(), err)
 	}
 }

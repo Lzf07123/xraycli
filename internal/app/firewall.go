@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -13,10 +15,10 @@ import (
 
 type firewallCmd func(...string) (string, int, error)
 
-func firewallCLI(args ...string) (string, int, error) {
+func runFirewallBinary(bin string, args ...string) (string, int, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "/usr/bin/firewall-cmd", args...)
+	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Env = []string{"LC_ALL=C", "PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
 	out, err := cmd.CombinedOutput()
 	if ctx.Err() != nil {
@@ -27,6 +29,14 @@ func firewallCLI(args ...string) (string, int, error) {
 		return strings.TrimSpace(string(out)), status.ExitCode(), nil
 	}
 	return strings.TrimSpace(string(out)), 0, err
+}
+
+func firewallCLI(args ...string) (string, int, error) {
+	return runFirewallBinary("/usr/bin/firewall-cmd", args...)
+}
+
+func offlineFirewallCLI(args ...string) (string, int, error) {
+	return runFirewallBinary("/usr/bin/firewall-offline-cmd", args...)
 }
 
 var zoneName = regexp.MustCompile("^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$")
@@ -128,6 +138,17 @@ func (r rule) args(op string) []string {
 		args = append(args, "--permanent")
 	}
 	return args
+}
+
+func (r rule) offlineArgs(op string) []string {
+	return []string{"--zone=" + r.Zone, fmt.Sprintf("--%s-port=%d/%s", op, r.Port, r.protocol())}
+}
+
+func (r rule) layer() string {
+	if r.Permanent {
+		return "permanent"
+	}
+	return "runtime"
 }
 
 func (fw firewallCmd) present(r rule) (bool, error) {
@@ -248,4 +269,325 @@ func (fw firewallCmd) plan(old, next selection) (selection, []change, error) {
 		}
 	}
 	return next, append(add, remove...), nil
+}
+
+type cleanupRuleItem struct {
+	Zone     string `json:"zone"`
+	Port     int    `json:"port"`
+	Protocol string `json:"protocol"`
+	Layer    string `json:"layer"`
+	Managed  bool   `json:"managed"`
+	Action   string `json:"action"`
+}
+
+type residualPortItem struct {
+	Zone     string `json:"zone"`
+	Port     int    `json:"port"`
+	Protocol string `json:"protocol"`
+	Layer    string `json:"layer"`
+	Source   string `json:"source"`
+	Action   string `json:"action"`
+}
+
+type cleanupFirewall struct {
+	online  firewallCmd
+	offline firewallCmd
+	stopped bool
+}
+
+func newCleanupFirewall(online, offline firewallCmd) (cleanupFirewall, error) {
+	err := online.checkRunning()
+	if err == nil {
+		return cleanupFirewall{online: online, offline: offline}, nil
+	}
+	if errors.Is(err, errFirewalldStopped) {
+		return cleanupFirewall{online: online, offline: offline, stopped: true}, nil
+	}
+	return cleanupFirewall{}, err
+}
+
+func (cf cleanupFirewall) mode() string {
+	if cf.stopped {
+		return "offline"
+	}
+	return "online"
+}
+
+func isInvalidZone(rc int, out string) bool {
+	return rc == 112 || strings.Contains(out, "INVALID_ZONE")
+}
+
+func (cf cleanupFirewall) zoneExists(zone string, permanent bool) (bool, error) {
+	if cf.stopped {
+		if cf.offline == nil {
+			return true, errFirewalldStopped
+		}
+		if err := cf.online.checkRunning(); !errors.Is(err, errFirewalldStopped) {
+			if err == nil {
+				return true, errors.New("firewalld 已启动，请重试以在线清理规则")
+			}
+			return true, err
+		}
+		out, rc, err := cf.offline("--get-zones")
+		if err != nil {
+			return true, fmt.Errorf("执行 firewall-offline-cmd --get-zones 失败 %w", err)
+		}
+		if rc != 0 {
+			return true, fmt.Errorf("firewall-offline-cmd --get-zones 退出码 %d，%s", rc, out)
+		}
+		return slices.Contains(strings.Fields(out), zone), nil
+	}
+	args := []string{"--get-zones"}
+	if permanent {
+		args = append(args, "--permanent")
+	}
+	out, err := cf.online.run(args...)
+	if err != nil {
+		return true, err
+	}
+	return slices.Contains(strings.Fields(out), zone), nil
+}
+
+func (cf cleanupFirewall) present(r rule) (present bool, zoneRemoved bool, err error) {
+	if cf.stopped {
+		if !r.Permanent {
+			return false, false, nil
+		}
+		if cf.offline == nil {
+			return false, false, errFirewalldStopped
+		}
+		if err := cf.online.checkRunning(); !errors.Is(err, errFirewalldStopped) {
+			if err == nil {
+				return false, false, errors.New("firewalld 已启动，请重试以在线清理规则")
+			}
+			return false, false, err
+		}
+		args := r.offlineArgs("query")
+		out, rc, err := cf.offline(args...)
+		if err != nil {
+			return false, false, fmt.Errorf("执行 firewall-offline-cmd %s 失败 %w", strings.Join(args, " "), err)
+		}
+		if rc == 0 && out == "yes" {
+			return true, false, nil
+		}
+		if rc == 1 && out == "no" {
+			return false, false, nil
+		}
+		if isInvalidZone(rc, out) {
+			exists, zErr := cf.zoneExists(r.Zone, true)
+			if zErr == nil && !exists {
+				return false, true, nil
+			}
+		}
+		return false, false, fmt.Errorf("无法离线查询规则 %s，退出码 %d，%s", strings.Join(args, " "), rc, out)
+	}
+	args := r.args("query")
+	out, rc, err := cf.online(args...)
+	if err != nil {
+		return false, false, err
+	}
+	if rc == 0 && out == "yes" {
+		return true, false, nil
+	}
+	if rc == 1 && out == "no" {
+		return false, false, nil
+	}
+	if isInvalidZone(rc, out) {
+		exists, zErr := cf.zoneExists(r.Zone, r.Permanent)
+		if zErr == nil && !exists {
+			return false, true, nil
+		}
+	}
+	return false, false, fmt.Errorf("无法查询规则 %s，退出码 %d，%s", strings.Join(args, " "), rc, out)
+}
+
+// asFirewallCmd adapts offline permanent-rule cleanup to the transactional
+// firewallCmd interface without starting firewalld.
+func (cf cleanupFirewall) asFirewallCmd() firewallCmd {
+	if !cf.stopped {
+		return cf.online
+	}
+	return func(args ...string) (string, int, error) {
+		if len(args) == 1 && args[0] == "--state" {
+			return cf.online(args...)
+		}
+		if cf.offline == nil {
+			return "", -1, errFirewalldStopped
+		}
+		if err := cf.online.checkRunning(); !errors.Is(err, errFirewalldStopped) {
+			if err == nil {
+				return "", -1, errors.New("firewalld 已启动，请重试以在线清理规则")
+			}
+			return "", -1, err
+		}
+		if len(args) != 3 || args[2] != "--permanent" {
+			return "", -1, errors.New("firewalld 未运行，仅支持离线处理永久规则")
+		}
+		return cf.offline(args[0], args[1])
+	}
+}
+
+func (cf cleanupFirewall) planCleanup(old selection, extraOwned []rule) ([]cleanupRuleItem, []change, map[rule]bool, error) {
+	type slot struct {
+		rule  rule
+		owned bool
+	}
+	var slots []slot
+	index := make(map[rule]int)
+	addSlot := func(r rule, owned bool) {
+		if r.Zone == "" || r.Port == 0 {
+			return
+		}
+		if i, ok := index[r]; ok {
+			if owned {
+				slots[i].owned = true
+			}
+			return
+		}
+		index[r] = len(slots)
+		slots = append(slots, slot{rule: r, owned: owned})
+	}
+	if old.Zone != "" {
+		for _, udp := range []bool{false, true} {
+			for _, permanent := range []bool{false, true} {
+				r, owned := old.firewallRule(udp, permanent)
+				addSlot(r, *owned)
+			}
+		}
+	}
+	for _, r := range extraOwned {
+		addSlot(r, true)
+	}
+	items := make([]cleanupRuleItem, 0, len(slots))
+	var changes []change
+	covered := make(map[rule]bool, len(slots))
+	for _, s := range slots {
+		covered[s.rule] = true
+		item := cleanupRuleItem{
+			Zone:     s.rule.Zone,
+			Port:     s.rule.Port,
+			Protocol: s.rule.protocol(),
+			Layer:    s.rule.layer(),
+			Managed:  s.owned,
+		}
+		if cf.stopped && !s.rule.Permanent {
+			item.Action = "skipped_offline"
+			items = append(items, item)
+			continue
+		}
+		present, zoneRemoved, err := cf.present(s.rule)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		switch {
+		case zoneRemoved:
+			item.Action = "zone_removed"
+		case s.owned && present:
+			item.Action = "remove"
+			changes = append(changes, change{Rule: s.rule, On: false})
+		case s.owned && !present:
+			item.Action = "already_absent"
+		case !s.owned && present:
+			item.Action = "keep_unmanaged"
+		default:
+			item.Action = "absent"
+		}
+		items = append(items, item)
+	}
+	return items, changes, covered, nil
+}
+
+func (cf cleanupFirewall) auditHistoricalPorts(dir string, covered map[rule]bool) ([]residualPortItem, []string) {
+	root := filepath.Join(dir, "revisions")
+	info, err := os.Lstat(root)
+	if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+		return nil, nil
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil, nil
+	}
+	seen := make(map[rule]bool)
+	var candidates []rule
+	addCandidate := func(zone string, port int, udp bool) {
+		if zone == "" || !zoneName.MatchString(zone) || port < 1 || port > 65535 {
+			return
+		}
+		for _, permanent := range []bool{false, true} {
+			if cf.stopped && !permanent {
+				continue
+			}
+			r := rule{Zone: zone, Port: port, Permanent: permanent, UDP: udp}
+			if covered[r] || seen[r] {
+				continue
+			}
+			seen[r] = true
+			candidates = append(candidates, r)
+		}
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		id, _ := strings.CutPrefix(entry.Name(), prunePrefix)
+		if !revisionID.MatchString(id) {
+			continue
+		}
+		n, err := readNodeFile(filepath.Join(root, entry.Name()), id)
+		if err != nil {
+			continue
+		}
+		addCandidate(n.Zone, n.Port, false)
+		if udpPort := n.udpPort(); udpPort != 0 {
+			addCandidate(n.Zone, udpPort, true)
+		}
+	}
+	slices.SortFunc(candidates, func(a, b rule) int {
+		if c := strings.Compare(a.Zone, b.Zone); c != 0 {
+			return c
+		}
+		if a.Port != b.Port {
+			if a.Port < b.Port {
+				return -1
+			}
+			return 1
+		}
+		if a.UDP != b.UDP {
+			if !a.UDP {
+				return -1
+			}
+			return 1
+		}
+		if a.Permanent != b.Permanent {
+			if !a.Permanent {
+				return -1
+			}
+			return 1
+		}
+		return 0
+	})
+	var residuals []residualPortItem
+	var warnings []string
+	auditFailed := false
+	for _, r := range candidates {
+		present, _, err := cf.present(r)
+		if err != nil {
+			if !auditFailed {
+				auditFailed = true
+				warnings = append(warnings, fmt.Sprintf("历史修订端口审计不完整，请人工检查 firewalld 规则（%v）", err))
+			}
+			continue
+		}
+		if present {
+			residuals = append(residuals, residualPortItem{
+				Zone:     r.Zone,
+				Port:     r.Port,
+				Protocol: r.protocol(),
+				Layer:    r.layer(),
+				Source:   "historical_revision",
+				Action:   "audit_only",
+			})
+		}
+	}
+	return residuals, warnings
 }

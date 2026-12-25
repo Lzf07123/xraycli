@@ -23,9 +23,9 @@ const unitText = "[Unit]\nDescription=Xray-core managed by xrayctl\nAfter=networ
 	"Restart=on-failure\nRestartSec=3\nRestartPreventExitStatus=23\nLimitNOFILE=65536\nTimeoutStopSec=15\n\n[Install]\nWantedBy=multi-user.target\n"
 
 type serviceState struct {
-	active, enabled, loaded bool
-	pid                     int
-	overwriteHash           string // Only the exact server.json seen during --force preflight.
+	active, enabled, loaded, failed bool
+	pid                             int
+	overwriteHash                   string // Only the exact server.json seen during --force preflight.
 }
 
 type service struct {
@@ -81,6 +81,7 @@ func (m service) inspect() (serviceState, error) {
 		}
 	}
 	if props["LoadState"] == "not-found" {
+		s.failed = props["ActiveState"] == "failed"
 		return s, nil
 	}
 	if props["LoadState"] != "loaded" || props["FragmentPath"] != m.unit {
@@ -88,6 +89,7 @@ func (m service) inspect() (serviceState, error) {
 	}
 	s.loaded = true
 	s.active = props["ActiveState"] == "active"
+	s.failed = props["ActiveState"] == "failed"
 	s.enabled = props["UnitFileState"] == "enabled"
 	s.pid, _ = strconv.Atoi(props["MainPID"])
 	return s, nil
@@ -330,8 +332,18 @@ func (s serviceState) healthError(port int, listening bool) error {
 	return err
 }
 
-// Only files checked by checkFiles or restore may be removed here.
+// Only files checked by checkFiles, checkTeardown or restore may be removed here.
 func (m service) remove(dir string, state serviceState) error {
+	server := filepath.Join(dir, "server.json")
+	if state.overwriteHash != "" {
+		actual, err := managedFile(server)
+		if err != nil {
+			return fmt.Errorf("无法重新校验服务端配置，未删除，%w", err)
+		}
+		if core.Digest([]byte(actual)) != state.overwriteHash {
+			return errors.New("预检后服务端配置再次变动，未删除")
+		}
+	}
 	if state.loaded {
 		if err := m.run("stop"); err != nil {
 			return err
@@ -348,14 +360,82 @@ func (m service) remove(dir string, state serviceState) error {
 	if err := m.run("daemon-reload"); err != nil {
 		return err
 	}
+	if state.failed {
+		_ = m.run("reset-failed")
+	}
 	s, err := m.inspect()
 	if err != nil {
 		return err
 	}
-	if s.loaded || s.active {
+	if s.loaded || s.active || s.pid > 0 {
 		return errors.New("服务未完全卸载")
 	}
-	return removeFile(filepath.Join(dir, "server.json"))
+	return removeFile(server)
+}
+
+func (m service) portsReleased(prior serviceState, s selection) bool {
+	if prior.pid <= 1 {
+		return true
+	}
+	if s.Port != 0 && m.owns != nil && m.owns(prior.pid, s.Port) {
+		return false
+	}
+	if s.UDPPort != 0 && m.ownsUDP != nil && m.ownsUDP(prior.pid, s.UDPPort) {
+		return false
+	}
+	return true
+}
+
+func (m service) checkTeardown(dir string, t transaction, force bool) (serviceState, error) {
+	oldUnit, err := m.expectedUnit(t.Old)
+	if err != nil {
+		return serviceState{}, err
+	}
+	nextUnit, err := m.expectedUnit(t.Next)
+	if err != nil {
+		return serviceState{}, err
+	}
+	priorCfg, err := revisionConfig(dir, t.Old)
+	if err != nil {
+		return serviceState{}, err
+	}
+	var nextCfg string
+	if t.Next.Revision != "" {
+		nextCfg, err = revisionConfig(dir, t.Next)
+		if err != nil && !(t.NewRevision && os.IsNotExist(err)) {
+			return serviceState{}, err
+		}
+	}
+	state, err := m.inspect()
+	if err != nil {
+		return serviceState{}, err
+	}
+	unit, err := managedFile(m.unit)
+	missingUnit := os.IsNotExist(err)
+	if !missingUnit && (err != nil || unit == "" || (unit != oldUnit && unit != nextUnit)) {
+		return serviceState{}, errors.New("服务文件与恢复记录不符，拒绝清理")
+	}
+	if missingUnit && (state.loaded || state.active) {
+		return serviceState{}, errors.New("托管服务状态与单元文件不一致，拒绝清理")
+	}
+	server := filepath.Join(dir, "server.json")
+	current, err := managedFile(server)
+	if !os.IsNotExist(err) {
+		if err != nil {
+			return serviceState{}, fmt.Errorf("无法读取服务端配置，拒绝清理，%w", err)
+		}
+		known := current != "" && (current == priorCfg || current == nextCfg)
+		if t.OverwriteHash != "" && core.Digest([]byte(current)) == t.OverwriteHash {
+			known = true
+		}
+		if !known {
+			if !force {
+				return serviceState{}, errors.New("服务端配置与恢复记录不符，拒绝清理，可用 --force 预览强制清理")
+			}
+			state.overwriteHash = core.Digest([]byte(current))
+		}
+	}
+	return state, nil
 }
 
 func revisionConfig(dir string, s selection) (string, error) {

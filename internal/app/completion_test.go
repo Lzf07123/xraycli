@@ -765,4 +765,20 @@ func TestCompletionEdgeCases(t *testing.T) {
 	if err := writeVersion(&verBuf, true); err != nil || !strings.Contains(verBuf.String(), `"`+cliVersion+`"`) || !strings.Contains(verBuf.String(), `"core_version"`) {
 		t.Fatalf("unexpected json version: %q (%v)", verBuf.String(), err)
 	}
+
+	// Uninstall and prune expose new complete-cleanup and JSON flags in completion.
+	items, _ = completeWithEnv([]string{"--", "uninstall", "--"}, completionEnv{})
+	gotFlags := itemValues(items)
+	for _, want := range []string{"--apply", "--purge", "--remove-core", "--force", "--resolve-pending", "--json", "--state"} {
+		if !slices.Contains(gotFlags, want) {
+			t.Fatalf("uninstall completion missing %s: got %v", want, gotFlags)
+		}
+	}
+	items, _ = completeWithEnv([]string{"--", "prune", "--"}, completionEnv{})
+	gotFlags = itemValues(items)
+	for _, want := range []string{"--apply", "--all", "--json"} {
+		if !slices.Contains(gotFlags, want) {
+			t.Fatalf("prune completion missing %s: got %v", want, gotFlags)
+		}
+	}
 }

@@ -15,11 +15,12 @@ import (
 )
 
 type fake struct {
-	rules    map[string]bool
-	zones    string
-	writes   int
-	fail     string
-	inactive bool
+	rules        map[string]bool
+	zones        string
+	removedZones map[string]bool
+	writes       int
+	fail         string
+	inactive     bool
 }
 
 func newFake() *fake {
@@ -36,17 +37,74 @@ func (f *fake) cmd(args ...string) (string, int, error) {
 	if s == "--get-active-zones" {
 		return f.zones, 0, nil
 	}
+	if s == "--get-zones" || s == "--get-zones --permanent" {
+		var names []string
+		for _, z := range []string{"public", "work", "internal", "external", "vpn"} {
+			if !f.removedZones[z] {
+				names = append(names, z)
+			}
+		}
+		return strings.Join(names, " "), 0, nil
+	}
 	if s == f.fail {
 		return "error", 1, nil
 	}
 	if len(args) < 2 || len(args) > 3 || !strings.HasPrefix(args[0], "--zone=") || (!strings.HasSuffix(args[1], "/tcp") && !strings.HasSuffix(args[1], "/udp")) || (len(args) == 3 && args[2] != "--permanent") {
 		return "", -1, fmt.Errorf("unexpected args %s", s)
 	}
+	zone := strings.TrimPrefix(args[0], "--zone=")
+	if f.removedZones[zone] {
+		return "Error: INVALID_ZONE: " + zone, 112, nil
+	}
 	op, target, _ := strings.Cut(args[1], "-port=")
 	id := args[0] + " " + target
 	if len(args) == 3 {
 		id += " permanent"
 	}
+	switch op {
+	case "--query":
+		if f.rules[id] {
+			return "yes", 0, nil
+		}
+		return "no", 1, nil
+	case "--add":
+		f.writes++
+		f.rules[id] = true
+	case "--remove":
+		f.writes++
+		delete(f.rules, id)
+	default:
+		return "", -1, errors.New(s)
+	}
+	return "success", 0, nil
+}
+
+func (f *fake) offlineCmd(args ...string) (string, int, error) {
+	if !f.inactive {
+		return "ERROR: FirewallD is active, please use firewall-cmd.", 1, nil
+	}
+	s := strings.Join(args, " ")
+	if s == "--get-zones" {
+		var names []string
+		for _, z := range []string{"public", "work", "internal", "external", "vpn"} {
+			if !f.removedZones[z] {
+				names = append(names, z)
+			}
+		}
+		return strings.Join(names, " "), 0, nil
+	}
+	if s == f.fail {
+		return "error", 1, nil
+	}
+	if len(args) != 2 || !strings.HasPrefix(args[0], "--zone=") || (!strings.HasSuffix(args[1], "/tcp") && !strings.HasSuffix(args[1], "/udp")) {
+		return "", -1, fmt.Errorf("unexpected offline args %s", s)
+	}
+	zone := strings.TrimPrefix(args[0], "--zone=")
+	if f.removedZones[zone] {
+		return "Error: INVALID_ZONE: " + zone, 112, nil
+	}
+	op, target, _ := strings.Cut(args[1], "-port=")
+	id := args[0] + " " + target + " permanent"
 	switch op {
 	case "--query":
 		if f.rules[id] {

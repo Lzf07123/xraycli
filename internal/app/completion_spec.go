@@ -214,10 +214,15 @@ func completionCommands() []cmdSpec {
 		{Name: "prune", Desc: "预览或清理非当前、非上一历史修订", Flags: []flagSpec{
 			{Name: "apply", Desc: "实际删除符合条件的历史修订", Kind: compBool},
 			{Name: "all", Desc: "仅限无已部署节点时清理全部修订", Kind: compBool},
+			{Name: "json", Desc: "以 JSON 输出修订清理预览或结果", Kind: compBool},
 		}},
-		{Name: "uninstall", Desc: "预览或移除托管服务与规则，保留修订", Flags: []flagSpec{
-			{Name: "apply", Desc: "执行卸载，默认仅预览", Kind: compBool},
-			{Name: "remove-core", Desc: "额外删除摘要匹配的独立核心", Kind: compBool},
+		{Name: "uninstall", Desc: "预览或移除托管服务、端口与规则，--purge 完整清理", Flags: []flagSpec{
+			{Name: "apply", Desc: "执行清理，默认仅预览", Kind: compBool},
+			{Name: "purge", Desc: "完整清理节点、托管端口、全部修订、全部核心及空目录", Kind: compBool},
+			{Name: "remove-core", Desc: "额外删除全部摘要匹配的独立核心", Kind: compBool},
+			{Name: "force", Desc: "允许卸载已改动的托管 server.json", Kind: compBool},
+			{Name: "resolve-pending", Desc: "校验并直接拆解中断的 .pending 变更与关联端口", Kind: compBool},
+			{Name: "json", Desc: "以 JSON 输出清理预览或结果", Kind: compBool},
 			{Name: "state", Desc: "独立 select 使用的状态文件", Kind: compFile},
 		}},
 		{Name: "select", Desc: "部署前独立选参并放行端口", Flags: selectFlags},

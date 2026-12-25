@@ -68,4 +68,4 @@ sudo /usr/local/bin/xrayctl status --json=false
 | 预览回滚 | `sudo /usr/local/bin/xrayctl rollback --dry-run` |
 | 更换端口或站点 | [修改配置与回滚](docs/operations.md#修改配置与回滚) |
 | 部署意外中断 | [查看恢复记录](docs/operations.md#恢复中断的变更) |
-| 清理旧凭据或卸载 | [先预览将删除的内容](docs/operations.md#清理与卸载) |
+| 完整清理节点、端口、修订与核心 | [先预览将删除的内容](docs/operations.md#清理与卸载)，使用 `uninstall --purge` 或 `prune` |

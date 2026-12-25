@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"slices"
 )
 
 // LegacyVersion is the core used before selection files recorded a version.
@@ -40,6 +41,16 @@ func ForArch(arch string) (Asset, bool) {
 func ForVersion(version, arch string) (Asset, bool) {
 	a, ok := releases[version][arch]
 	return a, ok
+}
+
+// PinnedVersions returns all core versions pinned at build time, sorted ascending.
+func PinnedVersions() []string {
+	versions := make([]string, 0, len(releases))
+	for v := range releases {
+		versions = append(versions, v)
+	}
+	slices.Sort(versions)
+	return versions
 }
 
 func Digest(data []byte) string { return fmt.Sprintf("%x", sha256.Sum256(data)) }
