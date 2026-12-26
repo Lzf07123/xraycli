@@ -843,11 +843,16 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 		})
 		st := buildNodeStatus(current, id, spec, prevStatus.AppliedGen, prevStatus.AppliedHash, mesh.PhaseFailed, reason, upErr.Error(), upstreamIssues, hy2FallbackPort, plan.Hy2Action == mesh.Hy2Frozen, true, "", now)
 		st.RetryAfter = now.Add(2 * time.Minute)
-		_ = mesh.SaveAgentStatus(meshDir, st)
-		_ = fixMeshOwnership(meshDir)
+		errs := []error{upErr}
+		if sErr := mesh.SaveAgentStatus(meshDir, st); sErr != nil {
+			errs = append(errs, fmt.Errorf("写入失败状态文件失败：%w", sErr))
+		}
+		if pErr := fixMeshOwnership(meshDir); pErr != nil {
+			errs = append(errs, fmt.Errorf("修复集群目录权限失败：%w", pErr))
+		}
 		res.Phase = mesh.PhaseFailed
 		res.ActiveRevision = current.id()
-		return res, upErr
+		return res, errors.Join(errs...)
 	}
 
 	// Commit succeeded! Persist tombstones, sync meta, and prune excess auto revisions.
@@ -1001,25 +1006,37 @@ func publishControlPlaneSubscriptions(
 	forcePush bool,
 	onlySub string,
 ) (pushed []string, pushErrors map[string]string) {
+	pushErrors = map[string]string{}
 	cpSrv, err := mesh.NewControlPlaneServer(meshDir, nil)
 	if err != nil {
-		return nil, map[string]string{"_cluster": err.Error()}
+		pushErrors["_cluster"] = mesh.SanitizeMessage(err.Error())
+		return nil, pushErrors
 	}
 	var st mesh.ClusterState
 	if selfNodeID != "" && selfStatus != nil {
 		updatedSt, _, uErr := cpSrv.UpdateControlPlaneSelfStatus(selfNodeID, *selfStatus)
-		if uErr == nil {
-			st = updatedSt
-			_ = fixMeshOwnership(meshDir)
-		} else {
-			st = cpSrv.StateSnapshot()
+		if uErr != nil {
+			pushErrors["_self_status"] = mesh.SanitizeMessage(fmt.Sprintf("更新控制面自身状态失败：%v", uErr))
+			return nil, pushErrors
+		}
+		st = updatedSt
+		if permErr := fixMeshOwnership(meshDir); permErr != nil {
+			pushErrors["_permissions"] = mesh.SanitizeMessage(fmt.Sprintf("修复集群目录权限失败：%v", permErr))
 		}
 	} else {
 		st = cpSrv.StateSnapshot()
 	}
-	spec, err := mesh.LoadClusterSpecFile(filepath.Join(meshDir, "cluster.yaml"))
+	specPath := filepath.Join(meshDir, "cluster.yaml")
+	spec, err := mesh.LoadClusterSpecFile(specPath)
 	if err != nil {
-		return nil, nil // No cluster.yaml applied yet.
+		if errors.Is(err, os.ErrNotExist) {
+			if len(pushErrors) == 0 {
+				return nil, nil // No cluster.yaml applied yet.
+			}
+			return nil, pushErrors
+		}
+		pushErrors["_spec"] = mesh.SanitizeMessage(fmt.Sprintf("读取或解析集群配置 %s 失败：%v", specPath, err))
+		return nil, pushErrors
 	}
 	records := make([]mesh.ClusterNodeRecord, 0, len(st.Nodes))
 	for _, rec := range st.Nodes {
@@ -1027,16 +1044,13 @@ func publishControlPlaneSubscriptions(
 	}
 	compiled, err := mesh.Compile(spec, st.ClusterID, records, st.ControlPlanes, st.SpecGen)
 	if err != nil {
-		return nil, map[string]string{"_compile": err.Error()}
+		pushErrors["_compile"] = mesh.SanitizeMessage(err.Error())
+		return nil, pushErrors
 	}
 
 	// Load optional external Sub-Store credentials strictly enforcing regular non-symlink,
 	// size cap, root ownership, and 0600 permissions.
-	credsPath := spec.SubStore.CredentialsFile
-	explicitCreds := credsPath != "" && credsPath != mesh.DefaultCredsFile
-	if credsPath == "" || credsPath == mesh.DefaultCredsFile {
-		credsPath = filepath.Join(meshDir, "substore.secret.yaml")
-	}
+	credsPath, explicitCreds := mesh.SubStoreCredentialsPath(meshDir, spec.SubStore)
 	var creds *mesh.SubStoreCredentials
 	var credsErr string
 	if rawCreds, err := mesh.ReadPrivateFileSafe(credsPath, mesh.MaxClusterYAMLSize); err == nil {
@@ -1059,7 +1073,6 @@ func publishControlPlaneSubscriptions(
 	if subClient == nil {
 		subClient = &mesh.SubStoreClient{}
 	}
-	pushErrors = map[string]string{}
 
 	metaUpdateErr := mesh.UpdateSubPushMetaMap(meshDir, func(metaMap map[string]mesh.SubPushMeta) error {
 		for _, name := range compiled.SubOrder {
@@ -1156,6 +1169,11 @@ func publishControlPlaneSubscriptions(
 	})
 	if metaUpdateErr != nil {
 		pushErrors["_meta"] = mesh.SanitizeMessage(fmt.Sprintf("保存订阅推送元数据失败：%v", metaUpdateErr))
+	}
+	if permErr := fixMeshOwnership(meshDir); permErr != nil {
+		if _, exists := pushErrors["_permissions"]; !exists {
+			pushErrors["_permissions"] = mesh.SanitizeMessage(fmt.Sprintf("修复集群目录权限失败：%v", permErr))
+		}
 	}
 	if len(pushErrors) == 0 {
 		return pushed, nil

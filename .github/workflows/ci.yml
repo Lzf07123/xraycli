@@ -61,34 +61,16 @@ jobs:
             tmp_elf="$RUNNER_TEMP/$(basename "$z" .zip).xray"
             unzip -p "$z" xray > "$tmp_elf"
             chmod 755 "$tmp_elf"
-            "$GOVULN" -mode=binary -json "$tmp_elf" > "$tmp_elf.json" || true
-            python3 - "$tmp_elf.json" .github/core-vuln-allowlist.txt "$z" <<'PY'
-          import json, sys
-          report_path, allow_path, label = sys.argv[1], sys.argv[2], sys.argv[3]
-          allowed = {
-              line.strip()
-              for line in open(allow_path, encoding="utf-8")
-              if line.strip() and not line.strip().startswith("#")
-          }
-          found = set()
-          dec = json.JSONDecoder()
-          raw = open(report_path, encoding="utf-8").read()
-          idx = 0
-          while idx < len(raw):
-              while idx < len(raw) and raw[idx].isspace():
-                  idx += 1
-              if idx >= len(raw):
-                  break
-              obj, idx = dec.raw_decode(raw, idx)
-              finding = obj.get("finding")
-              if finding and finding.get("osv"):
-                  found.add(finding["osv"])
-          unexpected = sorted(found - allowed)
-          print(f"{label}: detected {len(found)} unique advisories: {sorted(found)}")
-          if unexpected:
-              print(f"ERROR: untracked advisories in {label}: {unexpected}", file=sys.stderr)
-              sys.exit(1)
-          PY
+            set +e
+            "$GOVULN" -mode=binary -json "$tmp_elf" > "$tmp_elf.json" 2> "$tmp_elf.stderr"
+            rc=$?
+            set -e
+            if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then
+              echo "ERROR: govulncheck execution failed for $z (exit=$rc)" >&2
+              cat "$tmp_elf.stderr" >&2
+              exit 1
+            fi
+            python3 .github/scripts/check-govuln-report.py "$tmp_elf.json" .github/core-vuln-allowlist.txt "$z"
           done
       - name: Test with local Xray and race detection
         run: |

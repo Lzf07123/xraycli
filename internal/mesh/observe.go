@@ -504,8 +504,22 @@ type RolloutSummary struct {
 	Subscriptions []RolloutSubRow  `json:"subscriptions"`
 }
 
+// RolloutSummaryOptions supplies control-plane context independent of
+// subscriptions/meta.json so missing or corrupted push metadata can never
+// downgrade remote subscriptions into LocalOnly / Converged=true (SEC-07).
+type RolloutSummaryOptions struct {
+	RemoteSubStoreRequired bool
+	SubMetaErr             error
+}
+
 // BuildRolloutSummary computes cluster-wide convergence and per-subscription coverage gaps.
 func BuildRolloutSummary(compiled CompiledCluster, records []ClusterNodeRecord, subMeta map[string]SubPushMeta) RolloutSummary {
+	return BuildRolloutSummaryWithOptions(compiled, records, subMeta, RolloutSummaryOptions{})
+}
+
+// BuildRolloutSummaryWithOptions computes cluster-wide convergence using both
+// subscription push metadata and independent effective Sub-Store configuration.
+func BuildRolloutSummaryWithOptions(compiled CompiledCluster, records []ClusterNodeRecord, subMeta map[string]SubPushMeta, opts RolloutSummaryOptions) RolloutSummary {
 	summary := RolloutSummary{
 		ClusterID:     compiled.ClusterID,
 		DesiredGen:    compiled.DesiredGen,
@@ -627,12 +641,23 @@ func BuildRolloutSummary(compiled CompiledCluster, records []ClusterNodeRecord, 
 		}
 
 		// Determine explicit PublishState and Synced consistently (SEC-07).
-		remoteRequired := meta.RemoteEnabled || meta.TargetID != "" || meta.LastPushedRev != "" ||
+		// Remote requirement is derived independently from effective cluster
+		// configuration as well as metadata so missing/corrupted meta.json can
+		// never downgrade remote subscriptions into LocalOnly / Converged=true.
+		explicitCreds := strings.TrimSpace(compiled.SubStore.CredentialsFile) != "" &&
+			strings.TrimSpace(compiled.SubStore.CredentialsFile) != DefaultCredsFile
+		remoteRequired := opts.RemoteSubStoreRequired || explicitCreds ||
+			meta.RemoteEnabled || meta.TargetID != "" || meta.LastPushedRev != "" ||
 			meta.State == SubStateVerified || meta.State == SubStatePublishing || meta.State == SubStateFailed
+		row.RemoteEnabled = remoteRequired
 		targetMatches := meta.TargetID == "" || (meta.LastPushedTargetID != "" && meta.LastPushedTargetID == meta.TargetID)
 		revMatches := meta.SubRevision != "" && meta.LastPushedRev != "" && meta.SubRevision == meta.LastPushedRev
 
 		switch {
+		case opts.SubMetaErr != nil:
+			row.PublishState = SubStateFailed
+			row.Synced = false
+			row.LastError = SanitizeMessage(fmt.Sprintf("订阅同步元数据读取或解析失败：%v", opts.SubMetaErr))
 		case meta.LastError != "" || meta.State == SubStateFailed:
 			row.PublishState = SubStateFailed
 			row.Synced = false
@@ -640,10 +665,13 @@ func BuildRolloutSummary(compiled CompiledCluster, records []ClusterNodeRecord, 
 			row.PublishState = SubStatePending
 			row.Synced = false
 		case remoteRequired:
-			if meta.State == SubStatePublishing {
+			if !hasMeta {
+				row.PublishState = SubStatePending
+				row.Synced = false
+			} else if meta.State == SubStatePublishing {
 				row.PublishState = SubStatePublishing
 				row.Synced = false
-			} else if revMatches && targetMatches && meta.State != SubStatePending {
+			} else if revMatches && targetMatches && (meta.State == SubStateVerified || meta.State == "") {
 				row.PublishState = SubStateVerified
 				row.Synced = true
 			} else {

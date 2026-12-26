@@ -26,7 +26,7 @@
 
 CI 在每次提交、PR 及每周定时巡检中均会对 `xrayctl` 源码（默认构建与 `externalcore` 构建）执行零容忍 `govulncheck` 扫描，并同时解压两份官方 ZIP 对 `amd64` 与 `arm64` 的 `xray` ELF 二进制执行 `govulncheck -mode=binary` 扫描。
 
-任何未登记在 `.github/core-vuln-allowlist.txt` 中的新增公告都会立即阻断 CI。
+任何未登记在 `.github/core-vuln-allowlist.txt` 中的新增公告、扫描器执行异常、空报告或格式错误报告都会立即阻断 CI（由 `.github/scripts/check-govuln-report.py` 严格校验 `govulncheck` JSON 协议头与记录结构）。
 
 | 公告编号 | 涉及上游组件 | 风险类型 | 上游修复版本参考 | `xrayctl` 可达性评估 | 当前处置与复核周期 |
 | --- | --- | --- | --- | --- | --- |

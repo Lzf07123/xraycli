@@ -89,5 +89,22 @@ func TestAuditSEC09PrivilegeDropStatusValidationAndFailClosed(t *testing.T) {
 		if err := fixMeshOwnership(meshDir); err == nil {
 			t.Fatal("SEC-08 REGRESSION: fixMeshOwnership swallowed hardlink error")
 		}
+
+		// Verify publishControlPlaneSubscriptions captures permission repair failure (SEC-08).
+		cpRT, _, _ := newMockMeshRuntime(t, "203.0.113.10", "HK")
+		if _, err := runMeshCapture(t, cpRT, "", "init", "--role", "relay", "--json"); err != nil {
+			t.Fatalf("mesh init: %v", err)
+		}
+		if err := os.Link(target, filepath.Join(cpRT.meshDir(), "local_policy.json")); err != nil {
+			t.Fatal(err)
+		}
+		specYAML := "apiVersion: xrayctl/v1\nkind: ClusterSpec\nsubscriptions:\n  - name: s1\n    targetKind: sub\n    format: uri\n    routes:\n      - kind: direct\n        entry:\n          regions: [HK]\n          protocol: vless\n"
+		if err := os.WriteFile(filepath.Join(cpRT.meshDir(), "cluster.yaml"), []byte(specYAML), 0640); err != nil {
+			t.Fatal(err)
+		}
+		_, subErrs := publishControlPlaneSubscriptions(cpRT.meshDir(), "", nil, nil, false, "")
+		if subErrs["_permissions"] == "" {
+			t.Fatalf("SEC-08 REGRESSION: publishControlPlaneSubscriptions swallowed fixMeshOwnership hardlink error: %v", subErrs)
+		}
 	}
 }

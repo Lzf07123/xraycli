@@ -555,6 +555,7 @@ type CompiledSubscription struct {
 type CompiledCluster struct {
 	ClusterID     string                          `json:"cluster_id"`
 	DesiredGen    uint64                          `json:"desired_gen"`
+	SubStore      SubStoreConfig                  `json:"substore,omitempty"`
 	NodeSpecs     map[string]NodeSpec             `json:"node_specs"` // keyed by NodeID
 	Subscriptions map[string]CompiledSubscription `json:"subscriptions"`
 	SubOrder      []string                        `json:"sub_order"`
@@ -687,6 +688,7 @@ func CompileWithRevoked(spec ClusterSpec, clusterID string, records []ClusterNod
 	compiled := CompiledCluster{
 		ClusterID:     clusterID,
 		DesiredGen:    gen,
+		SubStore:      spec.SubStore,
 		NodeSpecs:     nodeSpecs,
 		Subscriptions: make(map[string]CompiledSubscription, len(spec.Subscriptions)),
 		SubOrder:      make([]string, 0, len(spec.Subscriptions)),

@@ -385,6 +385,34 @@ func SaveSubscriptionSnapshot(meshDir string, agg AggregatedSubscription) (strin
 	return path, nil
 }
 
+// SubStoreCredentialsPath resolves the effective Sub-Store credentials path
+// from meshDir and ClusterSpec.SubStore, plus whether an explicit non-default
+// credentialsFile was declared in ClusterSpec.
+func SubStoreCredentialsPath(meshDir string, cfg SubStoreConfig) (path string, explicit bool) {
+	credsPath := strings.TrimSpace(cfg.CredentialsFile)
+	explicit = credsPath != "" && credsPath != DefaultCredsFile
+	if credsPath == "" || credsPath == DefaultCredsFile {
+		return filepath.Join(meshDir, "substore.secret.yaml"), false
+	}
+	return credsPath, true
+}
+
+// IsRemoteSubStoreConfigured determines from effective cluster configuration
+// (ClusterSpec.SubStore and credentials file presence), independent of
+// subscriptions/meta.json, whether enabled subscriptions require external
+// Sub-Store publishing (SEC-07).
+func IsRemoteSubStoreConfigured(meshDir string, cfg SubStoreConfig) bool {
+	credsPath, explicit := SubStoreCredentialsPath(meshDir, cfg)
+	if explicit {
+		return true
+	}
+	if strings.TrimSpace(meshDir) == "" {
+		return false
+	}
+	_, err := os.Lstat(credsPath)
+	return err == nil || !os.IsNotExist(err)
+}
+
 func LoadSubPushMetaMap(meshDir string) (map[string]SubPushMeta, error) {
 	path := filepath.Join(meshDir, "subscriptions", "meta.json")
 	data, err := ReadFileSafe(path, MaxMeshStateFileSize)

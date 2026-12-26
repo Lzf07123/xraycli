@@ -514,6 +514,203 @@ func TestAuditSEC05MissingCRLFailClosedAndBackupRestore(t *testing.T) {
 	}
 }
 
+// TestAuditSEC05MissingCRLStopsSpecGenerationAndPreservesLastValid verifies SEC-05:
+// when revoked.json is missing or corrupted, control-plane compilation refuses to
+// generate or sign new NodeSpecs, preserves the last valid signed DesiredSpec and
+// RevokedPeerIDs, emits a RevocationListError alert, and resumes cleanly after restore.
+func TestAuditSEC05MissingCRLStopsSpecGenerationAndPreservesLastValid(t *testing.T) {
+	dir := t.TempDir()
+	revPath := filepath.Join(dir, "revoked.json")
+	if err := InitRevokedStore(revPath); err != nil {
+		t.Fatalf("InitRevokedStore: %v", err)
+	}
+	if err := UpdateRevokedStore(revPath, func(s *RevokedStore) error {
+		s.Revoke("node-revoked-1", "BAD01", "compromised", time.Now().UTC())
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateRevokedStore: %v", err)
+	}
+
+	ca, err := GenerateClusterCA()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvCert, srvKey, err := IssueServerCertificate(ca)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp, err := NewControlPlaneServer(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp.SetSigningKey(srvCert, srvKey)
+	if err := cp.InitState(ClusterState{
+		ClusterID: ca.ClusterID,
+		Nodes: map[string]ClusterNodeRecord{
+			"cp-1": {
+				NodeID:         "cp-1",
+				NodeName:       "HK01",
+				Region:         "HK",
+				Role:           RoleRelay,
+				IsControlPlane: true,
+				LeaseState:     LeaseReady,
+				Status:         NodeStatus{NodeID: "cp-1", NodeName: "HK01", Region: "HK", Role: RoleRelay, Host: "203.0.113.10", Port: 443},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	spec1 := ClusterSpec{
+		APIVersion: APIVersion,
+		Kind:       KindClusterSpec,
+		Subscriptions: []SubscriptionSpec{{
+			Name: "sub-a", TargetKind: "sub", Format: "uri",
+			Routes: []RouteRule{{Kind: "direct", Entry: SelectorSpec{Regions: []string{"HK"}, Protocol: ProtoVLESS}}},
+		}},
+	}
+	compiled1, err := cp.ApplySpec(spec1)
+	if err != nil {
+		t.Fatalf("ApplySpec normal: %v", err)
+	}
+	ns1 := compiled1.NodeSpecs["cp-1"]
+	if ns1.Signature == "" || len(ns1.RevokedPeerIDs) != 1 || ns1.RevokedPeerIDs[0] != "node-revoked-1" {
+		t.Fatalf("expected signed spec with 1 revoked peer, got sig=%q revoked=%v", ns1.Signature, ns1.RevokedPeerIDs)
+	}
+	origSpecGen := cp.StateSnapshot().SpecGen
+
+	// Delete revoked.json -> ApplySpec & SetNodeRole MUST fail closed and preserve last valid config!
+	if err := os.Remove(revPath); err != nil {
+		t.Fatal(err)
+	}
+	spec2 := ClusterSpec{
+		APIVersion: APIVersion,
+		Kind:       KindClusterSpec,
+		Subscriptions: []SubscriptionSpec{{
+			Name: "sub-b", TargetKind: "sub", Format: "uri",
+			Routes: []RouteRule{{Kind: "direct", Entry: SelectorSpec{Regions: []string{"HK"}, Protocol: ProtoVLESS}}},
+		}},
+	}
+	if _, err := cp.ApplySpec(spec2); err == nil {
+		t.Fatal("SEC-05 REGRESSION: ApplySpec generated and signed config while revoked.json was missing")
+	}
+	stAfterMissing := cp.StateSnapshot()
+	if stAfterMissing.SpecGen != origSpecGen {
+		t.Fatalf("SpecGen advanced on failed compile: got %d want %d", stAfterMissing.SpecGen, origSpecGen)
+	}
+	kept := stAfterMissing.Nodes["cp-1"].DesiredSpec
+	if kept.Signature != ns1.Signature || len(kept.RevokedPeerIDs) != 1 || kept.RevokedPeerIDs[0] != "node-revoked-1" {
+		t.Fatalf("last valid DesiredSpec was mutated on missing CRL: got %+v want %+v", kept, ns1)
+	}
+	if err := cp.SetNodeRole("HK01", RoleEntry); err == nil {
+		t.Fatal("SEC-05 REGRESSION: SetNodeRole succeeded while revoked.json was missing")
+	}
+	if cp.StateSnapshot().Nodes["cp-1"].Role != RoleRelay {
+		t.Fatalf("SetNodeRole mutated role on failed compile: got %s", cp.StateSnapshot().Nodes["cp-1"].Role)
+	}
+
+	// Verify alert event was emitted.
+	evs, err := cp.Events.Query(EventFilter{})
+	if err != nil {
+		t.Fatalf("Events.Query: %v", err)
+	}
+	foundAlert := false
+	for _, ev := range evs {
+		if ev.Type == "RevocationListError" {
+			foundAlert = true
+			break
+		}
+	}
+	if !foundAlert {
+		t.Fatalf("expected RevocationListError alert in events.jsonl, got %+v", evs)
+	}
+
+	// Corrupt revoked.json -> still must fail closed and preserve last valid config.
+	if err := os.WriteFile(revPath, []byte("{corrupt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cp.ApplySpec(spec2); err == nil {
+		t.Fatal("SEC-05 REGRESSION: ApplySpec succeeded with corrupted revoked.json")
+	}
+
+	// Restore revoked.json from backup -> compilation resumes with the revoked peer preserved!
+	if _, err := RestoreRevokedStoreFromBackup(revPath); err != nil {
+		t.Fatalf("RestoreRevokedStoreFromBackup: %v", err)
+	}
+	compiled3, err := cp.ApplySpec(spec2)
+	if err != nil {
+		t.Fatalf("ApplySpec after CRL restore: %v", err)
+	}
+	ns3 := compiled3.NodeSpecs["cp-1"]
+	if ns3.Signature == "" || len(ns3.RevokedPeerIDs) != 1 || ns3.RevokedPeerIDs[0] != "node-revoked-1" {
+		t.Fatalf("expected signed spec with 1 revoked peer after restore, got sig=%q revoked=%v", ns3.Signature, ns3.RevokedPeerIDs)
+	}
+}
+
+// TestAuditSEC07MissingOrCorruptMetaNeverConvergesRemoteSubs verifies SEC-07:
+// when remote Sub-Store publishing is required by effective config, missing meta
+// marks enabled subscriptions Pending (never LocalOnly) and corrupted meta marks
+// them Failed, forbidding cluster-wide convergence in both cases.
+func TestAuditSEC07MissingOrCorruptMetaNeverConvergesRemoteSubs(t *testing.T) {
+	subNames := []string{"sub-1", "sub-2", "sub-3"}
+	subs := make(map[string]CompiledSubscription, len(subNames))
+	for _, name := range subNames {
+		subs[name] = CompiledSubscription{
+			Spec: SubscriptionSpec{Name: name, Backend: "main", TargetKind: "sub", Format: "uri"},
+			DesiredRoutes: []DesiredRouteEntry{{
+				Key:           SemanticRouteKey{EntryNodeID: "n1", EntryProtocol: ProtoVLESS, ExitKind: "direct", ExitKey: "@direct", ExitProtocol: "direct"},
+				EntryNodeName: "HK01",
+				Subscription:  name,
+				Label:         "HK01 direct",
+			}},
+		}
+	}
+	compiled := CompiledCluster{
+		DesiredGen:    3,
+		SubOrder:      subNames,
+		Subscriptions: subs,
+	}
+	nodes := []ClusterNodeRecord{{
+		NodeID:     "n1",
+		NodeName:   "HK01",
+		LeaseState: LeaseReady,
+		Status: NodeStatus{
+			NodeID:          "n1",
+			NodeName:        "HK01",
+			AppliedGen:      3,
+			SyncPhase:       PhaseConverged,
+			PublishedRoutes: []PublishedRoute{{EntryNodeID: "n1", EntryNodeName: "HK01", EntryProtocol: ProtoVLESS, ExitKind: "direct", ExitKey: "@direct", ExitProtocol: "direct", UpstreamName: "@direct"}},
+		},
+	}}
+
+	// Missing metadata while remote publishing is required -> all 3 Pending, Converged=false!
+	missingSummary := BuildRolloutSummaryWithOptions(compiled, nodes, map[string]SubPushMeta{}, RolloutSummaryOptions{
+		RemoteSubStoreRequired: true,
+	})
+	if missingSummary.Converged {
+		t.Fatal("SEC-07 REGRESSION: missing meta converged when remote Sub-Store is configured")
+	}
+	for _, row := range missingSummary.Subscriptions {
+		if row.PublishState != SubStatePending || row.Synced || !row.RemoteEnabled {
+			t.Fatalf("expected Pending/Synced=false/RemoteEnabled=true on missing meta, got %+v", row)
+		}
+	}
+
+	// Corrupted metadata -> all 3 Failed with LastError, Converged=false!
+	corruptSummary := BuildRolloutSummaryWithOptions(compiled, nodes, nil, RolloutSummaryOptions{
+		RemoteSubStoreRequired: true,
+		SubMetaErr:             errors.New("invalid character 'x' looking for beginning of value"),
+	})
+	if corruptSummary.Converged {
+		t.Fatal("SEC-07 REGRESSION: corrupted meta converged")
+	}
+	for _, row := range corruptSummary.Subscriptions {
+		if row.PublishState != SubStateFailed || row.Synced || row.LastError == "" {
+			t.Fatalf("expected Failed/Synced=false/LastError!=empty on corrupt meta, got %+v", row)
+		}
+	}
+}
+
 // TestAuditSEC07SubStoreConvergenceAndTargetIdentityBinding verifies SEC-07:
 // - BuildRolloutSummary returns Converged=false when SubRevision != LastPushedRev
 // - ComputeSubTargetID binds push state to backend URL & targetKind (secret-free)

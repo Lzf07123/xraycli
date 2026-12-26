@@ -5,11 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"xrayctl/internal/mesh"
 )
@@ -932,5 +936,280 @@ func TestAuditSEC10MeshUpstreamPublicPolicyAndDNSPinning(t *testing.T) {
 	n.Upstreams[0].ResolvedIP = "169.254.169.254"
 	if err := n.checkRoutes(); err == nil {
 		t.Fatal("expected checkRoutes to reject non-public ResolvedIP")
+	}
+}
+
+// TestAuditSEC07RemoteSubStoreMetaMissingAndCorruptE2E reproduces the exact
+// 3-subscription E2E matrix from the security re-verification report:
+//   - Normal: 3 Verified, 0 LocalOnly, Converged=true, waitForRollout succeeds
+//   - Missing meta.json: 0 Verified, 0 LocalOnly, 3 Pending, Converged=false, waitForRollout fails
+//   - Corrupted meta.json: 0 Verified, 0 LocalOnly, 3 Failed, Converged=false, waitForRollout fails immediately
+//   - Restored normal: 3 Verified, 0 LocalOnly, Converged=true, waitForRollout succeeds
+func TestAuditSEC07RemoteSubStoreMetaMissingAndCorruptE2E(t *testing.T) {
+	cpRT, _, _ := newMockMeshRuntime(t, "203.0.113.10", "HK")
+	if _, err := runMeshCapture(t, cpRT, "", "init", "--role", "relay", "--json"); err != nil {
+		t.Fatalf("mesh init: %v", err)
+	}
+
+	subSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": "success",
+				"data":   map[string]any{"name": "sub", "source": "local", "content": ""},
+			})
+			return
+		}
+		if r.Method == http.MethodPatch {
+			var next map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&next)
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": next})
+		}
+	}))
+	defer subSrv.Close()
+	cpRT.subClient = &mesh.SubStoreClient{
+		HTTPClient:           &http.Client{Timeout: 5 * time.Second},
+		AllowInsecureForTest: true,
+	}
+
+	credsYAML := "apiVersion: xrayctl/v1\nkind: SubStoreCredentials\nbackends:\n  main:\n    backendUrl: " + subSrv.URL + "/api\n"
+	credsPath := filepath.Join(cpRT.meshDir(), "substore.secret.yaml")
+	if err := os.WriteFile(credsPath, []byte(credsYAML), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	specFile := filepath.Join(t.TempDir(), "cluster.yaml")
+	specYAML := `
+apiVersion: xrayctl/v1
+kind: ClusterSpec
+substore:
+  defaultBackend: main
+subscriptions:
+  - name: sub-alpha
+    targetKind: sub
+    format: uri
+    routes:
+      - kind: direct
+        entry:
+          regions: [HK]
+          protocol: vless
+  - name: sub-beta
+    targetKind: sub
+    format: uri
+    routes:
+      - kind: direct
+        entry:
+          regions: [HK]
+          protocol: vless
+  - name: sub-gamma
+    targetKind: sub
+    format: uri
+    routes:
+      - kind: direct
+        entry:
+          regions: [HK]
+          protocol: vless
+`
+	if err := os.WriteFile(specFile, []byte(specYAML), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Normal: all 3 Verified, 0 LocalOnly, Converged=true, waitForRollout succeeds.
+	if out, err := runMeshCapture(t, cpRT, "", "apply", "--file", specFile, "--wait", "--timeout", "5s", "--json"); err != nil {
+		t.Fatalf("mesh apply --wait failed: %v\n%s", err, out)
+	}
+	countStates := func(r mesh.RolloutSummary) (verified, localOnly, pending, failed int) {
+		for _, s := range r.Subscriptions {
+			switch s.PublishState {
+			case mesh.SubStateVerified:
+				verified++
+			case mesh.SubStateLocalOnly:
+				localOnly++
+			case mesh.SubStatePending:
+				pending++
+			case mesh.SubStateFailed:
+				failed++
+			}
+		}
+		return
+	}
+	sumNormal, err := cpRT.waitForRollout(1, 2*time.Second)
+	if err != nil {
+		t.Fatalf("waitForRollout normal: %v", err)
+	}
+	v, l, p, f := countStates(sumNormal)
+	if !sumNormal.Converged || v != 3 || l != 0 || p != 0 || f != 0 {
+		t.Fatalf("normal state mismatch: converged=%v verified=%d localOnly=%d pending=%d failed=%d", sumNormal.Converged, v, l, p, f)
+	}
+
+	// 2. Metadata missing: 0 Verified, 0 LocalOnly, 3 Pending, Converged=false, waitForRollout fails.
+	metaPath := filepath.Join(cpRT.meshDir(), "subscriptions", "meta.json")
+	if err := os.Remove(metaPath); err != nil {
+		t.Fatal(err)
+	}
+	sumMissing, waitErr := cpRT.waitForRollout(1, 600*time.Millisecond)
+	if waitErr == nil {
+		t.Fatalf("SEC-07 REGRESSION: waitForRollout succeeded with missing meta.json: %+v", sumMissing)
+	}
+	v, l, p, f = countStates(sumMissing)
+	if sumMissing.Converged || v != 0 || l != 0 || p != 3 || f != 0 {
+		t.Fatalf("missing meta mismatch: converged=%v verified=%d localOnly=%d pending=%d failed=%d", sumMissing.Converged, v, l, p, f)
+	}
+
+	// 3. Metadata corrupted: 0 Verified, 0 LocalOnly, 3 Failed, Converged=false, waitForRollout fails fast.
+	if err := os.WriteFile(metaPath, []byte("{corrupt-json"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	sumCorrupt, waitErr := cpRT.waitForRollout(1, 5*time.Second)
+	if waitErr == nil {
+		t.Fatalf("SEC-07 REGRESSION: waitForRollout succeeded with corrupted meta.json: %+v", sumCorrupt)
+	}
+	if time.Since(start) > 3*time.Second {
+		t.Fatalf("expected waitForRollout to fail promptly on corrupted meta.json, took %s", time.Since(start))
+	}
+	v, l, p, f = countStates(sumCorrupt)
+	if sumCorrupt.Converged || v != 0 || l != 0 || p != 0 || f != 3 {
+		t.Fatalf("corrupted meta mismatch: converged=%v verified=%d localOnly=%d pending=%d failed=%d", sumCorrupt.Converged, v, l, p, f)
+	}
+
+	// 4. Restored: remove corrupt meta, re-sync -> 3 Verified, 0 LocalOnly, Converged=true.
+	if err := os.Remove(metaPath); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := runMeshCapture(t, cpRT, "", "sub", "sync", "--apply", "--json"); err != nil {
+		t.Fatalf("mesh sub sync --apply after restore: %v\n%s", err, out)
+	}
+	sumRestored, err := cpRT.waitForRollout(1, 2*time.Second)
+	if err != nil {
+		t.Fatalf("waitForRollout after restore: %v", err)
+	}
+	v, l, p, f = countStates(sumRestored)
+	if !sumRestored.Converged || v != 3 || l != 0 || p != 0 || f != 0 {
+		t.Fatalf("restored state mismatch: converged=%v verified=%d localOnly=%d pending=%d failed=%d", sumRestored.Converged, v, l, p, f)
+	}
+}
+
+// TestAuditSEC08PublishControlPlaneSubscriptionsPropagatesErrors verifies SEC-08:
+//   - absent cluster.yaml (first-time unconfigured) returns pushed=0, errs=nil
+//   - corrupted existing cluster.yaml returns pushed=0 and errs["_spec"] != ""
+//   - control-plane self status update failure returns pushed=0 and errs["_self_status"] != ""
+//     without silently falling back to a stale cluster snapshot
+func TestAuditSEC08PublishControlPlaneSubscriptionsPropagatesErrors(t *testing.T) {
+	cpRT, _, _ := newMockMeshRuntime(t, "203.0.113.10", "HK")
+	if _, err := runMeshCapture(t, cpRT, "", "init", "--role", "relay", "--json"); err != nil {
+		t.Fatalf("mesh init: %v", err)
+	}
+	meshDir := cpRT.meshDir()
+
+	// 1. First-time unconfigured (no cluster.yaml) -> clean nil error.
+	pushed, errs := publishControlPlaneSubscriptions(meshDir, "", nil, nil, false, "")
+	if len(pushed) != 0 || len(errs) != 0 {
+		t.Fatalf("expected clean no-op without cluster.yaml, got pushed=%v errs=%v", pushed, errs)
+	}
+
+	// 2. Existing cluster.yaml corrupted -> MUST return _spec error (not nil!).
+	specPath := filepath.Join(meshDir, "cluster.yaml")
+	if err := os.WriteFile(specPath, []byte("apiVersion: xrayctl/v1\nkind: ClusterSpec\nunknownBadField: [1, 2\n"), 0640); err != nil {
+		t.Fatal(err)
+	}
+	pushed, errs = publishControlPlaneSubscriptions(meshDir, "", nil, nil, false, "")
+	if len(pushed) != 0 || errs["_spec"] == "" {
+		t.Fatalf("SEC-08 REGRESSION: corrupted cluster.yaml was swallowed! pushed=%v errs=%v", pushed, errs)
+	}
+
+	// 3. Self-status update failure (unknown selfNodeID) MUST fail with _self_status
+	// and never fall back to a stale snapshot to publish subscriptions.
+	validSpec := `
+apiVersion: xrayctl/v1
+kind: ClusterSpec
+subscriptions:
+  - name: direct-nodes
+    targetKind: sub
+    format: uri
+    routes:
+      - kind: direct
+        entry:
+          regions: [HK]
+          protocol: vless
+`
+	if err := os.WriteFile(specPath, []byte(validSpec), 0640); err != nil {
+		t.Fatal(err)
+	}
+	dummyStatus := mesh.NodeStatus{NodeID: "missing-cp-id", NodeName: "HK99", Role: mesh.RoleRelay}
+	pushed, errs = publishControlPlaneSubscriptions(meshDir, "missing-cp-id", &dummyStatus, nil, false, "")
+	if len(pushed) != 0 || errs["_self_status"] == "" {
+		t.Fatalf("SEC-08 REGRESSION: failed self-status update fell back to stale snapshot! pushed=%v errs=%v", pushed, errs)
+	}
+}
+
+// TestAuditSEC11GovulnReportValidatorRejectsEmptyAndMalformed verifies SEC-11:
+// .github/scripts/check-govuln-report.py rejects empty reports, malformed JSON,
+// missing govulncheck config headers, and untracked advisories, while accepting
+// valid allowlisted or clean reports.
+func TestAuditSEC11GovulnReportValidatorRejectsEmptyAndMalformed(t *testing.T) {
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not available in PATH")
+	}
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scriptPath := filepath.Join(repoRoot, ".github", "scripts", "check-govuln-report.py")
+	allowPath := filepath.Join(repoRoot, ".github", "core-vuln-allowlist.txt")
+	if _, err := os.Stat(scriptPath); err != nil {
+		t.Fatalf("missing validator script %s: %v", scriptPath, err)
+	}
+
+	runCase := func(name, content string) (int, string) {
+		t.Helper()
+		rep := filepath.Join(t.TempDir(), name+".json")
+		if err := os.WriteFile(rep, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(py, scriptPath, rep, allowPath, name)
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			return 0, string(out)
+		}
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return exitErr.ExitCode(), string(out)
+		}
+		t.Fatalf("exec failed: %v", err)
+		return -1, ""
+	}
+
+	badCases := []struct {
+		name    string
+		content string
+	}{
+		{"empty", ""},
+		{"whitespace_only", "   \n\t\n"},
+		{"truncated_json", `{"config":{"protocol_version":"v1.0.0","scanner_name":"govulncheck"}} {"finding":`},
+		{"missing_config_header", `{"progress":{"message":"scanning"}}`},
+		{"non_object_json", `[]`},
+		{"unlisted_advisory", `{"config":{"protocol_version":"v1.0.0","scanner_name":"govulncheck"}}` + "\n" + `{"finding":{"osv":"GO-2026-9999"}}`},
+	}
+	for _, tc := range badCases {
+		code, out := runCase(tc.name, tc.content)
+		if code == 0 {
+			t.Errorf("SEC-11 REGRESSION: case %q unexpectedly exited 0:\n%s", tc.name, out)
+		}
+	}
+
+	goodCases := []struct {
+		name    string
+		content string
+	}{
+		{"clean_zero_findings", `{"config":{"protocol_version":"v1.0.0","scanner_name":"govulncheck"}}` + "\n" + `{"progress":{"message":"done"}}`},
+		{"allowlisted_dtls_only", `{"config":{"protocol_version":"v1.0.0","scanner_name":"govulncheck"}}` + "\n" + `{"osv":{"id":"GO-2026-7040"}}` + "\n" + `{"finding":{"osv":"GO-2026-7040"}}`},
+	}
+	for _, tc := range goodCases {
+		code, out := runCase(tc.name, tc.content)
+		if code != 0 {
+			t.Errorf("valid govulncheck report %q failed (exit=%d):\n%s", tc.name, code, out)
+		}
 	}
 }

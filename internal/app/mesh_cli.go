@@ -1640,11 +1640,11 @@ func (rt meshRuntime) cmdApply(opts meshCLIOptions) error {
 		if rErr != nil {
 			return rErr
 		}
-		if err := mesh.WriteFileAtomic(filepath.Join(meshDir, "cluster.yaml"), specData, 0640); err != nil {
-			return err
-		}
 		c, err := freshSrv.ApplySpec(spec)
 		if err != nil {
+			return err
+		}
+		if err := mesh.WriteFileAtomic(filepath.Join(meshDir, "cluster.yaml"), specData, 0640); err != nil {
 			return err
 		}
 		compiled = c
@@ -1661,14 +1661,18 @@ func (rt meshRuntime) cmdApply(opts meshCLIOptions) error {
 			return fmt.Errorf("校验集群目录权限失败：%w", err)
 		}
 		res, syncErr := rt.dep.reconcileMeshNode(rt.statePath, true, true, rt.subClient)
+		syncRes = res
 		if syncErr != nil {
 			return fmt.Errorf("ClusterSpec gen=%d 已写入，但控制机本机协调失败：%w", compiled.DesiredGen, syncErr)
 		}
-		syncRes = res
 		return nil
 	})
 	if err := errors.Join(fnErr, postErr); err != nil {
 		return err
+	}
+
+	if _, hasPermErr := syncRes.SubStoreErrors["_permissions"]; hasPermErr {
+		permsOK = false
 	}
 
 	// If --wait is requested, poll cluster_state.json until all nodes converge & Sub-Store synced (or timeout).
@@ -1689,7 +1693,7 @@ func (rt meshRuntime) cmdApply(opts meshCLIOptions) error {
 				"permissions_verified": permsOK,
 				"cluster_converged":    rollout.Converged,
 				"subscription_synced":  subSynced,
-				"partial_failure":      err != nil || !rollout.Converged || !subSynced,
+				"partial_failure":      err != nil || !svcOK || !permsOK || !rollout.Converged || !subSynced,
 				"local_sync":           syncRes,
 				"rollout":              rollout,
 			}))
@@ -1707,10 +1711,10 @@ func (rt meshRuntime) cmdApply(opts meshCLIOptions) error {
 	for _, r := range stAfter.Nodes {
 		recsAfter = append(recsAfter, r)
 	}
-	metaMap, _ := mesh.LoadSubPushMetaMap(meshDir)
-	rollout = mesh.BuildRolloutSummary(compiled, recsAfter, metaMap)
-	subSynced := rolloutSubscriptionsSynced(rollout) && len(syncRes.SubStoreErrors) == 0
-	partialFail := !svcOK || !permsOK || len(syncRes.SubStoreErrors) > 0
+	var metaErr error
+	rollout, metaErr = buildClusterRolloutSummary(meshDir, compiled, recsAfter)
+	subSynced := metaErr == nil && rolloutSubscriptionsSynced(rollout) && len(syncRes.SubStoreErrors) == 0
+	partialFail := !svcOK || !permsOK || metaErr != nil || len(syncRes.SubStoreErrors) > 0
 
 	if opts.jsonOutput {
 		_, err = rt.stdout.Write(asJSON(object{
@@ -1731,6 +1735,15 @@ func (rt meshRuntime) cmdApply(opts meshCLIOptions) error {
 	return writeRolloutText(rt.stdout, rollout)
 }
 
+func buildClusterRolloutSummary(meshDir string, compiled mesh.CompiledCluster, recs []mesh.ClusterNodeRecord) (mesh.RolloutSummary, error) {
+	metaMap, metaErr := mesh.LoadSubPushMetaMap(meshDir)
+	opts := mesh.RolloutSummaryOptions{
+		RemoteSubStoreRequired: mesh.IsRemoteSubStoreConfigured(meshDir, compiled.SubStore),
+		SubMetaErr:             metaErr,
+	}
+	return mesh.BuildRolloutSummaryWithOptions(compiled, recs, metaMap, opts), metaErr
+}
+
 func (rt meshRuntime) waitForRollout(targetGen uint64, timeout time.Duration) (mesh.RolloutSummary, error) {
 	meshDir := rt.meshDir()
 	deadline := time.Now().Add(timeout)
@@ -1744,13 +1757,15 @@ func (rt meshRuntime) waitForRollout(targetGen uint64, timeout time.Duration) (m
 		for _, r := range st.Nodes {
 			recs = append(recs, r)
 		}
-		metaMap, _ := mesh.LoadSubPushMetaMap(meshDir)
-		summary := mesh.BuildRolloutSummary(cpSrv.CompiledSnapshot(), recs, metaMap)
-		if summary.Converged && summary.DesiredGen >= targetGen {
+		summary, metaErr := buildClusterRolloutSummary(meshDir, cpSrv.CompiledSnapshot(), recs)
+		if metaErr == nil && summary.Converged && summary.DesiredGen >= targetGen {
 			return summary, nil
 		}
-		if summary.FailedCnt > 0 || time.Now().After(deadline) {
+		if metaErr != nil || summary.FailedCnt > 0 || time.Now().After(deadline) {
 			var reasons []string
+			if metaErr != nil {
+				reasons = append(reasons, fmt.Sprintf("订阅同步元数据异常: %s", mesh.SanitizeMessage(metaErr.Error())))
+			}
 			for _, n := range summary.Nodes {
 				if n.Phase != mesh.PhaseConverged {
 					reasons = append(reasons, fmt.Sprintf("%s=%s(%s)", n.NodeName, n.Phase, n.Issue))
@@ -1798,8 +1813,7 @@ func (rt meshRuntime) loadRolloutSummary() (mesh.RolloutSummary, error) {
 	for _, r := range st.Nodes {
 		recs = append(recs, r)
 	}
-	metaMap, _ := mesh.LoadSubPushMetaMap(meshDir)
-	return mesh.BuildRolloutSummary(cpSrv.CompiledSnapshot(), recs, metaMap), nil
+	return buildClusterRolloutSummary(meshDir, cpSrv.CompiledSnapshot(), recs)
 }
 
 func writeCompiledPreview(out io.Writer, c mesh.CompiledCluster, hosts map[string]string) error {
@@ -1900,8 +1914,7 @@ func (rt meshRuntime) cmdRolloutStatus(opts meshCLIOptions) error {
 	for _, r := range st.Nodes {
 		recs = append(recs, r)
 	}
-	metaMap, _ := mesh.LoadSubPushMetaMap(meshDir)
-	summary := mesh.BuildRolloutSummary(cpSrv.CompiledSnapshot(), recs, metaMap)
+	summary, _ := buildClusterRolloutSummary(meshDir, cpSrv.CompiledSnapshot(), recs)
 	if opts.jsonOutput {
 		_, err = rt.stdout.Write(asJSON(summary))
 		return err
@@ -2128,6 +2141,9 @@ func (rt meshRuntime) cmdNodeSetRole(opts meshCLIOptions) error {
 	if targetName == "" {
 		targetName = opts.node
 	}
+	if _, hasPermErr := syncRes.SubStoreErrors["_permissions"]; hasPermErr {
+		permsOK = false
+	}
 	rollout, rolloutErr := rt.loadRolloutSummary()
 	subSynced := rolloutErr == nil && rolloutSubscriptionsSynced(rollout) && len(syncRes.SubStoreErrors) == 0
 	criticalErr := errors.Join(fnErr, postErr)
@@ -2252,6 +2268,9 @@ func (rt meshRuntime) cmdNodeKick(opts meshCLIOptions) error {
 		}
 		return nil
 	})
+	if _, hasPermErr := syncRes.SubStoreErrors["_permissions"]; hasPermErr {
+		permsOK = false
+	}
 	rollout, rolloutErr := rt.loadRolloutSummary()
 	subSynced := rolloutErr == nil && rolloutSubscriptionsSynced(rollout) && len(syncRes.SubStoreErrors) == 0
 	criticalErr := errors.Join(fnErr, postErr)
@@ -2381,6 +2400,9 @@ func (rt meshRuntime) cmdNodePrune(opts meshCLIOptions) error {
 		}
 		return nil
 	})
+	if _, hasPermErr := syncRes.SubStoreErrors["_permissions"]; hasPermErr {
+		permsOK = false
+	}
 	rollout, rolloutErr := rt.loadRolloutSummary()
 	subSynced := rolloutErr == nil && rolloutSubscriptionsSynced(rollout) && len(syncRes.SubStoreErrors) == 0
 	criticalErr := errors.Join(fnErr, postErr)
@@ -2396,6 +2418,9 @@ func (rt meshRuntime) cmdNodePrune(opts meshCLIOptions) error {
 			"subscription_synced":  subSynced,
 			"partial_failure":      partialFail,
 			"rollout":              rollout,
+		}
+		if len(syncRes.SubStoreErrors) > 0 {
+			out["substore_errors"] = syncRes.SubStoreErrors
 		}
 		if criticalErr != nil {
 			out["error"] = mesh.SanitizeMessage(criticalErr.Error())
@@ -2748,7 +2773,10 @@ func (rt meshRuntime) cmdSubSync(opts meshCLIOptions) error {
 			recs = append(recs, r)
 		}
 		compiled := cpSrv.CompiledSnapshot()
-		metaMap, _ := mesh.LoadSubPushMetaMap(meshDir)
+		metaMap, err := mesh.LoadSubPushMetaMap(meshDir)
+		if err != nil {
+			return fmt.Errorf("读取订阅同步元数据失败：%w", err)
+		}
 		creds, _ := rt.loadSubStoreCreds()
 		var previews []object
 		for _, name := range compiled.SubOrder {
@@ -2964,6 +2992,9 @@ func (rt meshRuntime) cmdRevoke(opts meshCLIOptions) error {
 		}
 		return nil
 	})
+	if _, hasPermErr := syncRes.SubStoreErrors["_permissions"]; hasPermErr {
+		permsOK = false
+	}
 	rollout, rolloutErr := rt.loadRolloutSummary()
 	subSynced := rolloutErr == nil && rolloutSubscriptionsSynced(rollout) && len(syncRes.SubStoreErrors) == 0
 	criticalErr := errors.Join(fnErr, postErr)

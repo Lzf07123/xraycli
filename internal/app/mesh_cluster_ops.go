@@ -542,8 +542,7 @@ func runClusterDoctor(statePath string, jsonOutput bool, out io.Writer) error {
 	for _, r := range st.Nodes {
 		recs = append(recs, r)
 	}
-	metaMap, metaErr := mesh.LoadSubPushMetaMap(meshDir)
-	rollout := mesh.BuildRolloutSummary(cpSrv.CompiledSnapshot(), recs, metaMap)
+	rollout, metaErr := buildClusterRolloutSummary(meshDir, cpSrv.CompiledSnapshot(), recs)
 
 	rep := clusterDoctorReport{
 		OK:        true,

@@ -450,7 +450,9 @@ func (d deployment) up(r request) (node, error) {
 		return empty, e
 	}
 	if !r.meshSync && n.Mesh != nil {
-		notifyMeshAfterLocalEdit(r.path, n)
+		if err := notifyMeshAfterLocalEdit(r.path, n); err != nil {
+			return n, fmt.Errorf("本地配置已生效，但集群状态同步存在异常：%w", err)
+		}
 	}
 	if prune {
 		return n, r.reportPrune(removed, len(n.Upstreams))
@@ -461,11 +463,14 @@ func (d deployment) up(r request) (node, error) {
 // notifyMeshAfterLocalEdit refreshes agent/status.json and sync.trigger after
 // manual node mutations (e.g. tag set, up --rotate-port, up --host, upstream add)
 // so the cluster observes updated region, tags, ports, and static upstreams promptly.
-func notifyMeshAfterLocalEdit(statePath string, updated node) {
+func notifyMeshAfterLocalEdit(statePath string, updated node) error {
 	meshDir := meshDirForState(statePath)
 	id, err := mesh.LoadAgentIdentity(meshDir)
 	if err != nil {
-		return
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("读取节点身份文件失败：%w", err)
 	}
 	spec, _ := mesh.LoadAgentSpec(meshDir)
 	prevSt, _ := mesh.LoadAgentStatus(meshDir)
@@ -474,12 +479,32 @@ func notifyMeshAfterLocalEdit(statePath string, updated node) {
 		phase = mesh.PhaseConverged
 	}
 	st := buildNodeStatus(updated, id, spec, prevSt.AppliedGen, prevSt.AppliedHash, phase, "converged", "", nil, 0, false, true, "", time.Now().UTC())
-	_ = mesh.SaveAgentStatus(meshDir, st)
-	_ = mesh.TouchSyncTrigger(meshDir, "local-node-updated")
-	_ = fixMeshOwnership(meshDir)
-	if id.IsControlPlane {
-		publishControlPlaneSubscriptions(meshDir, id.NodeID, &st, nil, false, "")
+	var errs []error
+	if err := mesh.SaveAgentStatus(meshDir, st); err != nil {
+		errs = append(errs, fmt.Errorf("写入节点状态失败：%w", err))
 	}
+	if err := mesh.TouchSyncTrigger(meshDir, "local-node-updated"); err != nil {
+		errs = append(errs, fmt.Errorf("写入同步触发标记失败：%w", err))
+	}
+	if err := fixMeshOwnership(meshDir); err != nil {
+		errs = append(errs, fmt.Errorf("修复集群目录权限失败：%w", err))
+	}
+	if id.IsControlPlane {
+		_, subErrs := publishControlPlaneSubscriptions(meshDir, id.NodeID, &st, nil, false, "")
+		if len(subErrs) > 0 {
+			keys := make([]string, 0, len(subErrs))
+			for k := range subErrs {
+				keys = append(keys, k)
+			}
+			slices.Sort(keys)
+			parts := make([]string, 0, len(keys))
+			for _, k := range keys {
+				parts = append(parts, fmt.Sprintf("%s: %s", k, subErrs[k]))
+			}
+			errs = append(errs, fmt.Errorf("订阅发布或控制面状态同步存在部分失败 (%s)", strings.Join(parts, "; ")))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // Journal only files absent before a first deployment. Existing cores and
