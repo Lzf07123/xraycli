@@ -20,8 +20,8 @@ func ReadFileSafe(path string, maxSize int64) ([]byte, error) {
 	return readFileSafe(path, maxSize, false)
 }
 
-// ReadPrivateFileSafe additionally verifies root ownership and 0600 (no group/other bits)
-// when the current process is running as root (euid == 0).
+// ReadPrivateFileSafe additionally verifies 0600 permissions (no group/other bits),
+// and verifies root ownership when the current process is running as root (euid == 0).
 func ReadPrivateFileSafe(path string, maxSize int64) ([]byte, error) {
 	return readFileSafe(path, maxSize, true)
 }
@@ -54,12 +54,14 @@ func readFileSafe(path string, maxSize int64, requirePrivate bool) ([]byte, erro
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("拒绝读取非普通文件 %s", path)
 	}
-	if requirePrivate && os.Geteuid() == 0 {
-		if stat, ok := info.Sys().(*syscall.Stat_t); ok && stat.Uid != 0 {
-			return nil, fmt.Errorf("敏感文件 %s 必须归属 root", path)
-		}
+	if requirePrivate {
 		if info.Mode().Perm()&0077 != 0 {
 			return nil, fmt.Errorf("敏感文件 %s 权限过于宽松，须为 0600 或更严", path)
+		}
+		if os.Geteuid() == 0 {
+			if stat, ok := info.Sys().(*syscall.Stat_t); ok && stat.Uid != 0 {
+				return nil, fmt.Errorf("敏感文件 %s 必须归属 root", path)
+			}
 		}
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxSize+1))

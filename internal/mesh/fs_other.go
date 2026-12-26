@@ -17,7 +17,7 @@ func ReadFileSafe(path string, maxSize int64) ([]byte, error) {
 	return readFileSafe(path, maxSize, false)
 }
 
-// ReadPrivateFileSafe additionally verifies 0600 permissions when running as root.
+// ReadPrivateFileSafe additionally verifies 0600 permissions (no group/other bits).
 func ReadPrivateFileSafe(path string, maxSize int64) ([]byte, error) {
 	return readFileSafe(path, maxSize, true)
 }
@@ -48,7 +48,7 @@ func readFileSafe(path string, maxSize int64, requirePrivate bool) ([]byte, erro
 	if !os.SameFile(linfo, info) || !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("文件在读取时发生变化或非普通文件 %s", path)
 	}
-	if requirePrivate && os.Geteuid() == 0 && info.Mode().Perm()&0077 != 0 {
+	if requirePrivate && info.Mode().Perm()&0077 != 0 {
 		return nil, fmt.Errorf("敏感文件 %s 权限过于宽松，须为 0600 或更严", path)
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxSize+1))
