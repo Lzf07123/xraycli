@@ -51,8 +51,8 @@ func sharedSelectFlags(hasAutoSNI bool) []flagSpec {
 	sniFileEx := []string{"target"}
 	targetEx := []string{"sni-file", "rotate-sni"}
 	if hasAutoSNI {
-		sniFileEx = append(sniFileEx, "sni-dir")
-		targetEx = append(targetEx, "auto-sni", "sni-dir")
+		sniFileEx = append(sniFileEx, "sni-directory")
+		targetEx = append(targetEx, "auto-sni", "sni-directory")
 	}
 	return []flagSpec{
 		{Name: "sni-file", Desc: "授权域名列表文件", Kind: compFile, Exclusive: sniFileEx},
@@ -76,13 +76,13 @@ func deployFlags(includeUpOnly bool) []flagSpec {
 		flagSpec{Name: "hy2", Desc: "启用 Hysteria2 应急入口", Kind: compBool, Exclusive: []string{"no-hy2"}},
 		flagSpec{
 			Name: "no-hy2", Desc: "关闭本机 Hy2 入口，保留所有上游", Kind: compBool,
-			Exclusive: []string{"hy2", "hy2-port", "hy2-cert", "hy2-key", "hy2-sni", "rotate-hy2-cert", "rotate-hy2-password"},
+			Exclusive: []string{"hy2", "hy2-port", "hy2-certificate", "hy2-key", "hy2-sni", "rotate-hy2-certificate", "rotate-hy2-password"},
 		},
 		flagSpec{Name: "hy2-port", Desc: "启用 Hy2，指定 same 或固定 UDP 端口", Kind: compDynamic, Dynamic: "hy2-port", Exclusive: []string{"no-hy2"}},
-		flagSpec{Name: "hy2-cert", Desc: "CA 签发的 PEM 证书链文件", Kind: compFile, Exclusive: []string{"no-hy2", "rotate-hy2-cert"}},
-		flagSpec{Name: "hy2-key", Desc: "与证书配套的私有 PEM 密钥文件", Kind: compFile, Exclusive: []string{"no-hy2", "rotate-hy2-cert"}},
-		flagSpec{Name: "hy2-sni", Desc: "CA 证书对应名称（需配合 --hy2-cert）", Kind: compString, Exclusive: []string{"no-hy2"}},
-		flagSpec{Name: "rotate-hy2-cert", Desc: "重新生成 Hy2 自签证书", Kind: compBool, Exclusive: []string{"no-hy2", "hy2-cert", "hy2-key"}},
+		flagSpec{Name: "hy2-certificate", Desc: "CA 签发的 PEM 证书链文件", Kind: compFile, Exclusive: []string{"no-hy2", "rotate-hy2-certificate"}},
+		flagSpec{Name: "hy2-key", Desc: "与证书配套的私有 PEM 密钥文件", Kind: compFile, Exclusive: []string{"no-hy2", "rotate-hy2-certificate"}},
+		flagSpec{Name: "hy2-sni", Desc: "CA 证书对应名称（需配合 --hy2-certificate）", Kind: compString, Exclusive: []string{"no-hy2"}},
+		flagSpec{Name: "rotate-hy2-certificate", Desc: "重新生成 Hy2 自签证书", Kind: compBool, Exclusive: []string{"no-hy2", "hy2-certificate", "hy2-key"}},
 		flagSpec{Name: "rotate-hy2-password", Desc: "更换指定上游或 @direct 的 Hy2 入口密码", Kind: compDynamic, Dynamic: "hy2-password-target", Exclusive: []string{"no-hy2"}},
 		flagSpec{Name: "force", Desc: "覆盖与当前修订不一致的托管 server.json", Kind: compBool},
 		flagSpec{Name: "host", Desc: "客户端连接的服务器 IPv4 或域名（省略时自动探测公网 IPv4）", Kind: compString},
@@ -90,7 +90,7 @@ func deployFlags(includeUpOnly bool) []flagSpec {
 		flagSpec{Name: "allow-direct", Desc: "中转时同时提供本机直出线路", Kind: compBool, Exclusive: []string{"no-direct"}},
 		flagSpec{Name: "no-direct", Desc: "停用本机直出，至少保留一个上游", Kind: compBool, Exclusive: []string{"allow-direct"}},
 		flagSpec{Name: "auto-sni", Desc: "从授权资产优选 SNI 并验证本机连接", Kind: compBool, Exclusive: []string{"target"}},
-		flagSpec{Name: "sni-dir", Desc: "授权资产目录（需配合 --auto-sni）", Kind: compDir, Exclusive: []string{"sni-file", "target"}},
+		flagSpec{Name: "sni-directory", Desc: "授权资产目录（需配合 --auto-sni）", Kind: compDir, Exclusive: []string{"sni-file", "target"}},
 	)
 	if includeUpOnly {
 		flags = append(flags,
@@ -149,7 +149,7 @@ func meshSubcommands() []cmdSpec {
 				{Name: "ttl", Desc: "口令有效期（如 30m、2h）", Kind: compString},
 				{Name: "uses", Desc: "口令最大使用次数", Kind: compInt},
 				{Name: "print-join-command", Desc: "输出复制即用 heredoc 加入命令", Kind: compBool},
-				{Name: "out", Desc: "将加入口令保存至 0600 新文件", Kind: compFile},
+				{Name: "output", Desc: "将加入口令保存至 0600 新文件", Kind: compFile},
 				{Name: "json", Desc: "以 JSON 输出口令元数据", Kind: compBool},
 			}},
 			{Name: "list", Desc: "查看活跃加入口令（不显示 secret）", Flags: []flagSpec{
@@ -174,7 +174,7 @@ func meshSubcommands() []cmdSpec {
 			{Name: "json", Desc: "以 JSON 输出结果", Kind: compBool},
 		}},
 		{Name: "apply", Desc: "编译校验并应用声明式 cluster.yaml", Flags: []flagSpec{
-			{Name: "f", Desc: "ClusterSpec YAML 配置文件路径", Kind: compFile},
+			{Name: "file", Desc: "ClusterSpec YAML 配置文件路径", Kind: compFile},
 			{Name: "dry-run", Desc: "预览全网变更与订阅切片", Kind: compBool},
 			{Name: "wait", Desc: "等待全网节点收敛与 Sub-Store 推送完成", Kind: compBool},
 			{Name: "timeout", Desc: "等待收敛超时时间（如 2m）", Kind: compString},
@@ -187,7 +187,7 @@ func meshSubcommands() []cmdSpec {
 			}},
 			{Name: "init-template", Desc: "输出带完整注释的 YAML 示例模板", Flags: []flagSpec{
 				{Name: "secret", Desc: "输出 substore.secret.example.yaml 模板", Kind: compBool},
-				{Name: "out", Desc: "保存至新文件", Kind: compFile},
+				{Name: "output", Desc: "保存至新文件", Kind: compFile},
 			}},
 		}},
 		{Name: "rollout", Desc: "查看全网配置生效收敛进度", Subcmds: []cmdSpec{
@@ -245,14 +245,14 @@ func meshSubcommands() []cmdSpec {
 				{Name: "json", Desc: "以 JSON 输出导入结果", Kind: compBool},
 			}},
 			{Name: "test", Desc: "只读 GET 校验 Sub-Store 后端契约", Flags: []flagSpec{
-				{Name: "sub", Desc: "仅测试指定订阅名", Kind: compDynamic, Dynamic: "mesh-sub"},
+				{Name: "subscription", Desc: "仅测试指定订阅名", Kind: compDynamic, Dynamic: "mesh-sub"},
 				{Name: "json", Desc: "以 JSON 输出测试结果", Kind: compBool},
 			}},
 			{Name: "status", Desc: "查看各订阅指纹与推送状态", Flags: []flagSpec{
 				{Name: "json", Desc: "以 JSON 输出订阅状态", Kind: compBool},
 			}},
 			{Name: "sync", Desc: "预览或立即无损推送订阅至外部 Sub-Store", Flags: []flagSpec{
-				{Name: "sub", Desc: "仅同步指定订阅名", Kind: compDynamic, Dynamic: "mesh-sub"},
+				{Name: "subscription", Desc: "仅同步指定订阅名", Kind: compDynamic, Dynamic: "mesh-sub"},
 				{Name: "apply", Desc: "执行无损推送", Kind: compBool},
 				{Name: "force", Desc: "强制忽略指纹缓存推送", Kind: compBool},
 				{Name: "json", Desc: "以 JSON 输出结果", Kind: compBool},
@@ -284,7 +284,7 @@ func completionCommands() []cmdSpec {
 		{Name: "plan", Desc: "预览配置、服务与防火墙变更", Flags: deployFlags(false)},
 		{Name: "list", Desc: "列出当前入口或集群订阅的全部可导出线路", Flags: []flagSpec{
 			{Name: "cluster", Desc: "在控制机上按订阅列出全网集群线路", Kind: compBool},
-			{Name: "sub", Desc: "配合 --cluster 按订阅名过滤", Kind: compDynamic, Dynamic: "mesh-sub"},
+			{Name: "subscription", Desc: "配合 --cluster 按订阅名过滤", Kind: compDynamic, Dynamic: "mesh-sub"},
 			{Name: "node", Desc: "配合 --cluster 按集群节点编号过滤", Kind: compDynamic, Dynamic: "mesh-node"},
 			{Name: "role", Desc: "配合 --cluster 按入口角色过滤", Kind: compEnum, Enums: meshRoleEnums},
 			{Name: "json", Desc: "以 JSON 列出配置，不输出凭据", Kind: compBool},
@@ -371,12 +371,12 @@ func completionCommands() []cmdSpec {
 		}},
 		{Name: "sni", Desc: "列出、优选或复测授权 SNI 站点", Subcmds: []cmdSpec{
 			{Name: "list", Desc: "离线列出授权 SNI 候选域名", Flags: []flagSpec{
-				{Name: "sni-file", Desc: "授权域名列表文件", Kind: compFile, Exclusive: []string{"sni-dir"}},
-				{Name: "sni-dir", Desc: "授权资产目录", Kind: compDir, Exclusive: []string{"sni-file"}},
+				{Name: "sni-file", Desc: "授权域名列表文件", Kind: compFile, Exclusive: []string{"sni-directory"}},
+				{Name: "sni-directory", Desc: "授权资产目录", Kind: compDir, Exclusive: []string{"sni-file"}},
 			}},
 			{Name: "best", Desc: "检测候选站点并推荐最佳 SNI", Flags: []flagSpec{
-				{Name: "sni-file", Desc: "授权域名列表文件", Kind: compFile, Exclusive: []string{"sni-dir"}},
-				{Name: "sni-dir", Desc: "授权资产目录", Kind: compDir, Exclusive: []string{"sni-file"}},
+				{Name: "sni-file", Desc: "授权域名列表文件", Kind: compFile, Exclusive: []string{"sni-directory"}},
+				{Name: "sni-directory", Desc: "授权资产目录", Kind: compDir, Exclusive: []string{"sni-file"}},
 				{Name: "json", Desc: "以 JSON 输出检测排名", Kind: compBool},
 			}},
 			{Name: "check", Desc: "复测当前节点的 SNI 目标握手", Flags: []flagSpec{
@@ -391,7 +391,7 @@ func completionCommands() []cmdSpec {
 		}},
 		{Name: "export", Desc: "导出本机或集群订阅客户端链接与 JSON 配置", Flags: []flagSpec{
 			{Name: "cluster", Desc: "在控制机上导出集群订阅有效线路", Kind: compBool},
-			{Name: "sub", Desc: "配合 --cluster 导出指定 Sub-Store 订阅切片", Kind: compDynamic, Dynamic: "mesh-sub"},
+			{Name: "subscription", Desc: "配合 --cluster 导出指定 Sub-Store 订阅切片", Kind: compDynamic, Dynamic: "mesh-sub"},
 			{Name: "protocol", Desc: "客户端入口协议", Kind: compEnum, Enums: []compItem{
 				{Value: vless, Desc: "VLESS + REALITY 日常入口"},
 				{Value: hy2, Desc: "Hysteria2 应急 UDP 入口"},
@@ -399,7 +399,7 @@ func completionCommands() []cmdSpec {
 			{Name: "direct", Desc: "仅导出本机直出线路", Kind: compBool, Exclusive: []string{"upstream"}},
 			{Name: "upstream", Desc: "按名称导出单条中转线路", Kind: compDynamic, Dynamic: "upstream", Exclusive: []string{"direct"}},
 			{Name: "format", Desc: "导出格式", Kind: compDynamic, Dynamic: "export-format"},
-			{Name: "out", Desc: "保存至新文件，默认输出至终端", Kind: compFile},
+			{Name: "output", Desc: "保存至新文件，默认输出至终端", Kind: compFile},
 		}},
 		{Name: "rollback", Desc: "回滚到上一修订或指定修订", Flags: []flagSpec{
 			{Name: "revision", Desc: "要恢复的 64 位完整修订号", Kind: compDynamic, Dynamic: "revision"},

@@ -47,7 +47,7 @@ func appendCSVFlag(target *[]string) func(string) error {
 }
 
 func buildUpstreamPolicyFlagSet(action string, opts *upstreamPolicyCLIOptions) (*flag.FlagSet, bool) {
-	fs := flag.NewFlagSet("upstream policy "+action, flag.ContinueOnError)
+	fs := newLongFlagSet("upstream policy " + action)
 	switch action {
 	case "show":
 		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出本机上游覆盖策略")
@@ -77,9 +77,12 @@ func runUpstreamPolicyCommand(args []string, statePath string, out io.Writer) er
 	if out == nil {
 		out = os.Stdout
 	}
-	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
+	if len(args) == 0 || args[0] == "--help" {
 		_, err := fmt.Fprintln(out, "xrayctl upstream policy show [--json]\n  upstream policy set [--auto on|off] [--match-role ...] [--match-region ...] [--exclude-region ...] [--exclude-self-region=true|false] [--match-tag ...] [--exclude-tag ...] [--include-peer ...] [--exclude-peer ...] [--protocols vless|vless,hy2] [--max-upstreams 16] [--allow-direct|--no-direct] [--dry-run] [--json]")
 		return err
+	}
+	if isSingleDashOption(args[0]) {
+		return rejectShortOption(args[0])
 	}
 	sub := args[0]
 	var opts upstreamPolicyCLIOptions
@@ -87,14 +90,14 @@ func runUpstreamPolicyCommand(args []string, statePath string, out io.Writer) er
 	if !ok {
 		return errors.New("请使用 upstream policy show 或 upstream policy set")
 	}
-	if err := fs.Parse(args[1:]); err != nil {
+	if err := parseLongFlags(fs, args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
 		return err
 	}
 	if fs.NArg() != 0 {
-		return errors.New("参数无效，请使用 -h 查看说明")
+		return errors.New("参数无效，请使用 --help 查看说明")
 	}
 	if opts.allowDirect && opts.noDirect {
 		return errors.New("--allow-direct 与 --no-direct 互斥")

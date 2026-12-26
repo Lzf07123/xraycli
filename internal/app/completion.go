@@ -52,9 +52,12 @@ func defaultCompletionEnv() completionEnv {
 }
 
 func runCompletion(args []string, out io.Writer) error {
-	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
+	if len(args) == 0 || args[0] == "--help" {
 		_, err := fmt.Fprintln(out, completionHelp)
 		return err
+	}
+	if isSingleDashOption(args[0]) {
+		return rejectShortOption(args[0])
 	}
 	if len(args) != 1 {
 		return errors.New("请使用 completion bash、completion zsh 或 completion fish")
@@ -145,7 +148,7 @@ func completeWithEnv(args []string, env completionEnv) ([]compItem, compDirectiv
 			afterDoubleDash = true
 			continue
 		}
-		if strings.HasPrefix(tok, "-") && tok != "-" {
+		if strings.HasPrefix(tok, "--") && tok != "--" {
 			name, val, hasEq := splitFlagToken(tok)
 			if spec := findFlag(cmd.Flags, name); spec != nil {
 				used[spec.Name] = true
@@ -166,7 +169,7 @@ func completeWithEnv(args []string, env completionEnv) ([]compItem, compDirectiv
 	if afterDoubleDash {
 		return nil, compDirNoFileComp
 	}
-	if strings.HasPrefix(toComplete, "-") && strings.Contains(toComplete, "=") {
+	if strings.HasPrefix(toComplete, "--") && strings.Contains(toComplete, "=") {
 		rawName, valPrefix, _ := strings.Cut(toComplete, "=")
 		name := normalizeFlagName(rawName)
 		spec := findFlag(cmd.Flags, name)
@@ -203,10 +206,7 @@ func filterCommands(cmds []cmdSpec, prefix string) []compItem {
 }
 
 func normalizeFlagName(raw string) string {
-	if strings.HasPrefix(raw, "--") {
-		return raw[2:]
-	}
-	return strings.TrimPrefix(raw, "-")
+	return strings.TrimPrefix(raw, "--")
 }
 
 func splitFlagToken(tok string) (name, val string, hasEq bool) {
@@ -235,21 +235,23 @@ func completeFlags(flags []flagSpec, prefix string, used map[string]bool) []comp
 			}
 		}
 	}
-	// Accept either empty prefix, "-", or "--" when matching flags.
+	// Only complete double-hyphen long options; typing "-" completes to "--<option>".
 	matchName := prefix
-	hasDash := strings.HasPrefix(prefix, "-")
-	if hasDash {
-		matchName = normalizeFlagName(prefix)
+	hasDoubleDash := strings.HasPrefix(prefix, "--")
+	if hasDoubleDash {
+		matchName = prefix[2:]
+	} else if isSingleDashOption(prefix) {
+		return nil
 	}
 	var out []compItem
 	for _, f := range flags {
 		if excluded[f.Name] {
 			continue
 		}
-		if hasDash && !strings.HasPrefix(f.Name, matchName) {
+		if hasDoubleDash && !strings.HasPrefix(f.Name, matchName) {
 			continue
 		}
-		if !hasDash && prefix != "" && !strings.HasPrefix("--"+f.Name, prefix) && !strings.HasPrefix(f.Name, prefix) {
+		if !hasDoubleDash && prefix != "" && prefix != "-" && !strings.HasPrefix("--"+f.Name, prefix) && !strings.HasPrefix(f.Name, prefix) {
 			continue
 		}
 		if f.DefaultTrue {
@@ -612,7 +614,7 @@ func (env completionEnv) zoneItems() []compItem {
 
 func (env completionEnv) sniItems(values map[string][]string) []compItem {
 	o := options{sniDir: env.sniDir}
-	if dirs := values["sni-dir"]; len(dirs) > 0 && dirs[len(dirs)-1] != "" {
+	if dirs := values["sni-directory"]; len(dirs) > 0 && dirs[len(dirs)-1] != "" {
 		o.sniDir = dirs[len(dirs)-1]
 	}
 	if files := values["sni-file"]; len(files) > 0 && files[len(files)-1] != "" {

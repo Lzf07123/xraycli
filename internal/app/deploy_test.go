@@ -1034,7 +1034,7 @@ func TestTagEdits(t *testing.T) {
 
 func TestUniversalScriptExport(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "operator.js")
-	args := []string{"export", "--format", "universal-script", "--out", path}
+	args := []string{"export", "--format", "universal-script", "--output", path}
 	if err := Run(args, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -1818,11 +1818,11 @@ func TestHardeningAndCertWarnings(t *testing.T) {
 	before := deployForTest(t, d, r)
 	r.host = "203.0.113.99"
 	p := previewForTest(t, d, r, before)
-	if !slices.ContainsFunc(p.Warnings, func(w string) bool { return strings.Contains(w, "--rotate-hy2-cert") }) {
+	if !slices.ContainsFunc(p.Warnings, func(w string) bool { return strings.Contains(w, "--rotate-hy2-certificate") }) {
 		t.Fatalf("expected self-signed Hy2 host mismatch warning, got %v", p.Warnings)
 	}
 
-	// 3. Symlink --hy2-cert / --hy2-key emits explicit Certbot symlink guidance.
+	// 3. Symlink --hy2-certificate / --hy2-key emits explicit Certbot symlink guidance.
 	dir := filepath.Dir(r.path)
 	realFile := filepath.Join(dir, "real.pem")
 	if err := os.WriteFile(realFile, []byte("cert"), 0600); err != nil {

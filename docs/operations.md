@@ -2,7 +2,7 @@
 
 [首页](../README.md) · [安装与升级](installation.md) · [状态与恢复机制](Xray-CLI-设计方案.md)
 
-示例使用安装到 `/usr/local/bin/xrayctl` 的单文件程序。完整包请在解压目录使用 `./xrayctl`。用 `/usr/local/bin/xrayctl 子命令 -h` 查看参数。退出码 0 表示成功，非零表示失败。
+示例使用安装到 `/usr/local/bin/xrayctl` 的单文件程序。完整包请在解压目录使用 `./xrayctl`。用 `/usr/local/bin/xrayctl 子命令 --help` 查看参数。退出码 0 表示成功，非零表示失败。
 
 ## 命令速查
 
@@ -26,7 +26,7 @@
 | `up --allow-direct` / `up --no-direct` | 保留上游，开启或关闭入口服务器的本机直出线路 |
 | `verify` | 汇总各条线路的本机转发和目标 TLS 握手结果，支持 `--json`。公网入口和出口 IP 仍需单独检查 |
 | `status` | 查询本机服务、监听、活动区域和规则，默认输出 JSON |
-| `export` | 默认仅导出日常线路；支持 `--cluster [--sub 订阅名]` 在控制机按订阅导出，或用 `--protocol` / `--upstream` / `--direct` 选择单机线路 |
+| `export` | 默认仅导出日常线路；支持 `--cluster [--subscription 订阅名]` 在控制机按订阅导出，或用 `--protocol` / `--upstream` / `--direct` 选择单机线路 |
 | `rollback` | 切换到上一修订，自动化重试用 `--revision` 固定目标。加 `--dry-run` 仅预览 |
 | `recover` | 预览如何处理未完成的变更 |
 | `prune` | 预览可以删除的历史修订，支持 `--all` 和 `--json` |
@@ -170,8 +170,8 @@ sudo firewall-cmd --get-active-zones
 
 ```bash
 sudo /usr/local/bin/xrayctl export
-sudo /usr/local/bin/xrayctl export --format uri --out ./node.txt
-sudo /usr/local/bin/xrayctl export --format json --out ./client.json
+sudo /usr/local/bin/xrayctl export --format uri --output ./node.txt
+sudo /usr/local/bin/xrayctl export --format json --output ./client.json
 ```
 
 默认导出 `vless://` 链接，复制后在支持 VLESS、REALITY 和 Vision 的客户端中从剪贴板导入。客户端 JSON 为客户端本机提供 `127.0.0.1:10808` 的 SOCKS 入口。
@@ -180,7 +180,7 @@ sudo /usr/local/bin/xrayctl export --format json --out ./client.json
 
 ### 多个客户端共用一个订阅地址
 
-1. 用 `sudo /usr/local/bin/xrayctl export --format universal --out ./nodes.jsonl` 导出。每条线路一行，支持 `--direct` 或 `--upstream 名称`。把一台或多台服务器的内容逐行粘贴到同一个 Sub-Store 本地订阅源，替换同一批线路的旧记录。
+1. 用 `sudo /usr/local/bin/xrayctl export --format universal --output ./nodes.jsonl` 导出。每条线路一行，支持 `--direct` 或 `--upstream 名称`。把一台或多台服务器的内容逐行粘贴到同一个 Sub-Store 本地订阅源，替换同一批线路的旧记录。
 2. 运行 `/usr/local/bin/xrayctl export --format universal-script`，将完整输出粘贴到该订阅的「脚本操作」（Script Operator）中，保存一次即可。脚本不含凭据，只处理带 `_xrayctl` 标记的节点，输出时移除标记。小火箭省略 `support-x25519mlkem768`，Stash 保留该提示。省略脚本时，小火箭也会收到该提示。
 3. 给各客户端填入同一个订阅地址。保留鉴权信息，去掉固定客户端的路径后缀及 `target`、`platform` 参数。[Sub-Store 根据请求头识别客户端](https://github.com/sub-store-org/Sub-Store/blob/master/backend/src/utils/user-agent.js)并转换格式。若客户端隐藏了身份或代理改写了 User-Agent，可为该客户端单独指定 `target=Stash` 或 `target=ShadowRocket`。
 
@@ -192,13 +192,13 @@ sudo /usr/local/bin/xrayctl export --format json --out ./client.json
 | --- | --- |
 | `xrayctl export --format shadowrocket` | 小火箭直接导入。沿用旧版 VLESS 参数，省略 `support-x25519mlkem768` |
 | `xrayctl export --format stash` | 与默认 `uri` 相同，链接带 `support-x25519mlkem768=true` |
-| `xrayctl export --format substore --out ./nodes.json` | 供这两个客户端共用的 Sub-Store 本地订阅源。将文件全文替换到源内容中，保留原有的两个订阅地址并刷新，无需脚本 |
-| `xrayctl export --format substore-jsonl --out ./nodes.jsonl` | 每行一个完整的节点对象，每条线路占两行。多台服务器的 JSONL 内容可以逐行拼接后粘贴到同一个本地订阅源，无需加逗号或数组括号 |
+| `xrayctl export --format substore --output ./nodes.json` | 供这两个客户端共用的 Sub-Store 本地订阅源。将文件全文替换到源内容中，保留原有的两个订阅地址并刷新，无需脚本 |
+| `xrayctl export --format substore-jsonl --output ./nodes.jsonl` | 每行一个完整的节点对象，每条线路占两行。多台服务器的 JSONL 内容可以逐行拼接后粘贴到同一个本地订阅源，无需加逗号或数组括号 |
 
 `substore` 和 `substore-jsonl` 包含每条线路的两份同名配置。[Sub-Store 按目标过滤](https://github.com/sub-store-org/Sub-Store/blob/master/backend/src/core/proxy-utils/index.js)后，`target=Stash` 的 `reality-opts` 带握手提示，`target=ShadowRocket` 省略该字段。源预览可能提示重名，保留两份，避免在过滤前去重或启用 `includeUnsupportedProxy`。这两个目标最终应只看到每条线路一次。如果转换器未按目标过滤，使用对应客户端的链接直接导入。
 
 - **链接、JSON 和 JSONL 都是访问凭据。** 避免写入日志、工单或公共终端。导出不包含服务器私钥。
-- `--out` 在目标目录写完权限为 `0600` 的临时文件后，通过硬链接一次性创建目标文件。已有文件不会被覆盖。目标文件系统需支持硬链接。
+- `--output` 在目标目录写完权限为 `0600` 的临时文件后，通过硬链接一次性创建目标文件。已有文件不会被覆盖。目标文件系统需支持硬链接。
 - `up` 和 `rollback` 即使省略 `--show-uri` 也会生成链接。该选项只在正式执行时用于可信交互终端。
 
 ## Hysteria2 应急入口
@@ -217,13 +217,13 @@ sudo /usr/local/bin/xrayctl export --format json --out ./client.json
 
 提前单独保存并测试应急链接。客户端手动切换后，已有连接可能要重建。直出会改变出口，不能作为中转的自动后备。使用 Hy2 的每一段都需要 UDP 可达。`up --no-hy2` 停用本机 UDP，保留 VLESS 经 Hy2 上游的线路。重新启用会签发新的入口凭据，恢复旧凭据请回滚到对应修订。
 
-默认自签证书有效期一年，`status` 显示指纹和到期时间，并在到期前 30 天内给出续期提醒（`doctor` 也会同步提示）。通过可信渠道核对指纹。自签 [Hy2 URI](https://v2.hysteria.network/docs/developers/URI-Scheme/) 同时携带 `insecure=1` 和 `pinSHA256`，**仅可交给强制检查该指纹的客户端**。Xray 客户端优先使用 `--format json`，直接固定证书。无法确认第三方格式保留指纹时禁止导出。受信任证书可用 `--hy2-cert` 提供 PEM 链、`--hy2-key` 提供私钥文件（权限 0600，均须为普通文件而非符号链接；使用 Certbot 时请指向实际归档文件或复制为独立文件），`--hy2-sni` 指定证书匹配的域名，默认使用入口地址。证书和私钥保存到受保护的修订中，更新文件后需重新导入。
+默认自签证书有效期一年，`status` 显示指纹和到期时间，并在到期前 30 天内给出续期提醒（`doctor` 也会同步提示）。通过可信渠道核对指纹。自签 [Hy2 URI](https://v2.hysteria.network/docs/developers/URI-Scheme/) 同时携带 `insecure=1` 和 `pinSHA256`，**仅可交给强制检查该指纹的客户端**。Xray 客户端优先使用 `--format json`，直接固定证书。无法确认第三方格式保留指纹时禁止导出。受信任证书可用 `--hy2-certificate` 提供 PEM 链、`--hy2-key` 提供私钥文件（权限 0600，均须为普通文件而非符号链接；使用 Certbot 时请指向实际归档文件或复制为独立文件），`--hy2-sni` 指定证书匹配的域名，默认使用入口地址。证书和私钥保存到受保护的修订中，更新文件后需重新导入。
 
-用 `plan --rotate-hy2-cert` 查看换发自签证书的影响，执行前通知所有引用该入口的客户端与中转服务器，换发后更新指纹并复测。仅换一条 Hy2 密码可用 `up --rotate-hy2-password TW-V`，直出用 `@direct`。修改服务端配置会重启共享进程。
+用 `plan --rotate-hy2-certificate` 查看换发自签证书的影响，执行前通知所有引用该入口的客户端与中转服务器，换发后更新指纹并复测。仅换一条 Hy2 密码可用 `up --rotate-hy2-password TW-V`，直出用 `@direct`。修改服务端配置会重启共享进程。
 
 ## 服务端中转
 
-每条线路通过独立的 VLESS UUID 或 Hy2 密码选择落地。先在各落地用 `export --out` 导出单条链接，安全传到入口服务器，或将第三方 SOCKS5/HTTP(S) 代理链接写入私有文件。文件必须是 root 所有的普通文件，建议权限 `0600`。支持以下上游格式：
+每条线路通过独立的 VLESS UUID 或 Hy2 密码选择落地。先在各落地用 `export --output` 导出单条链接，安全传到入口服务器，或将第三方 SOCKS5/HTTP(S) 代理链接写入私有文件。文件必须是 root 所有的普通文件，建议权限 `0600`。支持以下上游格式：
 
 - xrayctl 导出的 VLESS + REALITY + Vision TCP 链接（兼容不带握手参数的旧链接）；
 - 单端口 `hysteria2://`、`hy2://` 链接，使用证书指纹或系统 CA 验证；
@@ -361,8 +361,8 @@ sudo /usr/local/bin/xrayctl uninstall --purge --apply
 
 # 2. 导入 0600 私有 Sub-Store 凭据，预览并应用声明式 cluster.yaml
 /usr/local/bin/xrayctl mesh sub set --file /root/substore.secret.yaml
-/usr/local/bin/xrayctl mesh apply -f /etc/xrayctl/cluster.yaml --dry-run
-/usr/local/bin/xrayctl mesh apply -f /etc/xrayctl/cluster.yaml --wait
+/usr/local/bin/xrayctl mesh apply --file /etc/xrayctl/cluster.yaml --dry-run
+/usr/local/bin/xrayctl mesh apply --file /etc/xrayctl/cluster.yaml --wait
 /usr/local/bin/xrayctl mesh sub test
 
 # 3. 签发复制即用短期入群口令（默认 root 环境免 sudo；--role auto 按 roleByRegion 自动赋角色）
@@ -380,7 +380,7 @@ sudo /usr/local/bin/xrayctl uninstall --purge --apply
 **托管上游与本机覆盖**：
 - 集群托管上游在 `upstream list [--json]` 中标记 `source: "mesh"`、`peer_id` 与 `peer_status`，禁止直接 `upstream update` / `remove`；可通过 `upstream policy set --exclude-peer TW01` 排除、`upstream detach --name TW01` 转为静态接管，或 `mesh policy local --freeze-protocols` 冻结单机协议变更。
 - `upstream clear` 默认仅清理静态上游、保留托管上游；如需连同托管上游一并清除请显式加 `--include-managed`。
-- `list --cluster [--sub 订阅名] [--node 编号] [--role 角色]` 与 `export --cluster [--sub 订阅名] [--format 格式]` 在控制机按订阅查看或导出已验证生效的集群线路。
+- `list --cluster [--subscription 订阅名] [--node 编号] [--role 角色]` 与 `export --cluster [--subscription 订阅名] [--format 格式]` 在控制机按订阅查看或导出已验证生效的集群线路。
 - 踢出/清理节点：控制机执行 `/usr/local/bin/xrayctl mesh node kick <节点编号> --apply`（或简写 `mesh kick <节点编号> --apply`）立即吊销其 mTLS 证书、移除节点记录并同步更新全网入口与 Sub-Store；执行 `/usr/local/bin/xrayctl mesh node prune --apply` 一键清理已离线/已移除的僵尸节点记录（超过 `tombstoneTTL` 默认 168h 的记录也会自动清理）。
 - 退群恢复单机独立模式：`/usr/local/bin/xrayctl mesh leave --apply`；彻底卸载时 `uninstall --purge --apply` 会自动清理集群守护单元与 `/var/lib/xrayctl/mesh/` 目录。
 

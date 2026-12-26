@@ -24,7 +24,7 @@ const defaultSNIDir = "/etc/xrayctl/sni.d"
 func candidates(o options) ([]string, error) {
 	if o.pool != "" {
 		if o.sniDir != "" {
-			return nil, errors.New("--sni-dir 与 --sni-file 互斥")
+			return nil, errors.New("--sni-directory 与 --sni-file 互斥")
 		}
 		data, err := managedFile(o.pool)
 		if err != nil {
@@ -134,14 +134,14 @@ func (d deployment) recommend(ctx context.Context, names []string, host, exclude
 }
 
 func buildSNIFlagSet(action string, o *options, jsonOutput *bool) (*flag.FlagSet, bool) {
-	fs := flag.NewFlagSet("sni "+action, flag.ContinueOnError)
+	fs := newLongFlagSet("sni " + action)
 	if action == "check" || action == "best" {
 		fs.BoolVar(jsonOutput, "json", false, "以 JSON 输出各站点握手次数、平均耗时和证书到期时间")
 	}
 	switch action {
 	case "list", "best":
 		fs.StringVar(&o.pool, "sni-file", "", "授权域名列表")
-		fs.StringVar(&o.sniDir, "sni-dir", "", "授权资产目录，默认 "+defaultSNIDir)
+		fs.StringVar(&o.sniDir, "sni-directory", "", "授权资产目录，默认 "+defaultSNIDir)
 	case "check":
 		fs.Usage = func() { fmt.Fprintln(fs.Output(), "xrayctl sni check [--json] · 只检查当前站点") }
 	default:
@@ -151,9 +151,12 @@ func buildSNIFlagSet(action string, o *options, jsonOutput *bool) (*flag.FlagSet
 }
 
 func runSNI(args []string, out io.Writer) error {
-	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		_, err := fmt.Fprintln(out, "xrayctl sni list | best [--sni-dir 目录 | --sni-file 文件] 或 xrayctl sni check，best 和 check 支持 --json")
+	if len(args) == 0 || args[0] == "--help" {
+		_, err := fmt.Fprintln(out, "xrayctl sni list | best [--sni-directory 目录 | --sni-file 文件] 或 xrayctl sni check，best 和 check 支持 --json")
 		return err
+	}
+	if isSingleDashOption(args[0]) {
+		return rejectShortOption(args[0])
 	}
 	action := args[0]
 	var o options
@@ -162,7 +165,7 @@ func runSNI(args []string, out io.Writer) error {
 	if !ok {
 		return errors.New("请使用 sni list、sni best 或 sni check")
 	}
-	if err := fs.Parse(args[1:]); err != nil {
+	if err := parseLongFlags(fs, args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}

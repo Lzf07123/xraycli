@@ -23,14 +23,14 @@ import (
 
 const meshHelp = `xrayctl mesh · 集群自动发现、协议编排与声明式上游维护
   mesh init [--role entry|exit|relay|none] [--name 编号] [--control-host 公网IPv4] [--dry-run] [--json]
-  mesh token create [--role auto|exit|entry|relay] [--name 编号] [--ttl 30m] [--uses 1] [--print-join-command] [--out 文件] [--json]
+  mesh token create [--role auto|exit|entry|relay] [--name 编号] [--ttl 30m] [--uses 1] [--print-join-command] [--output 文件] [--json]
   mesh token list [--json]
   mesh token revoke --id 令牌编号 [--json]
   mesh join [--token-stdin | --file 文件] [--role 角色] [--name 编号] [--dry-run] [--json]
   mesh leave [--apply] [--force] [--json]
-  mesh apply -f cluster.yaml [--dry-run] [--wait] [--timeout 2m] [--json]
+  mesh apply --file cluster.yaml [--dry-run] [--wait] [--timeout 2m] [--json]
   mesh spec show [--effective] [--json]
-  mesh spec init-template [--secret] [--out 文件]
+  mesh spec init-template [--secret] [--output 文件]
   mesh rollout status [--json]
   mesh nodes [--json]
   mesh node describe <节点编号> [--json]
@@ -42,9 +42,9 @@ const meshHelp = `xrayctl mesh · 集群自动发现、协议编排与声明式�
   mesh status [--json]
   mesh policy local [--freeze-protocols | --unfreeze-protocols] [--json]
   mesh sub set --file substore.secret.yaml [--json]
-  mesh sub test [--sub 订阅名] [--json]
+  mesh sub test [--subscription 订阅名] [--json]
   mesh sub status [--json]
-  mesh sub sync [--sub 订阅名] [--apply] [--force] [--json]
+  mesh sub sync [--subscription 订阅名] [--apply] [--force] [--json]
   mesh sub clear [--apply] [--json]
   mesh rotate-exit [--apply] [--json]
   mesh revoke --node 节点编号 [--apply] [--json]`
@@ -107,7 +107,7 @@ type meshCLIOptions struct {
 }
 
 func buildMeshFlagSet(subAction string, opts *meshCLIOptions) (*flag.FlagSet, bool) {
-	fs := flag.NewFlagSet("mesh "+subAction, flag.ContinueOnError)
+	fs := newLongFlagSet("mesh " + subAction)
 	switch subAction {
 	case "init":
 		fs.StringVar(&opts.role, "role", mesh.RoleEntry, "控制机兼任的数据面角色: entry|exit|relay|none")
@@ -121,7 +121,7 @@ func buildMeshFlagSet(subAction string, opts *meshCLIOptions) (*flag.FlagSet, bo
 		fs.StringVar(&opts.ttl, "ttl", "30m", "加入口令有效期（如 30m、2h）")
 		fs.IntVar(&opts.uses, "uses", 1, "口令最大使用次数")
 		fs.BoolVar(&opts.printJoinCommand, "print-join-command", false, "输出可直接复制粘贴的 heredoc 加入口令")
-		fs.StringVar(&opts.out, "out", "", "将加入口令保存至 0600 新文件")
+		fs.StringVar(&opts.out, "output", "", "将加入口令保存至 0600 新文件")
 		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出口令元数据")
 	case "token list":
 		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 列出令牌元数据（绝不回显 secret）")
@@ -140,7 +140,7 @@ func buildMeshFlagSet(subAction string, opts *meshCLIOptions) (*flag.FlagSet, bo
 		fs.BoolVar(&opts.force, "force", false, "忽略控制机失联并强制清理本机集群状态")
 		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出结果")
 	case "apply":
-		fs.StringVar(&opts.file, "f", "", "ClusterSpec YAML 配置文件路径")
+		fs.StringVar(&opts.file, "file", "", "ClusterSpec YAML 配置文件路径")
 		fs.BoolVar(&opts.dryRun, "dry-run", false, "预览全网协议派生、上游与订阅切片，不应用")
 		fs.BoolVar(&opts.wait, "wait", false, "阻塞等待全网节点收敛与外部 Sub-Store 推送完成")
 		fs.StringVar(&opts.timeout, "timeout", "2m", "配合 --wait 使用的收敛超时时间")
@@ -150,7 +150,7 @@ func buildMeshFlagSet(subAction string, opts *meshCLIOptions) (*flag.FlagSet, bo
 		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出配置")
 	case "spec init-template":
 		fs.BoolVar(&opts.secret, "secret", false, "输出 substore.secret.example.yaml 凭据模板")
-		fs.StringVar(&opts.out, "out", "", "保存至新文件，默认输出至标准输出")
+		fs.StringVar(&opts.out, "output", "", "保存至新文件，默认输出至标准输出")
 	case "rollout status":
 		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出全网收敛进度与订阅缺口")
 	case "nodes":
@@ -184,12 +184,12 @@ func buildMeshFlagSet(subAction string, opts *meshCLIOptions) (*flag.FlagSet, bo
 		fs.StringVar(&opts.file, "file", "", "0600 私有 substore.secret.yaml 凭据文件")
 		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出导入结果（不含凭据）")
 	case "sub test":
-		fs.StringVar(&opts.sub, "sub", "", "仅测试指定订阅名，默认测试全部启用订阅")
+		fs.StringVar(&opts.sub, "subscription", "", "仅测试指定订阅名，默认测试全部启用订阅")
 		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出只读契约检测结果")
 	case "sub status":
 		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出各订阅推送与指纹状态")
 	case "sub sync":
-		fs.StringVar(&opts.sub, "sub", "", "仅同步指定订阅名")
+		fs.StringVar(&opts.sub, "subscription", "", "仅同步指定订阅名")
 		fs.BoolVar(&opts.apply, "apply", false, "执行无损推送，默认仅预览")
 		fs.BoolVar(&opts.force, "force", false, "忽略 sub_revision 相同跳过优化，强制推送")
 		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出结果")
@@ -221,9 +221,12 @@ func runMeshCommand(args []string, rt meshRuntime) error {
 	if rt.stdin == nil {
 		rt.stdin = os.Stdin
 	}
-	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+	if len(args) == 0 || args[0] == "--help" || args[0] == "help" {
 		_, err := fmt.Fprintln(rt.stdout, meshHelp)
 		return err
+	}
+	if isSingleDashOption(args[0]) {
+		return rejectShortOption(args[0])
 	}
 
 	// Resolve 1-level or 2-level mesh subcommand.
@@ -233,9 +236,12 @@ func runMeshCommand(args []string, rt meshRuntime) error {
 	subAction := args[0]
 	flagArgs := args[1:]
 	if twoLevelParents[args[0]] {
-		if len(args) < 2 || args[1] == "-h" || args[1] == "--help" {
+		if len(args) < 2 || args[1] == "--help" {
 			_, err := fmt.Fprintln(rt.stdout, meshHelp)
 			return err
+		}
+		if isSingleDashOption(args[1]) {
+			return rejectShortOption(args[1])
 		}
 		subAction = args[0] + " " + args[1]
 		flagArgs = args[2:]
@@ -251,7 +257,7 @@ func runMeshCommand(args []string, rt meshRuntime) error {
 		opts.node = flagArgs[0]
 		flagArgs = flagArgs[1:]
 	}
-	if err := fs.Parse(flagArgs); err != nil {
+	if err := parseLongFlags(fs, flagArgs); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
@@ -260,7 +266,7 @@ func runMeshCommand(args []string, rt meshRuntime) error {
 	if (subAction == "node describe" || subAction == "node kick" || subAction == "kick") && opts.node == "" && fs.NArg() == 1 {
 		opts.node = fs.Arg(0)
 	} else if fs.NArg() != 0 {
-		return errors.New("参数无效，请使用子命令 -h 查看说明")
+		return errors.New("参数无效，请使用子命令 --help 查看说明")
 	}
 
 	// `mesh spec init-template` works anywhere without root/RHEL.
@@ -656,7 +662,7 @@ func (rt meshRuntime) cmdInit(opts meshCLIOptions) error {
 		_, err = rt.stdout.Write(asJSON(outObj))
 		return err
 	}
-	_, err = fmt.Fprintf(rt.stdout, "集群控制面已初始化 · ClusterID %s · 节点 %s (角色 %s)\n控制机公网入口 %s:%d/TCP → 本地回环 127.0.0.1:%d (Control-over-REALITY · 零新增公网端口)\n下一步: 使用 xrayctl mesh apply -f cluster.yaml 编排订阅，或 xrayctl mesh token create --print-join-command 纳管其余节点。\n",
+	_, err = fmt.Fprintf(rt.stdout, "集群控制面已初始化 · ClusterID %s · 节点 %s (角色 %s)\n控制机公网入口 %s:%d/TCP → 本地回环 127.0.0.1:%d (Control-over-REALITY · 零新增公网端口)\n下一步: 使用 xrayctl mesh apply --file cluster.yaml 编排订阅，或 xrayctl mesh token create --print-join-command 纳管其余节点。\n",
 		ca.ClusterID, nodeName, role, controlHost, updated.Port, ctrlPort)
 	return err
 }
@@ -1169,7 +1175,7 @@ func (rt meshRuntime) cmdApply(opts meshCLIOptions) error {
 		return err
 	}
 	if opts.file == "" {
-		return errors.New("请用 -f 指定 ClusterSpec YAML 文件路径")
+		return errors.New("请用 --file 指定 ClusterSpec YAML 文件路径")
 	}
 	specData, err := mesh.ReadFileSafe(opts.file, mesh.MaxClusterYAMLSize)
 	if err != nil {
@@ -2018,7 +2024,7 @@ func (rt meshRuntime) cmdSubTest(opts meshCLIOptions) error {
 	}
 	spec, err := mesh.LoadClusterSpecFile(filepath.Join(rt.meshDir(), "cluster.yaml"))
 	if err != nil {
-		return errors.New("请先使用 xrayctl mesh apply -f cluster.yaml 声明订阅列表")
+		return errors.New("请先使用 xrayctl mesh apply --file cluster.yaml 声明订阅列表")
 	}
 	client := rt.subClient
 	if client == nil {
@@ -2117,7 +2123,7 @@ func (rt meshRuntime) cmdSubStatus(opts meshCLIOptions) error {
 		return err
 	}
 	if len(rows) == 0 {
-		_, err = fmt.Fprintln(rt.stdout, "暂无订阅聚合记录，请先运行 xrayctl mesh apply -f cluster.yaml")
+		_, err = fmt.Fprintln(rt.stdout, "暂无订阅聚合记录，请先运行 xrayctl mesh apply --file cluster.yaml")
 		return err
 	}
 	for _, r := range rows {

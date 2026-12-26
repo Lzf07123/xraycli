@@ -8,7 +8,7 @@ Go 模块使用 Go 1.22 及以上版本，除用于严格解析集群声明式 Y
 
 ```bash
 go run . help
-go run . up -h
+go run . up --help
 go test ./...
 go vet ./...
 ```

@@ -181,10 +181,10 @@ subscriptions:
 	}
 
 	// Single-node apply (only HK01 present): direct-nodes converges and pushes to Sub-Store!
-	if out, err := runMeshCapture(t, cpRT, "", "apply", "-f", clusterYAMLFile, "--dry-run"); err != nil || !strings.Contains(out, "HK01") {
+	if out, err := runMeshCapture(t, cpRT, "", "apply", "--file", clusterYAMLFile, "--dry-run"); err != nil || !strings.Contains(out, "HK01") {
 		t.Fatalf("mesh apply --dry-run failed: %v\n%s", err, out)
 	}
-	if out, err := runMeshCapture(t, cpRT, "", "apply", "-f", clusterYAMLFile); err != nil {
+	if out, err := runMeshCapture(t, cpRT, "", "apply", "--file", clusterYAMLFile); err != nil {
 		t.Fatalf("single-node mesh apply failed: %v\n%s", err, out)
 	}
 	subMu.Lock()
@@ -311,7 +311,7 @@ subscriptions:
 		}
 	}()
 
-	applyWaitOut, err := runMeshCapture(t, cpRT, "", "apply", "-f", clusterYAMLFile, "--wait", "--timeout", "10s", "--json")
+	applyWaitOut, err := runMeshCapture(t, cpRT, "", "apply", "--file", clusterYAMLFile, "--wait", "--timeout", "10s", "--json")
 	if err != nil {
 		t.Fatalf("mesh apply --wait failed: %v\n%s", err, applyWaitOut)
 	}
@@ -534,7 +534,7 @@ func TestMeshCompletion3LevelAndDynamic(t *testing.T) {
 	if got := itemValues(items); !slices.Equal(got, []string{"HK01"}) {
 		t.Fatalf("dynamic mesh-node completion got %v", got)
 	}
-	items, _ = completeWithEnv([]string{"--", "export", "--cluster", "--sub", ""}, env)
+	items, _ = completeWithEnv([]string{"--", "export", "--cluster", "--subscription", ""}, env)
 	if got := itemValues(items); !slices.Contains(got, "daily-main") || !slices.Contains(got, "emergency-hy2") {
 		t.Fatalf("dynamic mesh-sub completion got %v", got)
 	}

@@ -5,8 +5,8 @@ package mesh
 const ClusterExampleYAML = `# ==============================================================================
 # xrayctl 集群声明式部署配置示例 (cluster.example.yaml)
 # 用法:
-#   sudo xrayctl mesh apply -f ./cluster.yaml --dry-run        # 预览全网变更与各订阅切片
-#   sudo xrayctl mesh apply -f ./cluster.yaml --wait           # 生效并等待全网收敛
+#   sudo xrayctl mesh apply --file ./cluster.yaml --dry-run        # 预览全网变更与各订阅切片
+#   sudo xrayctl mesh apply --file ./cluster.yaml --wait           # 生效并等待全网收敛
 #
 # 约定:
 #   - [必填] 不可省略；[可选] 省略时使用注释中标明的默认值。

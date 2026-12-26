@@ -49,6 +49,9 @@ func TestCompletionSpecMatchesFlagSets(t *testing.T) {
 			}
 		}
 		for name := range actual {
+			if len(name) < 2 {
+				t.Fatalf("%s: flag --%s must be a multi-character long option name", action, name)
+			}
 			if _, ok := declared[name]; !ok {
 				t.Fatalf("%s: flag --%s exists in FlagSet but is missing from completion spec", action, name)
 			}
@@ -182,8 +185,11 @@ func TestRunCompletion(t *testing.T) {
 		}
 	}
 
-	if err := Run([]string{"completion", "-h"}, nil); err != nil {
-		t.Fatalf("Run(completion -h) should work without root/RHEL: %v", err)
+	if err := Run([]string{"completion", "--help"}, nil); err != nil {
+		t.Fatalf("Run(completion --help) should work without root/RHEL: %v", err)
+	}
+	if err := Run([]string{"completion", "-h"}, nil); err == nil {
+		t.Fatalf("Run(completion -h) must be rejected in strict long-option mode")
 	}
 }
 
@@ -259,13 +265,20 @@ func TestCompleteStaticParsingAndExclusions(t *testing.T) {
 		t.Fatalf("unknown command got %v dir=%d", items, dir)
 	}
 
-	// Mutual exclusions and single-dash normalization on up.
-	items, _ = completeWithEnv([]string{"--", "up", "-port", "54433", "--no-hy2", "--dry-run", "--tag", "香港", "--"}, env)
+	// Mutual exclusions on up with strict double-hyphen long options.
+	items, _ = completeWithEnv([]string{"--", "up", "--port", "54433", "--no-hy2", "--dry-run", "--tag", "香港", "--"}, env)
 	vals = itemValues(items)
-	for _, forbidden := range []string{"--port", "--port-range", "--rotate-port", "--no-hy2", "--hy2", "--hy2-port", "--hy2-cert", "--rotate-hy2-password", "--dry-run", "--show-uri"} {
+	for _, forbidden := range []string{"--port", "--port-range", "--rotate-port", "--no-hy2", "--hy2", "--hy2-port", "--hy2-certificate", "--rotate-hy2-certificate", "--rotate-hy2-password", "--dry-run", "--show-uri"} {
 		if slices.Contains(vals, forbidden) {
 			t.Fatalf("flag %s should have been excluded, got %v", forbidden, vals)
 		}
+	}
+	// Single-hyphen option prefix is rejected; bare "-" completes to "--" long options.
+	if items, _ := completeWithEnv([]string{"--", "up", "-p"}, env); len(items) != 0 {
+		t.Fatalf("single-hyphen prefix -p should yield no completions, got %v", itemValues(items))
+	}
+	if items, _ := completeWithEnv([]string{"--", "up", "-"}, env); !slices.Contains(itemValues(items), "--port") {
+		t.Fatalf("bare - should complete to --port, got %v", itemValues(items))
 	}
 	// Repeatable --tag remains available.
 	if !slices.Contains(vals, "--tag") {
@@ -321,9 +334,9 @@ func TestCompleteStaticParsingAndExclusions(t *testing.T) {
 	if len(items) != 0 || dir != compDirDefault {
 		t.Fatalf("--sni-file expected default file completion, got %v dir=%d", items, dir)
 	}
-	items, dir = completeWithEnv([]string{"--", "up", "--sni-dir", ""}, env)
+	items, dir = completeWithEnv([]string{"--", "up", "--sni-directory", ""}, env)
 	if len(items) != 0 || dir != compDirFilterDirs {
-		t.Fatalf("--sni-dir expected FilterDirs, got %v dir=%d", items, dir)
+		t.Fatalf("--sni-directory expected FilterDirs, got %v dir=%d", items, dir)
 	}
 	items, dir = completeWithEnv([]string{"--", "up", "--archive", ""}, env)
 	if got := itemValues(items); !slices.Equal(got, []string{"zip"}) || dir != compDirFilterFileExt {
@@ -343,9 +356,9 @@ func TestCompleteStaticParsingAndExclusions(t *testing.T) {
 		t.Fatal(err)
 	}
 	prefix := tmp + string(filepath.Separator)
-	items, dir = completeWithEnv([]string{"--", "up", "--sni-dir=" + prefix}, env)
-	if got := itemValues(items); !slices.Equal(got, []string{"--sni-dir=" + subDir + string(filepath.Separator)}) || dir&compDirNoSpace == 0 {
-		t.Fatalf("--sni-dir=path got %v dir=%d", got, dir)
+	items, dir = completeWithEnv([]string{"--", "up", "--sni-directory=" + prefix}, env)
+	if got := itemValues(items); !slices.Equal(got, []string{"--sni-directory=" + subDir + string(filepath.Separator)}) || dir&compDirNoSpace == 0 {
+		t.Fatalf("--sni-directory=path got %v dir=%d", got, dir)
 	}
 	items, _ = completeWithEnv([]string{"--", "up", "--archive=" + prefix}, env)
 	gotArchive := itemValues(items)
@@ -622,7 +635,7 @@ case "$*" in
   "unknown ")
     printf ':4\n'
     ;;
-  "up --sni-dir "*)
+  "up --sni-directory "*)
     printf ':16\n'
     ;;
   "up --archive "*)
@@ -683,7 +696,7 @@ __start_xrayctl
 printf 'CASE4:%d\n' "${#COMPREPLY[@]}"
 
 # Case 5: FilterDirs must only suggest directories.
-COMP_WORDS=("` + fakeBin + `" up --sni-dir "")
+COMP_WORDS=("` + fakeBin + `" up --sni-directory "")
 COMP_CWORD=3
 __start_xrayctl
 printf 'CASE5:%s\n' "${COMPREPLY[*]}"
@@ -721,14 +734,14 @@ printf 'CASE6:%s\n' "${COMPREPLY[*]}"
 }
 
 func TestCompletionEdgeCases(t *testing.T) {
-	// --target and --sni-dir must mutually exclude each other.
+	// --target and --sni-directory must mutually exclude each other.
 	items, _ := completeWithEnv([]string{"--", "up", "--target", "one.test", "--"}, completionEnv{})
-	if slices.Contains(itemValues(items), "--sni-dir") {
-		t.Fatalf("--target should exclude --sni-dir, got %v", itemValues(items))
+	if slices.Contains(itemValues(items), "--sni-directory") {
+		t.Fatalf("--target should exclude --sni-directory, got %v", itemValues(items))
 	}
-	items, _ = completeWithEnv([]string{"--", "up", "--sni-dir", "/etc/xrayctl/sni.d", "--"}, completionEnv{})
+	items, _ = completeWithEnv([]string{"--", "up", "--sni-directory", "/etc/xrayctl/sni.d", "--"}, completionEnv{})
 	if slices.Contains(itemValues(items), "--target") {
-		t.Fatalf("--sni-dir should exclude --target, got %v", itemValues(items))
+		t.Fatalf("--sni-directory should exclude --target, got %v", itemValues(items))
 	}
 
 	// completeLocalPaths should expand ~/ when completing --flag=~/...
@@ -810,5 +823,71 @@ func TestCompletionEdgeCases(t *testing.T) {
 		if !slices.Contains(gotFlags, want) {
 			t.Fatalf("prune completion missing %s: got %v", want, gotFlags)
 		}
+	}
+}
+
+func TestStrictLongOptionsAndUsageFormatting(t *testing.T) {
+	// Single-hyphen options and legacy abbreviations must be rejected everywhere.
+	for _, args := range [][]string{
+		{"-h"},
+		{"-version"},
+		{"up", "-h"},
+		{"up", "-help"},
+		{"up", "-dry-run"},
+		{"up", "--sni-dir", "/tmp"},
+		{"up", "--hy2-cert", "/tmp/c.pem"},
+		{"up", "--rotate-hy2-cert"},
+		{"export", "--out", "/tmp/out.txt"},
+		{"export", "--cluster", "--sub", "main"},
+		{"list", "--cluster", "--sub", "main"},
+		{"status", "-json=false"},
+		{"upstream", "-h"},
+		{"tag", "-h"},
+		{"sni", "-h"},
+		{"sni", "list", "--sni-dir", "/tmp"},
+		{"completion", "-h"},
+		{"mesh", "-h"},
+		{"mesh", "token", "-h"},
+		{"mesh", "apply", "-f", "cluster.yaml"},
+		{"mesh", "spec", "init-template", "--out", "/tmp/cluster.yaml"},
+		{"mesh", "sub", "test", "--sub", "main"},
+	} {
+		if err := Run(args, nil); err == nil {
+			t.Fatalf("expected error for non-long/legacy option args %v, got nil", args)
+		}
+	}
+
+	// Long --help must succeed and emit double-hyphen flags only.
+	var buf bytes.Buffer
+	var mOpts meshCLIOptions
+	fs, ok := buildMeshFlagSet("apply", &mOpts)
+	if !ok {
+		t.Fatal("buildMeshFlagSet(apply) failed")
+	}
+	fs.SetOutput(&buf)
+	if err := parseLongFlags(fs, []string{"--help"}); !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("expected flag.ErrHelp, got %v", err)
+	}
+	usageOut := buf.String()
+	for _, want := range []string{"--file", "--dry-run", "--wait", "--timeout", "--json"} {
+		if !strings.Contains(usageOut, "  "+want) {
+			t.Fatalf("mesh apply usage missing %s:\n%s", want, usageOut)
+		}
+	}
+	if strings.Contains(usageOut, "\n  -f ") || strings.Contains(usageOut, "\n  -dry-run") {
+		t.Fatalf("usage must not emit single-hyphen flags:\n%s", usageOut)
+	}
+
+	// Flag values starting with a single hyphen must still be accepted as values.
+	var cOpts cliOptions
+	tagFS, ok := buildCommandFlagSet("tag add", &cOpts)
+	if !ok {
+		t.Fatal("buildCommandFlagSet(tag add) failed")
+	}
+	if err := parseLongFlags(tagFS, []string{"--tag", "-edge", "--dry-run"}); err != nil {
+		t.Fatalf("flag value starting with hyphen should be accepted: %v", err)
+	}
+	if !slices.Equal(cOpts.req.tags, []string{"-edge"}) || !cOpts.req.dry {
+		t.Fatalf("unexpected parsed tag add options: tags=%v dry=%v", cOpts.req.tags, cOpts.req.dry)
 	}
 }

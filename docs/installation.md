@@ -74,7 +74,7 @@ sudo /usr/local/bin/xrayctl plan --auto-sni --host 203.0.113.10 --sni-file domai
 sudo /usr/local/bin/xrayctl up --auto-sni --host 203.0.113.10 --sni-file domains.txt
 ```
 
-也可以把授权清单和公开站点证书放在 `/etc/xrayctl/sni.d/`，省去 `--sni-file`，或用 `--sni-dir` 指定另一个目录。仅放入你有权使用的资产。程序只读取该目录第一层的普通 `.txt` 和 `.crt` 文件，从 PEM 文件首张站点证书提取明确的 DNS 名称，忽略通配符。请勿放入私钥。合并去重后最多 32 个域名。用 `xrayctl sni list` 可离线查看候选。
+也可以把授权清单和公开站点证书放在 `/etc/xrayctl/sni.d/`，省去 `--sni-file`，或用 `--sni-directory` 指定另一个目录。仅放入你有权使用的资产。程序只读取该目录第一层的普通 `.txt` 和 `.crt` 文件，从 PEM 文件首张站点证书提取明确的 DNS 名称，忽略通配符。请勿放入私钥。合并去重后最多 32 个域名。用 `xrayctl sni list` 可离线查看候选。
 
 自动模式最多并行检测 4 个站点，共用 30 秒预算。每个站点按解析顺序轮流使用 IPv4 地址，独立握手 3 次，每次最多 5 秒。只有 TLS 1.3、证书和 HTTP/2 全部通过 3 次的站点才可入选，优先选择平均连接耗时最短的站点。预览和执行会分别测量，结果可能不同。
 

@@ -92,7 +92,7 @@ func TestSNIInventory(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
-	if err := runSNI([]string{"list", "--sni-dir", dir}, &out); err != nil || out.String() != "one.test\ntwo.test\nthree.test\n" {
+	if err := runSNI([]string{"list", "--sni-directory", dir}, &out); err != nil || out.String() != "one.test\ntwo.test\nthree.test\n" {
 		t.Fatal("inventory", out.String(), err)
 	}
 	if err := os.Symlink(file, filepath.Join(dir, "c.txt")); err != nil {
@@ -103,8 +103,8 @@ func TestSNIInventory(t *testing.T) {
 	}
 	for _, args := range [][]string{
 		{"up", "--auto-sni", "--target", "one.test"},
-		{"plan", "--sni-dir", dir},
-		{"sni", "list", "--sni-file", file, "--sni-dir", dir},
+		{"plan", "--sni-directory", dir},
+		{"sni", "list", "--sni-file", file, "--sni-directory", dir},
 	} {
 		if err := Run(args, nil); err == nil {
 			t.Fatal("accepted conflicting flags", args)

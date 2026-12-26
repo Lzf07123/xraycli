@@ -56,7 +56,7 @@ func choose(o options, old selection, activePort int, pick func([]string, string
 	var err error
 	if o.path == "" || (o.target != "" && o.pool != "") || (o.port != 0 && o.ports != "") || o.port < 0 || o.port > 65535 ||
 		(o.rotatePort && o.port != 0) || (o.rotateSNI && o.target != "") {
-		return selection{}, errors.New("参数无效或冲突，参见子命令 -h")
+		return selection{}, errors.New("参数无效或冲突，参见子命令 --help")
 	}
 	if old.Schema == "" && (o.rotateSNI || o.rotatePort) {
 		return selection{}, errors.New("首次选择无需指定轮换选项")

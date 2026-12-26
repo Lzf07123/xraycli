@@ -77,10 +77,10 @@ sudo /usr/local/bin/xrayctl status --json=false
 /usr/local/bin/xrayctl mesh init --role entry
 
 # 2. 导出配置模板，导入 0600 私有 Sub-Store 凭据，预览并应用 cluster.yaml
-/usr/local/bin/xrayctl mesh spec init-template --out /etc/xrayctl/cluster.yaml
+/usr/local/bin/xrayctl mesh spec init-template --output /etc/xrayctl/cluster.yaml
 /usr/local/bin/xrayctl mesh sub set --file /root/substore.secret.yaml
-/usr/local/bin/xrayctl mesh apply -f /etc/xrayctl/cluster.yaml --dry-run
-/usr/local/bin/xrayctl mesh apply -f /etc/xrayctl/cluster.yaml --wait
+/usr/local/bin/xrayctl mesh apply --file /etc/xrayctl/cluster.yaml --dry-run
+/usr/local/bin/xrayctl mesh apply --file /etc/xrayctl/cluster.yaml --wait
 /usr/local/bin/xrayctl mesh sub test
 
 # 3. 签发短期复制即用加入口令（默认 root 环境免 sudo；--role auto 按 cluster.yaml roleByRegion 自动赋角色）

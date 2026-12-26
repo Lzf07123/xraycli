@@ -63,7 +63,7 @@ func (r request) validateHy2() error {
 		}
 	}
 	if (r.hy2Cert == "") != (r.hy2Key == "") || r.hy2Cert != "" && r.rotateHy2Cert || r.hy2SNI != "" && r.hy2Cert == "" {
-		return errors.New("--hy2-cert 和 --hy2-key 须成对提供，可指定 --hy2-sni，与 --rotate-hy2-cert 互斥")
+		return errors.New("--hy2-certificate 和 --hy2-key 须成对提供，可指定 --hy2-sni，与 --rotate-hy2-certificate 互斥")
 	}
 	return nil
 }
@@ -225,7 +225,7 @@ func (n node) hy2HostMismatchWarning() string {
 	if n.Hy2 == nil || n.Hy2.Pin == "" || n.Hy2.SNI == "" || n.Hy2.SNI == n.Host {
 		return ""
 	}
-	return fmt.Sprintf("Hy2 自签证书仍绑定旧地址 %s，若需随新地址更新请配合 --rotate-hy2-cert", n.Hy2.SNI)
+	return fmt.Sprintf("Hy2 自签证书仍绑定旧地址 %s，若需随新地址更新请配合 --rotate-hy2-certificate", n.Hy2.SNI)
 }
 
 func parseHy2(u *url.URL, host string, port int) (upstream, error) {

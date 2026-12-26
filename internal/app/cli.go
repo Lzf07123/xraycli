@@ -42,7 +42,7 @@ const help = "xrayctl " + cliVersion + " · RHEL 系 VLESS + REALITY + Vision �
 	"  upstream list | add | update | remove | clear | detach | policy | sync  管理静态与集群托管上游\n" +
 	"  upstream prune [--apply]                      预览或一键清理连续两次转发失败的上游\n" +
 	"  mesh init | token | join | leave | apply | rollout | nodes | node | sub | events | status  集群组网与声明式编排\n" +
-	"  tag list | add | remove | set                 管理入口标签，用 tag -h 查看参数\n" +
+	"  tag list | add | remove | set                 管理入口标签，用 tag --help 查看参数\n" +
 	"  history [--json]                              列出本节点保留的完整修订，标出当前和上一修订\n" +
 	"  diff [--from 编号] [--to 编号] [--json]       比较本节点修订，默认从上一修订到当前修订\n" +
 	"  doctor [--cluster] [--json]                   一次检查修订、服务、监听、防火墙、SNI、线路或全网集群收敛\n" +
@@ -51,7 +51,7 @@ const help = "xrayctl " + cliVersion + " · RHEL 系 VLESS + REALITY + Vision �
 	"  plan [--json]                                 预览配置、服务与规则变更\n" +
 	"  up --upgrade-core                             迁移到内置核心版本\n" +
 	"  status [--json=false]                          检查服务、活动区域与防火墙规则\n" +
-	"  export [--cluster --sub 订阅名] [--protocol vless|hy2] [--direct | --upstream 名称]  导出本机或集群订阅线路\n" +
+	"  export [--cluster --subscription 订阅名] [--protocol vless|hy2] [--direct | --upstream 名称]  导出本机或集群订阅线路\n" +
 	"  export --format universal-script              输出 Sub-Store 脚本，配合 universal 单行节点按客户端适配\n" +
 	"  rollback [--revision 修订号] [--dry-run]       回到指定修订，省略时切换到上一修订\n" +
 	"  recover [--apply]                              预览或恢复中断的变更\n" +
@@ -60,7 +60,7 @@ const help = "xrayctl " + cliVersion + " · RHEL 系 VLESS + REALITY + Vision �
 	"  select                                         仅选参并放行端口，部署前使用\n" +
 	"  completion bash | zsh | fish                   输出自动补齐脚本（RPM 安装已自动配置）\n" +
 	"  version [--json]                               显示 xrayctl 版本与内置 Xray-core 版本\n" +
-	"每个命令可加 -h 查看参数。首次部署可用 --target 域名替代 --sni-file。"
+	"每个命令可加 --help 查看参数。首次部署可用 --target 域名替代 --sni-file。"
 
 func (r *request) setTag(tag string) error {
 	if !utf8.ValidString(tag) || strings.IndexFunc(tag, unicode.IsControl) >= 0 || strings.ContainsAny(tag, "\u2028\u2029") {
@@ -161,7 +161,7 @@ type cliOptions struct {
 }
 
 func buildCommandFlagSet(action string, opts *cliOptions) (*flag.FlagSet, bool) {
-	fs := flag.NewFlagSet(action, flag.ContinueOnError)
+	fs := newLongFlagSet(action)
 	r := &opts.req
 	r.path = defaultState
 	switch action {
@@ -188,10 +188,10 @@ func buildCommandFlagSet(action string, opts *cliOptions) (*flag.FlagSet, bool) 
 				r.hy2Port = value
 				return nil
 			})
-			fs.StringVar(&r.hy2Cert, "hy2-cert", "", "受信任 CA 签发的 PEM 证书链，默认使用自签证书并固定指纹")
+			fs.StringVar(&r.hy2Cert, "hy2-certificate", "", "受信任 CA 签发的 PEM 证书链，默认使用自签证书并固定指纹")
 			fs.StringVar(&r.hy2Key, "hy2-key", "", "与证书配套的私有 PEM 密钥文件")
 			fs.StringVar(&r.hy2SNI, "hy2-sni", "", "CA 证书对应名称，默认同 --host")
-			fs.BoolVar(&r.rotateHy2Cert, "rotate-hy2-cert", false, "重新生成自签证书，所有 Hy2 入口链接及引用方须更新指纹")
+			fs.BoolVar(&r.rotateHy2Cert, "rotate-hy2-certificate", false, "重新生成自签证书，所有 Hy2 入口链接及引用方须更新指纹")
 			fs.StringVar(&r.rotateHy2Password, "rotate-hy2-password", "", "仅更换指定上游或 @direct 的 Hy2 入口密码")
 			fs.BoolVar(&r.force, "force", false, "允许覆盖与当前修订不一致的托管 server.json，覆盖时会重启服务")
 			fs.StringVar(&r.host, "host", "", "客户端使用的服务器 IPv4 或域名，省略时自动探测外部公网 IPv4")
@@ -199,14 +199,14 @@ func buildCommandFlagSet(action string, opts *cliOptions) (*flag.FlagSet, bool) 
 			fs.BoolVar(&r.allowDirect, "allow-direct", false, "中转时同时提供本机直出链接，省略时保留原设置")
 			fs.BoolVar(&r.noDirect, "no-direct", false, "停用本机直出，至少保留一个上游")
 			fs.BoolVar(&r.autoSNI, "auto-sni", false, "从授权资产优选 SNI，正式部署时验证本机 REALITY 连接")
-			fs.StringVar(&r.sniDir, "sni-dir", "", "--auto-sni 的授权资产目录，默认 "+defaultSNIDir)
+			fs.StringVar(&r.sniDir, "sni-directory", "", "--auto-sni 的授权资产目录，默认 "+defaultSNIDir)
 		}
 	case "list", "upstream list", "tag list", "history":
 		opts.query = true
 		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 列出配置，不输出凭据")
 		if action == "list" {
 			fs.BoolVar(&opts.cluster, "cluster", false, "在控制机上按订阅列出全网集群线路，不输出凭据")
-			fs.StringVar(&opts.sub, "sub", "", "配合 --cluster 仅列出指定订阅")
+			fs.StringVar(&opts.sub, "subscription", "", "配合 --cluster 仅列出指定订阅")
 			fs.StringVar(&opts.nodeFilter, "node", "", "配合 --cluster 仅列出指定集群节点")
 			fs.StringVar(&opts.roleFilter, "role", "", "配合 --cluster 按入口角色过滤")
 		}
@@ -278,7 +278,7 @@ func buildCommandFlagSet(action string, opts *cliOptions) (*flag.FlagSet, bool) 
 		}
 	case "export":
 		fs.BoolVar(&opts.cluster, "cluster", false, "在控制机上导出集群订阅有效线路")
-		fs.StringVar(&opts.sub, "sub", "", "配合 --cluster 导出指定 Sub-Store 订阅切片")
+		fs.StringVar(&opts.sub, "subscription", "", "配合 --cluster 导出指定 Sub-Store 订阅切片")
 		fs.StringVar(&opts.protocol, "protocol", vless, "客户端入口协议 vless 或 hy2，默认不导出 Hy2 上游")
 		fs.BoolVar(&opts.direct, "direct", false, "仅导出本机直出线路，与 --upstream 互斥")
 		fs.Func("upstream", "按名称导出单条中转线路", func(name string) error {
@@ -289,7 +289,7 @@ func buildCommandFlagSet(action string, opts *cliOptions) (*flag.FlagSet, bool) 
 			return nil
 		})
 		fs.StringVar(&opts.format, "format", "uri", "uri 或 stash（带握手提示的链接）、shadowrocket（原始链接）、substore（共用 JSON 源）、substore-jsonl（每条线路两行）、universal（Sub-Store 每条线路一行）、universal-script（配套脚本，仅需配置一次）、json（Xray 客户端）")
-		fs.StringVar(&opts.out, "out", "", "保存至新文件，默认输出至终端")
+		fs.StringVar(&opts.out, "output", "", "保存至新文件，默认输出至终端")
 	case "version":
 		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出 CLI 与内置核心版本")
 	default:
@@ -314,12 +314,15 @@ func buildCommandFlagSet(action string, opts *cliOptions) (*flag.FlagSet, bool) 
 
 // Run handles a single command using the core source selected at build time.
 func Run(args []string, source core.Source) error {
-	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+	if len(args) == 0 || args[0] == "help" || args[0] == "--help" {
 		fmt.Println(help)
 		return nil
 	}
 	action := args[0]
-	if action == "--version" || action == "-version" {
+	if isSingleDashOption(action) {
+		return rejectShortOption(action)
+	}
+	if action == "--version" {
 		return writeVersion(os.Stdout, false)
 	}
 	if action == "completion" {
@@ -348,7 +351,7 @@ func Run(args []string, source core.Source) error {
 		return runMeshCommand(args[1:], defaultMeshRuntime(d, defaultState))
 	}
 	if action == "upstream" || action == "tag" {
-		if len(args) == 1 || args[1] == "-h" || args[1] == "--help" {
+		if len(args) == 1 || args[1] == "--help" {
 			if action == "upstream" {
 				fmt.Println("xrayctl upstream list [--json]\n  upstream add --name 名称 --file 文件 [--allow-direct]\n  upstream update --name 名称 --file 文件\n  upstream remove --name 名称\n  upstream detach --name 名称\n  upstream clear [--include-managed]\n  upstream policy show | set ...\n  upstream sync [--apply] [--json]")
 				fmt.Println("  upstream prune [--apply]  清理连续两次转发失败的上游，默认仅预览，保留直出和至少一条上游")
@@ -360,6 +363,9 @@ func Run(args []string, source core.Source) error {
 			}
 			fmt.Println("增删改命令添加 --dry-run 可预览变更，预览支持 --json")
 			return nil
+		}
+		if isSingleDashOption(args[1]) {
+			return rejectShortOption(args[1])
 		}
 		if action == "upstream" && args[1] == "policy" {
 			if err := checkPlatform(); err != nil {
@@ -375,7 +381,7 @@ func Run(args []string, source core.Source) error {
 	if !ok {
 		return errors.New(help)
 	}
-	if e := fs.Parse(args[1:]); e != nil {
+	if e := parseLongFlags(fs, args[1:]); e != nil {
 		if errors.Is(e, flag.ErrHelp) {
 			return nil
 		}
@@ -385,7 +391,7 @@ func Run(args []string, source core.Source) error {
 	show, nonInteractive, jsonOutput, apply, all, removeCore, direct, query := opts.show, opts.nonInteractive, opts.jsonOutput, opts.apply, opts.all, opts.removeCore, opts.direct, opts.query
 	format, out, route, from, to, protocol := opts.format, opts.out, opts.route, opts.from, opts.to, opts.protocol
 	if fs.NArg() != 0 || r.path == "" {
-		return errors.New("参数无效，请使用子命令 -h 查看说明")
+		return errors.New("参数无效，请使用子命令 --help 查看说明")
 	}
 	if action == "version" {
 		return writeVersion(os.Stdout, jsonOutput)
@@ -409,13 +415,13 @@ func Run(args []string, source core.Source) error {
 		route = directRoute
 	}
 	if action == "export" && opts.cluster && (direct || route != "") {
-		return errors.New("export --cluster 与 --direct / --upstream 互斥，请使用 --sub 指定订阅")
+		return errors.New("export --cluster 与 --direct / --upstream 互斥，请使用 --subscription 指定订阅")
 	}
 	if action == "export" && !opts.cluster && opts.sub != "" {
-		return errors.New("--sub 需配合 --cluster 使用")
+		return errors.New("--subscription 需配合 --cluster 使用")
 	}
 	if action == "list" && !opts.cluster && (opts.sub != "" || opts.nodeFilter != "" || opts.roleFilter != "") {
-		return errors.New("--sub、--node、--role 需配合 --cluster 使用")
+		return errors.New("--subscription、--node、--role 需配合 --cluster 使用")
 	}
 	if action == "export" && strings.EqualFold(format, "universal-script") {
 		if route != "" || protocol == hy2 {
@@ -427,7 +433,7 @@ func Run(args []string, source core.Source) error {
 		return errors.New("--auto-sni 与 --target 互斥")
 	}
 	if r.sniDir != "" && (!r.autoSNI || r.pool != "") {
-		return errors.New("--sni-dir 需配合 --auto-sni 使用，且与 --sni-file 互斥")
+		return errors.New("--sni-directory 需配合 --auto-sni 使用，且与 --sni-file 互斥")
 	}
 	if action == "plan" || (!apply && (action == "prune" || action == "upstream prune" || action == "upstream sync" || action == "recover" || action == "uninstall")) {
 		r.dry = true
@@ -438,7 +444,7 @@ func Run(args []string, source core.Source) error {
 	if show {
 		info, e := os.Stdout.Stat()
 		if e != nil || info.Mode()&os.ModeCharDevice == 0 || r.dry {
-			return errors.New("--show-uri 仅限正式部署的交互终端，自动化请使用 export --out")
+			return errors.New("--show-uri 仅限正式部署的交互终端，自动化请使用 export --output")
 		}
 	}
 	diagnostic := action == "doctor" || action == "verify"
