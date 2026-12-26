@@ -432,6 +432,52 @@ func LoadSubPushMetaMap(meshDir string) (map[string]SubPushMeta, error) {
 	return m, nil
 }
 
+// LoadCurrentSubPushMeta checks the destination at read time. Never persist
+// this view: only a verified push may update the historical target.
+func LoadCurrentSubPushMeta(dir string, compiled CompiledCluster) (map[string]SubPushMeta, error) {
+	meta, err := LoadSubPushMetaMap(dir)
+	if err != nil || len(meta) == 0 {
+		return meta, err
+	}
+	var creds SubStoreCredentials
+	loaded := false
+	for name, m := range meta {
+		if m.State != SubStateVerified {
+			continue
+		}
+		sub, ok := compiled.Subscriptions[name]
+		if !ok || !sub.Spec.IsEnabled() {
+			m.State = SubStateDisabled
+			meta[name] = m
+			continue
+		}
+		if !loaded {
+			path, _ := SubStoreCredentialsPath(dir, compiled.SubStore)
+			raw, readErr := ReadPrivateFileSafe(path, MaxClusterYAMLSize)
+			if readErr == nil {
+				// Only compute an opaque fingerprint here, never issue a request.
+				creds, readErr = ParseSubStoreCredentials(raw)
+			}
+			if readErr != nil {
+				creds = SubStoreCredentials{}
+			}
+			loaded = true
+		}
+		backend, found := creds.Backends[sub.Spec.Backend]
+		if !found {
+			m.State, m.TargetID = SubStateFailed, ""
+			m.LastError = "无法确认当前 Sub-Store 后端，请检查凭据文件和订阅配置"
+		} else {
+			target := ComputeSubTargetID(sub.Spec.Backend, sub.Spec.TargetKind, name, backend)
+			if m.TargetID != target || m.LastPushedTargetID != target {
+				m.State, m.TargetID = SubStatePending, target
+			}
+		}
+		meta[name] = m
+	}
+	return meta, nil
+}
+
 func SaveSubPushMetaMap(meshDir string, m map[string]SubPushMeta) error {
 	subDir := filepath.Join(meshDir, "subscriptions")
 	if err := os.MkdirAll(subDir, 0700); err != nil {

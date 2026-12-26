@@ -23,6 +23,7 @@
 substore.secret.yaml
 substore.secret.yml
 ca.key.json
+control.keys.json
 tokens.json
 tokens.json.lock
 revoked.json.lock

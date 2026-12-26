@@ -312,6 +312,9 @@ func (r *RootIssuer) IssueRenew(_ context.Context, req IssuerRenewRequest) (Rene
 // IssuerHTTPHandler exposes RootIssuer over a root-owned local Unix socket.
 func IssuerHTTPHandler(issuer *RootIssuer) http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /issuer/certificate", issuer.handleSigning)
+	mux.HandleFunc("POST /issuer/handshake", issuer.handleSigning)
+	mux.HandleFunc("POST /issuer/targets", issuer.handleSigning)
 	mux.HandleFunc("/issuer/has-active", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -641,34 +644,13 @@ type ControlPlaneServer struct {
 	stateInfo      os.FileInfo
 	signingCertPEM string
 	signingKeyPEM  string
+	remoteSigner   *UnixSocketIssuerClient
+	signingCA      string
+	joiningCert    string
 	inFlightNames  map[string]bool
 	limiter        bootstrapLimiter
 	hbLimiter      keyedLimiter
 	renewLimiter   keyedLimiter
-}
-
-// SetSigningKey configures the control-plane Ed25519 key pair used to sign
-// compiled NodeSpecs so root reconcilers on member nodes can verify them.
-func (s *ControlPlaneServer) SetSigningKey(certPEM, keyPEM string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.signingCertPEM = strings.TrimSpace(certPEM)
-	s.signingKeyPEM = strings.TrimSpace(keyPEM)
-	if s.signingCertPEM != "" && s.signingKeyPEM != "" {
-		if _, err := s.revokedPeerIDsLocked(); err != nil {
-			s.emitRevocationCompileAlert(err)
-			return
-		}
-		for id, rec := range s.state.Nodes {
-			if rec.DesiredSpec.NodeID != "" && rec.DesiredSpec.Signature == "" {
-				_ = SignNodeSpec(&rec.DesiredSpec, s.signingCertPEM, s.signingKeyPEM)
-				s.state.Nodes[id] = rec
-				if _, ok := s.compiled.NodeSpecs[id]; ok {
-					s.compiled.NodeSpecs[id] = rec.DesiredSpec
-				}
-			}
-		}
-	}
 }
 
 func diskFileChanged(prev, cur os.FileInfo) bool {
@@ -679,6 +661,17 @@ func diskFileChanged(prev, cur os.FileInfo) bool {
 }
 
 func NewControlPlaneServer(meshDir string, issuer Issuer) (*ControlPlaneServer, error) {
+	return newControlPlaneServer(meshDir, issuer, nil, "")
+}
+
+func NewAgentControlPlane(meshDir string, issuer *UnixSocketIssuerClient, ca string) (*ControlPlaneServer, error) {
+	if issuer == nil || ca == "" {
+		return nil, errors.New("缺少控制面签发器或 CA")
+	}
+	return newControlPlaneServer(meshDir, issuer, issuer, ca)
+}
+
+func newControlPlaneServer(meshDir string, issuer Issuer, remote *UnixSocketIssuerClient, ca string) (*ControlPlaneServer, error) {
 	if err := CheckSpecPending(meshDir); err != nil {
 		return nil, err
 	}
@@ -689,14 +682,22 @@ func NewControlPlaneServer(meshDir string, issuer Issuer) (*ControlPlaneServer, 
 		RevokedPath:   filepath.Join(meshDir, "revoked.json"),
 		Events:        NewEventLog(filepath.Join(meshDir, "events.jsonl")),
 		Issuer:        issuer,
+		remoteSigner:  remote,
+		signingCA:     ca,
 		inFlightNames: map[string]bool{},
 		limiter:       bootstrapLimiter{window: time.Minute, maxHits: 30},
 		hbLimiter:     keyedLimiter{window: time.Minute, maxHits: 60},
 		renewLimiter:  keyedLimiter{window: time.Hour, maxHits: 6},
 	}
-	if id, err := LoadAgentIdentity(meshDir); err == nil && id.ServerCertPEM != "" && id.ServerKeyPEM != "" {
-		s.signingCertPEM = strings.TrimSpace(id.ServerCertPEM)
-		s.signingKeyPEM = strings.TrimSpace(id.ServerKeyPEM)
+	if remote == nil {
+		keys, err := LoadControlKeys(meshDir)
+		if os.IsNotExist(err) {
+			return nil, errors.New("缺少控制面专用密钥，请先在控制机执行 upstream sync --apply 完成升级或恢复备份")
+		}
+		if err != nil {
+			return nil, err
+		}
+		s.signingCertPEM, s.signingKeyPEM = keys.SpecCert, keys.SpecKey
 	}
 	if err := s.ReloadFromDisk(); err != nil {
 		return nil, err
@@ -758,9 +759,16 @@ func (s *ControlPlaneServer) ReloadFromDisk() error {
 		if spec, err := LoadClusterSpecFile(s.SpecPath); err == nil {
 			s.spec = &spec
 			s.specInfo = info
+			if err := s.authorizeStoredTargets(s.state); err != nil {
+				return err
+			}
 			if compiled, err := s.compileLocked(); err == nil {
 				s.compiled = compiled
+			} else if s.remoteSigner != nil {
+				return err
 			}
+		} else if s.remoteSigner != nil {
+			return err
 		}
 	}
 	return nil
@@ -774,7 +782,7 @@ func (s *ControlPlaneServer) syncDiskChangesLocked() {
 	if info, err := os.Lstat(s.StatePath); err == nil && info.Mode().IsRegular() && diskFileChanged(s.stateInfo, info) {
 		if data, err := ReadFileSafe(s.StatePath, MaxMeshStateFileSize); err == nil {
 			var diskSt ClusterState
-			if json.Unmarshal(data, &diskSt) == nil && diskSt.ClusterID != "" {
+			if json.Unmarshal(data, &diskSt) == nil && diskSt.ClusterID == s.state.ClusterID && s.authorizeStoredTargets(diskSt) == nil {
 				if diskSt.SpecGen > s.state.SpecGen {
 					s.state.SpecGen = diskSt.SpecGen
 					reloaded = true
@@ -817,6 +825,14 @@ func (s *ControlPlaneServer) syncDiskChangesLocked() {
 					}
 					if cur, ok := s.state.Nodes[id]; ok {
 						if cur.Role != dRec.Role {
+							if s.remoteSigner != nil {
+								ns := dRec.DesiredSpec
+								if ns.NodeID != id || ns.ClusterID != s.state.ClusterID || ns.NodeName != cur.NodeName ||
+									ns.Role != dRec.Role || VerifyNodeSpecSignature(ns, s.signingCA, time.Now()) != nil {
+									continue
+								}
+								cur.DesiredSpec = ns
+							}
 							cur.Role = dRec.Role
 							cur.Status.Role = dRec.Role
 							reloaded = true
@@ -878,6 +894,9 @@ func (s *ControlPlaneServer) UpdateControlPlaneSelfStatus(selfNodeID string, sta
 		}
 		if diskFileChanged(s.stateInfo, info) {
 			if err := s.readStateLocked(info); err != nil {
+				return ClusterState{}, CompiledCluster{}, err
+			}
+			if err := s.authorizeStoredTargets(s.state); err != nil {
 				return ClusterState{}, CompiledCluster{}, err
 			}
 		}
@@ -1058,6 +1077,16 @@ func (s *ControlPlaneServer) SetNodeRole(nodeName, newRole string) error {
 	s.state.Nodes[targetID] = rec
 	s.state.SpecGen++
 	if s.spec != nil {
+		if rec.LeaseState == LeaseOffline {
+			// Offline members are excluded from compilation. Retain a signed,
+			// non-serving identity so the next heartbeat can recover the role.
+			if err := s.ensureDefaultNodeSpecLocked(targetID); err != nil {
+				s.state.Nodes[targetID] = prevRec
+				s.state.SpecGen = prevSpecGen
+				s.mu.Unlock()
+				return err
+			}
+		}
 		compiled, cErr := s.compileLocked()
 		if cErr != nil {
 			s.state.Nodes[targetID] = prevRec
@@ -1641,7 +1670,10 @@ func (s *ControlPlaneServer) handleBootstrap(w http.ResponseWriter, r *http.Requ
 			UpdatedAt:     now,
 		},
 	}
+	previous, existed := s.state.Nodes[issued.NodeID]
 	s.state.Nodes[issued.NodeID] = rec
+	s.joiningCert = issued.ClientCertPEM
+	var compileErr error
 	if s.spec != nil {
 		prevSpecGen := s.state.SpecGen
 		s.state.SpecGen++
@@ -1649,9 +1681,21 @@ func (s *ControlPlaneServer) handleBootstrap(w http.ResponseWriter, r *http.Requ
 			s.compiled = compiled
 		} else {
 			s.state.SpecGen = prevSpecGen
+			compileErr = err
 		}
 	} else {
-		_ = s.ensureDefaultNodeSpecLocked(issued.NodeID)
+		compileErr = s.ensureDefaultNodeSpecLocked(issued.NodeID)
+	}
+	s.joiningCert = ""
+	if compileErr != nil {
+		if existed {
+			s.state.Nodes[issued.NodeID] = previous
+		} else {
+			delete(s.state.Nodes, issued.NodeID)
+		}
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusServiceUnavailable, "无法签发节点目标，已拒绝入群")
+		return
 	}
 	rec = s.state.Nodes[issued.NodeID]
 	s.state.UpdatedAt = now
@@ -1839,7 +1883,7 @@ func (s *ControlPlaneServer) handleHeartbeat(w http.ResponseWriter, r *http.Requ
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	certNodeID, _, errCode, errMsg := s.authenticateMTLS(r)
+	certNodeID, leaf, errCode, errMsg := s.authenticateMTLS(r)
 	if errCode != 0 {
 		writeJSONError(w, errCode, errMsg)
 		return
@@ -1859,6 +1903,7 @@ func (s *ControlPlaneServer) handleHeartbeat(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	req.Status.NodeID = certNodeID
+	req.Status.CertExpiresAt = leaf.NotAfter.UTC()
 
 	s.mu.Lock()
 	s.syncDiskChangesLocked()
@@ -1869,6 +1914,7 @@ func (s *ControlPlaneServer) handleHeartbeat(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	previous := rec
 	// Only allow setting Region once if control-plane record had no region yet.
 	if rec.Region == "" && req.Status.Region != "" {
 		if norm := NormalizeRegion(req.Status.Region); norm != "" {
@@ -1922,6 +1968,7 @@ func (s *ControlPlaneServer) handleHeartbeat(w http.ResponseWriter, r *http.Requ
 	}
 	s.state.Nodes[certNodeID] = rec
 
+	var compileErr error
 	if needRecompile && s.spec != nil {
 		prevSpecGen := s.state.SpecGen
 		s.state.SpecGen++
@@ -1929,9 +1976,16 @@ func (s *ControlPlaneServer) handleHeartbeat(w http.ResponseWriter, r *http.Requ
 			s.compiled = compiled
 		} else {
 			s.state.SpecGen = prevSpecGen
+			compileErr = err
 		}
-	} else if s.spec == nil {
-		_ = s.ensureDefaultNodeSpecLocked(certNodeID)
+	} else if s.spec == nil && rec.LeaseState == LeaseReady {
+		compileErr = s.ensureDefaultNodeSpecLocked(certNodeID)
+	}
+	if compileErr != nil {
+		s.state.Nodes[certNodeID] = previous
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusServiceUnavailable, "无法更新节点目标，请稍后重试")
+		return
 	}
 	rec = s.state.Nodes[certNodeID]
 	s.state.UpdatedAt = now
@@ -2096,24 +2150,13 @@ func (s *ControlPlaneServer) compileLocked() (CompiledCluster, error) {
 	if err != nil {
 		return CompiledCluster{}, err
 	}
-	// Stage signed NodeSpecs before mutating s.state.Nodes so any signing failure
-	// preserves every node's last valid DesiredSpec atomically.
-	staged := make(map[string]NodeSpec, len(compiled.NodeSpecs))
-	for id, ns := range compiled.NodeSpecs {
-		if _, ok := s.state.Nodes[id]; ok {
-			if s.signingCertPEM != "" && s.signingKeyPEM != "" {
-				if err := SignNodeSpec(&ns, s.signingCertPEM, s.signingKeyPEM); err != nil {
-					return CompiledCluster{}, fmt.Errorf("签名节点 %s 的 NodeSpec 失败，%w", ns.NodeName, err)
-				}
-			}
-			staged[id] = ns
-		}
+	if err := s.signTargetsLocked(compiled.NodeSpecs); err != nil {
+		return CompiledCluster{}, err
 	}
-	for id, ns := range staged {
+	for id, ns := range compiled.NodeSpecs {
 		rec := s.state.Nodes[id]
 		rec.DesiredSpec = ns
 		s.state.Nodes[id] = rec
-		compiled.NodeSpecs[id] = ns
 	}
 	return compiled, nil
 }
@@ -2128,41 +2171,50 @@ func (s *ControlPlaneServer) ensureDefaultNodeSpecLocked(nodeID string) error {
 		s.emitRevocationCompileAlert(err)
 		return err
 	}
-	cps := slices.Clone(s.state.ControlPlanes)
+	ns := DefaultNodeSpec(s.state, rec, revokedIDs)
+	if s.remoteSigner != nil && rec.DesiredSpec.DesiredHash == ns.DesiredHash && rec.DesiredSpec.DesiredGen == ns.DesiredGen &&
+		VerifyNodeSpecSignature(rec.DesiredSpec, s.signingCA, time.Now()) == nil {
+		return nil
+	}
+	targets := map[string]NodeSpec{nodeID: ns}
+	if err := s.signTargetsLocked(targets); err != nil {
+		return err
+	}
+	rec.DesiredSpec = targets[nodeID]
+	s.state.Nodes[nodeID] = rec
+	return nil
+}
+
+func DefaultNodeSpec(st ClusterState, rec ClusterNodeRecord, revokedIDs []string) NodeSpec {
+	cps := slices.Clone(st.ControlPlanes)
 	if !rec.IsControlPlane {
 		for i := range cps {
 			cps[i].ControlPort = 0
 		}
 	}
-	allowDirect := rec.Role != RoleNone
+	active := rec.LeaseState == LeaseReady || rec.LeaseState == LeaseSuspect
+	allowDirect := active && rec.Role != RoleNone
 	directPolicy := ""
-	if rec.Role != RoleNone {
+	if allowDirect {
 		directPolicy = "allow"
 	}
 	ns := NodeSpec{
-		ClusterID:      s.state.ClusterID,
+		ClusterID:      st.ClusterID,
 		NodeID:         rec.NodeID,
 		NodeName:       rec.NodeName,
 		Role:           rec.Role,
-		DesiredGen:     s.state.SpecGen,
+		DesiredGen:     st.SpecGen,
 		ControlPlanes:  cps,
 		Maintenance:    DefaultMaintenanceConfig(),
 		AllowDirect:    allowDirect,
 		DirectPolicy:   directPolicy,
-		NoProxy:        rec.Role == RoleNone,
-		ExposeExit:     CanProvideExit(rec.Role),
+		NoProxy:        !active || rec.Role == RoleNone,
+		ExposeExit:     active && CanProvideExit(rec.Role),
 		ExposeHy2Exit:  false,
 		RevokedPeerIDs: revokedIDs,
 	}
 	ns.DesiredHash = ns.ComputeHash()
-	if s.signingCertPEM != "" && s.signingKeyPEM != "" {
-		if err := SignNodeSpec(&ns, s.signingCertPEM, s.signingKeyPEM); err != nil {
-			return fmt.Errorf("签名默认 NodeSpec 失败，%w", err)
-		}
-	}
-	rec.DesiredSpec = ns
-	s.state.Nodes[nodeID] = rec
-	return nil
+	return ns
 }
 
 func (s *ControlPlaneServer) lockStateFile() (func(), error) {
@@ -2257,9 +2309,14 @@ func ListenAndServeControlPlane(ctx context.Context, port int, serverCertPEM, se
 	var revokedPath string
 	if srv != nil {
 		revokedPath = srv.RevokedPath
-		srv.SetSigningKey(serverCertPEM, serverKeyPEM)
 	}
-	tlsCfg, err := ServerTLSConfigWithRevocation(serverCertPEM, serverKeyPEM, caCertPEM, revokedPath)
+	var tlsCfg *tls.Config
+	var err error
+	if srv != nil && srv.remoteSigner != nil {
+		tlsCfg, err = srv.remoteSigner.serverTLS(ctx, caCertPEM, revokedPath)
+	} else {
+		tlsCfg, err = ServerTLSConfigWithRevocation(serverCertPEM, serverKeyPEM, caCertPEM, revokedPath)
+	}
 	if err != nil {
 		return nil, err
 	}

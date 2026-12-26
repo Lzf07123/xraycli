@@ -782,12 +782,13 @@ var (
 // RootTrust stores immutable cluster trust anchor metadata in a root-only file
 // (mesh/root_trust.json, 0600 root:root) outside _xrayctl-mesh's write boundary.
 type RootTrust struct {
-	ClusterID      string    `json:"cluster_id"`
-	NodeID         string    `json:"node_id"`
-	NodeName       string    `json:"node_name"`
-	IsControlPlane bool      `json:"is_control_plane"`
-	CACertPEM      string    `json:"ca_cert_pem"`
-	SavedAt        time.Time `json:"saved_at"`
+	ControlKeysReady bool      `json:"control_keys_ready,omitempty"`
+	ClusterID        string    `json:"cluster_id"`
+	NodeID           string    `json:"node_id"`
+	NodeName         string    `json:"node_name"`
+	IsControlPlane   bool      `json:"is_control_plane"`
+	CACertPEM        string    `json:"ca_cert_pem"`
+	SavedAt          time.Time `json:"saved_at"`
 }
 
 // ValidateRootTrust checks that a RootTrust record has valid cluster/node IDs
@@ -1016,8 +1017,6 @@ type AgentIdentity struct {
 	PrivateKeyPEM  string                 `json:"private_key_pem"`
 	ClientCertPEM  string                 `json:"client_cert_pem"`
 	CACertPEM      string                 `json:"ca_cert_pem"`
-	ServerCertPEM  string                 `json:"server_cert_pem,omitempty"`
-	ServerKeyPEM   string                 `json:"server_key_pem,omitempty"`
 	JoinedAt       time.Time              `json:"joined_at"`
 }
 

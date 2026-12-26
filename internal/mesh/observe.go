@@ -214,14 +214,14 @@ func EvaluateNodePhase(rec ClusterNodeRecord) SyncPhase {
 	if rec.Status.SyncPhase == PhaseApplying {
 		return PhaseApplying
 	}
+	if rec.Status.SyncPhase == PhaseDegraded || rec.LeaseState == LeaseSuspect {
+		return PhaseDegraded
+	}
 	desired := rec.DesiredSpec
 	if desired.DesiredGen > 0 {
 		if rec.Status.AppliedGen < desired.DesiredGen || (desired.DesiredHash != "" && rec.Status.AppliedHash != desired.DesiredHash) {
 			return PhasePending
 		}
-	}
-	if rec.Status.SyncPhase == PhaseDegraded || rec.LeaseState == LeaseSuspect {
-		return PhaseDegraded
 	}
 	for _, c := range rec.Status.Conditions {
 		if c.Status == "fail" || c.Status == "warn" {

@@ -320,11 +320,18 @@ func (a *NodeAgent) Step(ctx context.Context) (specChanged bool, renewed bool, e
 		return false, false, err
 	}
 
-	if resp.Spec.Role != "" && ValidNodeRole(resp.Spec.Role) {
+	if resp.Spec.NodeID != a.id.NodeID || resp.Spec.ClusterID != a.id.ClusterID || resp.Spec.NodeName != a.id.NodeName {
+		return false, false, errors.New("心跳返回的节点目标身份不匹配")
+	}
+	if err := VerifyNodeSpecSignature(resp.Spec, a.id.CACertPEM, time.Now()); err != nil {
+		return false, false, err
+	}
+	if ValidNodeRole(resp.Spec.Role) {
 		a.id.Role = resp.Spec.Role
 	}
-
-	if resp.Spec.DesiredGen != prevSpec.DesiredGen || resp.Spec.DesiredHash != prevSpec.DesiredHash {
+	if resp.Spec.DesiredGen != prevSpec.DesiredGen || resp.Spec.DesiredHash != prevSpec.DesiredHash ||
+		resp.Spec.Signature != prevSpec.Signature || resp.Spec.SigningCertPEM != prevSpec.SigningCertPEM ||
+		prevSpec.ComputeHash() != resp.Spec.DesiredHash {
 		if err := SaveAgentSpec(a.MeshDir, resp.Spec); err != nil {
 			return false, false, err
 		}

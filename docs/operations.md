@@ -386,6 +386,8 @@ sudo /usr/local/bin/xrayctl uninstall --purge --apply
 
 `mesh sub test` 和 `mesh sub sync` 默认只处理启用的订阅。指定 `--subscription` 时，名称为空、不存在或已停用均返回非零，预览和正式同步采用相同规则。全部停用时批量操作也会提示没有可处理的订阅。
 
+更换 Sub-Store 后端地址或订阅目标后，原目标的确认记录不再计入同步成功。运行 `mesh sub sync --apply` 推送到新目标。控制面状态更新或订阅发布失败时，`upstream sync --apply` 返回非零退出码，`--json` 输出保留 `substore_errors`。使用自定义 `credentialsFile` 时请自行维护该文件，`mesh sub set` 和 `mesh sub clear` 不会覆盖或删除它。
+
 ### 集群观测
 
 在控制机运行 `xrayctl dashboard`。默认每 3 秒刷新，`--interval` 最短为 1 秒。↑/↓ 或 J/K 选择和滚动，Enter 查看详情或返回，S 查看订阅，A 查看告警，E 查看近期事件，R 刷新，Q 退出。`--once` 或非交互终端只输出一份快照。运行时间是节点上次采集的主机开机时长。

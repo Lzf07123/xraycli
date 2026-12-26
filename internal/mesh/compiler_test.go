@@ -369,6 +369,10 @@ func TestObserveSanitizerConditionsAndEventRing(t *testing.T) {
 	if p := EvaluateNodePhase(rec); p != PhasePending {
 		t.Fatalf("expected Pending when desired_gen > applied_gen, got %s", p)
 	}
+	rec.Status.SyncPhase = PhaseDegraded
+	if p := EvaluateNodePhase(rec); p != PhaseDegraded {
+		t.Fatalf("expected Degraded despite pending generation, got %s", p)
+	}
 	rec.Status.SyncPhase = PhaseFailed
 	if p := EvaluateNodePhase(rec); p != PhaseFailed {
 		t.Fatalf("expected Failed, got %s", p)

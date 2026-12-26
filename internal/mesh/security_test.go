@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"math/big"
@@ -436,6 +437,7 @@ func TestSecurityRevokedFailClosedAndOversizeBody(t *testing.T) {
 	}
 
 	// Oversized bootstrap body (> 256 KiB) must return 413 Request Entity Too Large.
+	setupControlKeys(t, dir, ca)
 	srv, err := NewControlPlaneServer(dir, &RootIssuer{MeshDir: dir})
 	if err != nil {
 		t.Fatal(err)
@@ -536,7 +538,14 @@ func TestSecurityNodeSpecSignatureAndRedaction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srvCertPEM, srvKeyPEM, err := IssueServerCertificate(ca)
+	tlsCert, tlsKey, err := IssueServerCertificate(ca)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (ControlKeys{TLSKey: tlsKey}).signHandshake([]byte("other payload")); err == nil {
+		t.Fatal("TLS signer accepted a non-handshake payload")
+	}
+	srvCertPEM, srvKeyPEM, err := IssueSpecCertificate(ca)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -565,6 +574,19 @@ func TestSecurityNodeSpecSignatureAndRedaction(t *testing.T) {
 		},
 	}
 	spec.DesiredHash = spec.ComputeHash()
+	if err := SignNodeSpec(&spec, tlsCert, tlsKey); err == nil {
+		t.Fatal("TLS key accepted for policy signing")
+	}
+	legacy := spec
+	legacy.SigningCertPEM = tlsCert
+	legacyKey, err := ParsePrivateKeyPEM(tlsKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(legacyKey, nodeSpecSigningPayload(legacy)))
+	if VerifyNodeSpecSignature(legacy, ca.CertPEM, time.Now()) == nil {
+		t.Fatal("member accepted a legacy TLS-only configuration signature")
+	}
 	if err := SignNodeSpec(&spec, srvCertPEM, srvKeyPEM); err != nil {
 		t.Fatalf("SignNodeSpec: %v", err)
 	}

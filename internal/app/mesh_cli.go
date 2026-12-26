@@ -603,10 +603,6 @@ func (rt meshRuntime) cmdInit(opts meshCLIOptions) error {
 	if err != nil {
 		return err
 	}
-	srvCert, srvKey, err := mesh.IssueServerCertificate(ca)
-	if err != nil {
-		return err
-	}
 	pub, _, keyPEM, nodeID, err := mesh.GenerateNodeKeyPair()
 	if err != nil {
 		return err
@@ -675,6 +671,10 @@ func (rt meshRuntime) cmdInit(opts meshCLIOptions) error {
 	if err := mesh.WriteFileAtomic(filepath.Join(meshDir, "ca.key.json"), mesh.MarshalPrettyJSON(ca), 0600); err != nil {
 		return err
 	}
+	keys, err := mesh.InitControlKeys(meshDir, ca)
+	if err != nil {
+		return err
+	}
 	if err := mesh.SaveTokenStore(filepath.Join(meshDir, "tokens.json"), mesh.TokenStore{}); err != nil {
 		return err
 	}
@@ -691,20 +691,19 @@ func (rt meshRuntime) cmdInit(opts meshCLIOptions) error {
 		PrivateKeyPEM:  keyPEM,
 		ClientCertPEM:  clientCert,
 		CACertPEM:      ca.CertPEM,
-		ServerCertPEM:  srvCert,
-		ServerKeyPEM:   srvKey,
 		JoinedAt:       now,
 	}
 	if err := mesh.SaveAgentIdentity(meshDir, agentID); err != nil {
 		return err
 	}
 	if err := mesh.SaveRootTrust(meshDir, mesh.RootTrust{
-		ClusterID:      ca.ClusterID,
-		NodeID:         nodeID,
-		NodeName:       nodeName,
-		IsControlPlane: true,
-		CACertPEM:      ca.CertPEM,
-		SavedAt:        now,
+		ControlKeysReady: true,
+		ClusterID:        ca.ClusterID,
+		NodeID:           nodeID,
+		NodeName:         nodeName,
+		IsControlPlane:   true,
+		CACertPEM:        ca.CertPEM,
+		SavedAt:          now,
 	}); err != nil {
 		return err
 	}
@@ -727,7 +726,7 @@ func (rt meshRuntime) cmdInit(opts meshCLIOptions) error {
 		ExposeExit:    mesh.CanProvideExit(role),
 	}
 	defaultSpec.DesiredHash = defaultSpec.ComputeHash()
-	if err := mesh.SignNodeSpec(&defaultSpec, srvCert, srvKey); err != nil {
+	if err := mesh.SignNodeSpec(&defaultSpec, keys.SpecCert, keys.SpecKey); err != nil {
 		return fmt.Errorf("签名初始控制机 NodeSpec 失败，%w", err)
 	}
 	if err := mesh.SaveAgentSpec(meshDir, defaultSpec); err != nil {
@@ -1175,7 +1174,8 @@ func (rt meshRuntime) cmdJoin(opts meshCLIOptions) error {
 	now := time.Now().UTC()
 	// SEC-03: Cryptographically verify control-plane signature & identity binding
 	// of the initial NodeSpec before persisting local trust/state.
-	if resp.Spec.ClusterID != resp.ClusterID || resp.Spec.NodeID != resp.NodeID {
+	if resp.NodeID != nodeID || resp.Spec.ClusterID != resp.ClusterID || resp.Spec.NodeID != resp.NodeID ||
+		resp.Spec.NodeName != resp.NodeName || resp.Spec.Role != resp.Role {
 		return errors.New("控制机返回的初始 NodeSpec 身份与入群响应不匹配，已拒绝写入")
 	}
 	if err := mesh.VerifyNodeSpecSignature(resp.Spec, resp.CACertPEM, now); err != nil {
@@ -1234,11 +1234,14 @@ func (rt meshRuntime) cmdJoin(opts meshCLIOptions) error {
 			initialHeartbeatErr = mesh.SanitizeMessage(loadErr.Error())
 		} else if hbResp, hbErr := mClient.Heartbeat(ctx, mesh.HeartbeatRequest{Status: st}); hbErr != nil {
 			initialHeartbeatErr = mesh.SanitizeMessage(hbErr.Error())
+		} else if hbResp.Spec.ClusterID != resp.ClusterID || hbResp.Spec.NodeID != nodeID || hbResp.Spec.NodeName != resp.NodeName {
+			initialHeartbeatErr = "首次心跳返回的节点目标身份不匹配"
+		} else if err := mesh.VerifyNodeSpecSignature(hbResp.Spec, resp.CACertPEM, time.Now().UTC()); err != nil {
+			initialHeartbeatErr = mesh.SanitizeMessage(err.Error())
+		} else if err := mesh.SaveAgentSpec(meshDir, hbResp.Spec); err != nil {
+			initialHeartbeatErr = mesh.SanitizeMessage(err.Error())
 		} else {
 			initialHeartbeatOK = true
-			if err := mesh.VerifyNodeSpecSignature(hbResp.Spec, resp.CACertPEM, time.Now().UTC()); err == nil {
-				_ = mesh.SaveAgentSpec(meshDir, hbResp.Spec)
-			}
 		}
 	}
 
@@ -1345,6 +1348,7 @@ func backupMeshStateForLeave(statePath, meshDir string, now time.Time) (string, 
 	}
 	relFiles := []string{
 		"ca.key.json",
+		mesh.ControlKeysFile,
 		"revoked.json",
 		"revoked.json.bak",
 		"tokens.json",
@@ -1690,7 +1694,7 @@ func (rt meshRuntime) cmdLeave(opts meshCLIOptions) error {
 // --- mesh apply ---
 
 func buildClusterRolloutSummary(meshDir string, compiled mesh.CompiledCluster, recs []mesh.ClusterNodeRecord) (mesh.RolloutSummary, error) {
-	metaMap, metaErr := mesh.LoadSubPushMetaMap(meshDir)
+	metaMap, metaErr := mesh.LoadCurrentSubPushMeta(meshDir, compiled)
 	opts := mesh.RolloutSummaryOptions{
 		RemoteSubStoreRequired: mesh.IsRemoteSubStoreConfigured(meshDir, compiled.SubStore),
 		SubMetaErr:             metaErr,
@@ -2535,6 +2539,14 @@ func (rt meshRuntime) cmdSubSet(opts meshCLIOptions) error {
 	if opts.file == "" {
 		return errors.New("请用 --file 指定 0600 私有 substore.secret.yaml 凭据文件")
 	}
+	spec, err := currentDeclaration(rt.meshDir())
+	if err != nil {
+		return err
+	}
+	dest, custom := mesh.SubStoreCredentialsPath(rt.meshDir(), spec.SubStore)
+	if custom {
+		return errors.New("当前配置使用自定义 credentialsFile，请直接维护外部凭据文件")
+	}
 	raw, err := readUpstream(opts.file)
 	if err != nil {
 		return fmt.Errorf("Sub-Store 凭据文件须为仅所有者可读写的普通文件 (0600)，%w", err)
@@ -2548,7 +2560,6 @@ func (rt meshRuntime) cmdSubSet(opts meshCLIOptions) error {
 	if err != nil {
 		return err
 	}
-	dest := filepath.Join(rt.meshDir(), "substore.secret.yaml")
 	if err := mesh.WriteFileAtomic(dest, []byte(raw+"\n"), 0600); err != nil {
 		return err
 	}
@@ -2567,12 +2578,11 @@ func (rt meshRuntime) cmdSubSet(opts meshCLIOptions) error {
 
 func (rt meshRuntime) loadSubStoreCreds() (mesh.SubStoreCredentials, error) {
 	meshDir := rt.meshDir()
-	path := filepath.Join(meshDir, "substore.secret.yaml")
-	if spec, err := mesh.LoadClusterSpecFile(filepath.Join(meshDir, "cluster.yaml")); err == nil {
-		if spec.SubStore.CredentialsFile != "" && spec.SubStore.CredentialsFile != mesh.DefaultCredsFile {
-			path = spec.SubStore.CredentialsFile
-		}
+	spec, err := currentDeclaration(meshDir)
+	if err != nil {
+		return mesh.SubStoreCredentials{}, err
 	}
+	path, _ := mesh.SubStoreCredentialsPath(meshDir, spec.SubStore)
 	raw, err := mesh.ReadPrivateFileSafe(path, mesh.MaxClusterYAMLSize)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -2718,7 +2728,15 @@ func (rt meshRuntime) cmdSubStatus(opts meshCLIOptions) error {
 	if _, _, err := rt.requireControlPlane(); err != nil {
 		return err
 	}
-	metaMap, err := mesh.LoadSubPushMetaMap(rt.meshDir())
+	spec, err := currentDeclaration(rt.meshDir())
+	if err != nil {
+		return err
+	}
+	compiled := mesh.CompiledCluster{SubStore: spec.SubStore, Subscriptions: make(map[string]mesh.CompiledSubscription)}
+	for _, s := range spec.Subscriptions {
+		compiled.Subscriptions[s.Name] = mesh.CompiledSubscription{Spec: s}
+	}
+	metaMap, err := mesh.LoadCurrentSubPushMeta(rt.meshDir(), compiled)
 	if err != nil {
 		return err
 	}
@@ -2744,7 +2762,7 @@ func (rt meshRuntime) cmdSubStatus(opts meshCLIOptions) error {
 		return err
 	}
 	for _, r := range rows {
-		targetMatch := r.TargetID == "" || r.LastPushedTargetID == r.TargetID
+		targetMatch := r.TargetID != "" && r.LastPushedTargetID == r.TargetID
 		synced := r.LastError == "" && r.SubRevision != "" && r.LastPushedRev == r.SubRevision && targetMatch && r.State == mesh.SubStateVerified
 		pushedAt := "-"
 		if !r.LastPushAt.IsZero() {
@@ -2792,7 +2810,7 @@ func (rt meshRuntime) cmdSubSync(opts meshCLIOptions, spec mesh.ClusterSpec) err
 		if err != nil {
 			return err
 		}
-		metaMap, err := mesh.LoadSubPushMetaMap(meshDir)
+		metaMap, err := mesh.LoadCurrentSubPushMeta(meshDir, compiled)
 		if err != nil {
 			return fmt.Errorf("读取订阅同步元数据失败：%w", err)
 		}
@@ -2858,7 +2876,19 @@ func (rt meshRuntime) cmdSubClear(opts meshCLIOptions) error {
 	if _, _, err := rt.requireControlPlane(); err != nil {
 		return err
 	}
-	credsPath := filepath.Join(rt.meshDir(), "substore.secret.yaml")
+	spec, err := currentDeclaration(rt.meshDir())
+	if err != nil {
+		return err
+	}
+	credsPath, custom := mesh.SubStoreCredentialsPath(rt.meshDir(), spec.SubStore)
+	if custom {
+		err := errors.New("当前配置使用自定义 credentialsFile，未删除外部凭据或推送状态。请先移除自定义配置并重新应用")
+		if opts.jsonOutput {
+			_, werr := rt.stdout.Write(asJSON(object{"applied": false, "external_credentials": true, "error": err.Error()}))
+			return errors.Join(err, werr)
+		}
+		return err
+	}
 	metaPath := filepath.Join(rt.meshDir(), "subscriptions", "meta.json")
 	if !opts.apply {
 		if opts.jsonOutput {
@@ -2868,13 +2898,37 @@ func (rt meshRuntime) cmdSubClear(opts meshCLIOptions) error {
 		_, err := fmt.Fprintf(rt.stdout, "预览 · 将清理 %s 与 %s，添加 --apply 执行\n", credsPath, metaPath)
 		return err
 	}
-	_ = removeFile(credsPath)
-	_ = removeFile(metaPath)
+	fail := func(path string, err error) error {
+		err = fmt.Errorf("清理 %s 失败，%w", filepath.Base(path), err)
+		if opts.jsonOutput {
+			_, werr := rt.stdout.Write(asJSON(object{"applied": false, "error": err.Error()}))
+			return errors.Join(err, werr)
+		}
+		return err
+	}
+	paths := []string{credsPath, metaPath}
+	for _, path := range paths {
+		info, err := os.Lstat(path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return fail(path, err)
+		}
+		if !info.Mode().IsRegular() {
+			return fail(path, errors.New("拒绝删除非普通文件"))
+		}
+	}
+	for _, path := range paths {
+		if err := removeFile(path); err != nil {
+			return fail(path, err)
+		}
+	}
 	if opts.jsonOutput {
 		_, err := rt.stdout.Write(asJSON(object{"applied": true}))
 		return err
 	}
-	_, err := fmt.Fprintln(rt.stdout, "已清理本地外部 Sub-Store 凭据与推送状态")
+	_, err = fmt.Fprintln(rt.stdout, "已清理本地外部 Sub-Store 凭据与推送状态")
 	return err
 }
 
@@ -3092,7 +3146,7 @@ func (rt meshRuntime) cmdRunAgent(opts meshCLIOptions) error {
 			return errors.New("控制机身份缺少 control_port")
 		}
 		issuerClient := mesh.NewUnixSocketIssuerClient(opts.socket)
-		cpSrv, err := mesh.NewControlPlaneServer(meshDir, issuerClient)
+		cpSrv, err := mesh.NewAgentControlPlane(meshDir, issuerClient, id.CACertPEM)
 		if err != nil {
 			return err
 		}
@@ -3102,7 +3156,7 @@ func (rt meshRuntime) cmdRunAgent(opts meshCLIOptions) error {
 			}
 			_ = mesh.TouchSyncTrigger(meshDir, fmt.Sprintf("cp-gen=%d", st.SpecGen))
 		}
-		ln, err := mesh.ListenAndServeControlPlane(ctx, id.ControlPlanes[0].ControlPort, id.ServerCertPEM, id.ServerKeyPEM, id.CACertPEM, cpSrv)
+		ln, err := mesh.ListenAndServeControlPlane(ctx, id.ControlPlanes[0].ControlPort, "", "", id.CACertPEM, cpSrv)
 		if err != nil {
 			return err
 		}

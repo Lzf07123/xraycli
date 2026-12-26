@@ -107,6 +107,10 @@ sudo /usr/local/bin/xrayctl status
 
 ## 升级已有节点
 
+**已有 Mesh 集群升级到 v1.8.1** 时，先升级控制机，在控制机执行 `sudo /usr/local/bin/xrayctl upstream sync --apply`。首次手动同步会生成独立的 TLS 与配置签名密钥，重新签署节点目标，清除旧身份文件中的服务端私钥，并刷新签发器 Socket 和 Mesh 服务。控制面会短暂中断。请将 `mesh/control.keys.json` 连同根信任和 CA 文件一起安全备份，仅允许 root 访问。
+
+确认控制机恢复后，再逐台升级成员机并执行 `sudo systemctl restart xrayctl-mesh.service`。下一次心跳会更新配置签名。用 `xrayctl mesh versions` 和 `xrayctl mesh rollout status` 核对版本和同步状态。新版成员机拒绝旧版仅使用 TLS 证书的配置签名。未启用 Mesh 的单机无需执行这些步骤。
+
 **从使用 Xray-core 26.11.9 的旧版本（v0.5–v1.6 早期构建）更新到内置 Xray-core 26.12.22 的新版**时，先将新版 CLI 安装到原管理程序路径（或在新目录解压完整包），执行 `sudo /usr/local/bin/xrayctl status --json=false` 核对当前 `version`（`26.11.9`）与 `bundled_version`（`26.12.22`）。已有节点在未迁移核心前不会自动重启服务，如需将运行中的 Xray-core 升级至 `26.12.22`，请按下方[迁移核心](#迁移核心)执行 `plan` 与 `up --upgrade-core`。升级时 Hysteria2 默认关闭，启用前请查看[应急入口配置](operations.md#hysteria2-应急入口)。自动化脚本请留意 [status 的 zone_active 和 bundled_version 字段](operations.md#检查连接)。
 
 从 v0.6 起，写操作会留下普通文件 `selection.json.lock`。进程退出时内核自动释放锁，日常操作中文件保留是正常现象；仅在执行 `uninstall --purge --apply` 且状态目录内无其他异常或未知残留时才会一并移除该锁文件与 `/var/lib/xrayctl`。请统一使用新版管理节点，旧版会把该文件视为锁冲突。若同名路径是 v0.5 遗留的**目录**，请先检查是否仍有进程运行，并核对服务配置、选参状态及防火墙规则。新版不会接管旧目录，也无法恢复旧版没有记录的变更。

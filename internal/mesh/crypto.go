@@ -217,6 +217,14 @@ func ParseAndVerifyCSR(csrPEM string) (ed25519.PublicKey, string, error) {
 
 // IssueServerCertificate signs the control plane's loopback TLS server cert.
 func IssueServerCertificate(ca ClusterCA) (certPEM, keyPEM string, err error) {
+	return issueControlCertificate(ca, false)
+}
+
+func IssueSpecCertificate(ca ClusterCA) (certPEM, keyPEM string, err error) {
+	return issueControlCertificate(ca, true)
+}
+
+func issueControlCertificate(ca ClusterCA, spec bool) (certPEM, keyPEM string, err error) {
 	caCert, err := ParseCertPEM(ca.CertPEM)
 	if err != nil {
 		return "", "", err
@@ -249,6 +257,13 @@ func IssueServerCertificate(ca ClusterCA) (certPEM, keyPEM string, err error) {
 		IsCA:                  false,
 		DNSNames:              []string{ControlDomain, "localhost"},
 		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	if spec {
+		// Old members verify the serverAuth usage and control name. New
+		// reconcilers additionally require the dedicated code-signing usage.
+		tmpl.ExtKeyUsage = append(tmpl.ExtKeyUsage, x509.ExtKeyUsageCodeSigning)
+		tmpl.DNSNames = []string{ControlDomain}
+		tmpl.IPAddresses = nil
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, pub, caKey)
 	if err != nil {
@@ -348,6 +363,10 @@ func ServerTLSConfigWithRevocation(serverCertPEM, serverKeyPEM, caCertPEM, revok
 	if err != nil {
 		return nil, fmt.Errorf("加载控制面服务端证书失败，%w", err)
 	}
+	return controlTLSConfig(pair, caCertPEM, revokedPath)
+}
+
+func controlTLSConfig(pair tls.Certificate, caCertPEM, revokedPath string) (*tls.Config, error) {
 	pool := x509.NewCertPool()
 	if !pool.AppendCertsFromPEM([]byte(caCertPEM)) {
 		return nil, errors.New("加载集群 CA 证书失败")
@@ -389,13 +408,17 @@ func nodeSpecSigningPayload(spec NodeSpec) []byte {
 	return []byte(fmt.Sprintf("xrayctl-mesh-spec-v1|%s|%s|%d|%s", spec.ClusterID, spec.NodeID, spec.DesiredGen, hash))
 }
 
-// SignNodeSpec signs a compiled NodeSpec with the control plane's CA-signed Ed25519 key.
+// SignNodeSpec is reserved for the dedicated root-held configuration signer.
 func SignNodeSpec(spec *NodeSpec, serverCertPEM, serverKeyPEM string) error {
 	if spec == nil {
 		return errors.New("NodeSpec 为空，无法签名")
 	}
 	if strings.TrimSpace(serverCertPEM) == "" || strings.TrimSpace(serverKeyPEM) == "" {
 		return errors.New("缺少控制面签名证书或私钥，拒绝生成未签名 NodeSpec")
+	}
+	cert, err := ParseCertPEM(serverCertPEM)
+	if err != nil || !slices.Contains(cert.ExtKeyUsage, x509.ExtKeyUsageCodeSigning) {
+		return errors.New("签名 NodeSpec 需要专用配置签名证书")
 	}
 	if strings.TrimSpace(spec.DesiredHash) == "" {
 		spec.DesiredHash = spec.ComputeHash()
@@ -404,14 +427,16 @@ func SignNodeSpec(spec *NodeSpec, serverCertPEM, serverKeyPEM string) error {
 	if err != nil {
 		return err
 	}
+	if !priv.Public().(ed25519.PublicKey).Equal(cert.PublicKey) {
+		return errors.New("配置签名密钥与证书不匹配")
+	}
 	sig := ed25519.Sign(priv, nodeSpecSigningPayload(*spec))
 	spec.Signature = base64.RawURLEncoding.EncodeToString(sig)
 	spec.SigningCertPEM = strings.TrimSpace(serverCertPEM)
 	return nil
 }
 
-// VerifyNodeSpecSignature verifies that spec was signed by a valid control-plane
-// server certificate chained to caCertPEM.
+// VerifyNodeSpecSignature rejects legacy TLS-only keys, including old agent copies.
 func VerifyNodeSpecSignature(spec NodeSpec, caCertPEM string, now time.Time) error {
 	if strings.TrimSpace(spec.ClusterID) == "" || strings.TrimSpace(spec.NodeID) == "" {
 		return errors.New("NodeSpec 缺少集群 ID 或节点 ID")
@@ -419,7 +444,7 @@ func VerifyNodeSpecSignature(spec NodeSpec, caCertPEM string, now time.Time) err
 	if strings.TrimSpace(spec.Signature) == "" || strings.TrimSpace(spec.SigningCertPEM) == "" {
 		return errors.New("NodeSpec 缺少控制面签名")
 	}
-	if strings.TrimSpace(spec.DesiredHash) != "" && spec.DesiredHash != spec.ComputeHash() {
+	if spec.DesiredHash == "" || spec.DesiredHash != spec.ComputeHash() {
 		return errors.New("NodeSpec 内容摘要与 desired_hash 不一致")
 	}
 	if strings.TrimSpace(caCertPEM) == "" {
@@ -432,6 +457,9 @@ func VerifyNodeSpecSignature(spec NodeSpec, caCertPEM string, now time.Time) err
 	if srvCert.IsCA {
 		return errors.New("NodeSpec 签名证书不能为 CA")
 	}
+	if !slices.Contains(srvCert.ExtKeyUsage, x509.ExtKeyUsageCodeSigning) {
+		return errors.New("NodeSpec 缺少专用配置签名，请先升级控制机并重新同步")
+	}
 	roots := x509.NewCertPool()
 	if !roots.AppendCertsFromPEM([]byte(caCertPEM)) {
 		return errors.New("加载集群根 CA 失败")
@@ -443,7 +471,7 @@ func VerifyNodeSpecSignature(spec NodeSpec, caCertPEM string, now time.Time) err
 		DNSName:     ControlDomain,
 		Roots:       roots,
 		CurrentTime: now,
-		KeyUsages:   []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		KeyUsages:   []x509.ExtKeyUsage{x509.ExtKeyUsageCodeSigning},
 	}); err != nil {
 		return fmt.Errorf("NodeSpec 签名证书未通过 CA 验证，%w", err)
 	}

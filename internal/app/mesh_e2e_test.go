@@ -70,7 +70,7 @@ func TestMeshEndToEndMultiNodeOrchestrationAndSubStore(t *testing.T) {
 			"name": "emergency-hy2", "source": "local", "displayName": "应急 Hy2", "content": "",
 		},
 	}
-	mockSubStore := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mockSubStore := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		name := strings.TrimPrefix(r.URL.Path, "/sub-secret/api/sub/")
 		subMu.Lock()
 		defer subMu.Unlock()
@@ -97,6 +97,8 @@ func TestMeshEndToEndMultiNodeOrchestrationAndSubStore(t *testing.T) {
 
 	// 2. Initialize control plane node (HK01, --role entry).
 	cpRT, _, _ := newMockMeshRuntime(t, "203.0.113.10", "HK")
+
+	cpRT.subClient = &mesh.SubStoreClient{HTTPClient: mockSubStore.Client()}
 
 	// Dry-run init does not create mesh/.
 	if out, err := runMeshCapture(t, cpRT, "", "init", "--role", "entry", "--dry-run", "--json"); err != nil || !strings.Contains(out, `"HK01"`) {
@@ -244,11 +246,63 @@ subscriptions:
 	if err != nil {
 		t.Fatal(err)
 	}
-	cpSrv, err := mesh.NewControlPlaneServer(cpRT.meshDir(), &mesh.RootIssuer{MeshDir: cpRT.meshDir()})
+	// Simulate an existing cluster whose agent identity includes the legacy TLS key.
+	dir := cpRT.meshDir()
+	trust, err := mesh.LoadRootTrust(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ln, err := mesh.ListenAndServeControlPlane(ctx, 0, cpID.ServerCertPEM, cpID.ServerKeyPEM, cpID.CACertPEM, cpSrv)
+	trust.ControlKeysReady = false
+	if err := mesh.SaveRootTrust(dir, trust); err != nil {
+		t.Fatal(err)
+	}
+	legacy := struct {
+		mesh.AgentIdentity
+		ServerKey string `json:"server_key_pem"`
+	}{cpID, "legacy-only"}
+	identityPath := filepath.Join(dir, "agent", "identity.json")
+	if err := os.WriteFile(identityPath, asJSON(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	keyPath := filepath.Join(dir, mesh.ControlKeysFile)
+	if err := os.Remove(keyPath); err != nil {
+		t.Fatal(err)
+	}
+	before, err := mesh.LoadAgentSpec(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cpRT.upgradeControlKeys(); err != nil {
+		t.Fatal(err)
+	}
+	after, err := mesh.LoadAgentSpec(dir)
+	if err != nil || before.DesiredHash != after.DesiredHash || before.DesiredGen != after.DesiredGen ||
+		before.Signature == after.Signature || mesh.VerifyNodeSpecSignature(after, cpID.CACertPEM, time.Now()) != nil {
+		t.Fatal("migration failed to re-sign the current target")
+	}
+	if raw, err := os.ReadFile(identityPath); err != nil || bytes.Contains(raw, []byte("server_key")) || bytes.Contains(raw, []byte("spec_key")) {
+		t.Fatal("agent identity still contains a privileged key")
+	}
+	if info, err := os.Stat(keyPath); err != nil || info.Mode().Perm() != 0600 {
+		t.Fatal("control keys must be private")
+	}
+	if !strings.Contains(meshIssuerSocketText, "-o root -g "+meshUserName+" -m 0750 /run/xrayctl-mesh") {
+		t.Fatal("issuer socket parent must be accessible to the mesh group")
+	}
+	sock := filepath.Join(t.TempDir(), "issuer.sock")
+	listener, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		_ = mesh.ServeIssuerUnixSocket(ctx, sock, listener, &mesh.RootIssuer{MeshDir: dir}, 0)
+	}()
+	cpSrv, err := mesh.NewAgentControlPlane(dir, mesh.NewUnixSocketIssuerClient(sock), cpID.CACertPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := mesh.ListenAndServeControlPlane(ctx, 0, "", "", cpID.CACertPEM, cpSrv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -320,6 +374,22 @@ subscriptions:
 	// Round 1: JP01 derives Hy2 exit & uploads ExitEndpoints; TW01 stays pure VLESS; then CP applies & waits!
 	syncWorker(twRT)
 	syncWorker(jpRT)
+
+	// A cached target with the same generation and hash must adopt a new signature.
+	cached, err := mesh.LoadAgentSpec(jpRT.meshDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cached.Signature = "old-signature"
+	if err := mesh.SaveAgentSpec(jpRT.meshDir(), cached); err != nil {
+		t.Fatal(err)
+	}
+	syncWorker(jpRT)
+	refreshed, err := mesh.LoadAgentSpec(jpRT.meshDir())
+	if err != nil || refreshed.DesiredHash != cached.DesiredHash || refreshed.DesiredGen != cached.DesiredGen ||
+		mesh.VerifyNodeSpecSignature(refreshed, cpID.CACertPEM, time.Now()) != nil {
+		t.Fatal("heartbeat failed to refresh a signature-only change")
+	}
 
 	// Re-apply with --wait while workers converge on their existing targets.
 	var bgDone atomic.Bool
@@ -926,7 +996,11 @@ func TestMeshEdgeCasesPreflightIsolationUDPFallbackClearAndRollback(t *testing.T
 		Maintenance: mesh.DefaultMaintenanceConfig(),
 	}
 	spec.DesiredHash = spec.ComputeHash()
-	if err := mesh.SignNodeSpec(&spec, id.ServerCertPEM, id.ServerKeyPEM); err != nil {
+	keys, err := mesh.LoadControlKeys(cpRT.meshDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mesh.SignNodeSpec(&spec, keys.SpecCert, keys.SpecKey); err != nil {
 		t.Fatal(err)
 	}
 	_ = mesh.SaveAgentSpec(cpRT.meshDir(), spec)
@@ -975,7 +1049,7 @@ func TestMeshEdgeCasesPreflightIsolationUDPFallbackClearAndRollback(t *testing.T
 	badSpec.DesiredGen = 9
 	badSpec.AllowDirect = false
 	badSpec.DesiredHash = badSpec.ComputeHash()
-	if err := mesh.SignNodeSpec(&badSpec, id.ServerCertPEM, id.ServerKeyPEM); err != nil {
+	if err := mesh.SignNodeSpec(&badSpec, keys.SpecCert, keys.SpecKey); err != nil {
 		t.Fatal(err)
 	}
 	_ = mesh.SaveAgentSpec(cpRT.meshDir(), badSpec)
@@ -1034,6 +1108,12 @@ func TestRealXrayControlOverRealityFullBootstrapAndHeartbeat(t *testing.T) {
 	}
 	_ = mesh.SaveTokenStore(filepath.Join(cpMeshDir, "tokens.json"), tstore)
 
+	if err := mesh.SaveRootTrust(cpMeshDir, mesh.RootTrust{ClusterID: ca.ClusterID, NodeID: "node-cp", NodeName: "HK01", IsControlPlane: true, CACertPEM: ca.CertPEM, ControlKeysReady: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mesh.InitControlKeys(cpMeshDir, ca); err != nil {
+		t.Fatal(err)
+	}
 	cpSrv, err := mesh.NewControlPlaneServer(cpMeshDir, &mesh.RootIssuer{MeshDir: cpMeshDir})
 	if err != nil {
 		t.Fatal(err)

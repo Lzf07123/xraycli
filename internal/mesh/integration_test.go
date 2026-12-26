@@ -16,6 +16,16 @@ import (
 	"time"
 )
 
+func setupControlKeys(t *testing.T, dir string, ca ClusterCA) {
+	t.Helper()
+	if err := SaveRootTrust(dir, RootTrust{ClusterID: ca.ClusterID, NodeID: "node-cp", NodeName: "HK01", IsControlPlane: true, CACertPEM: ca.CertPEM, ControlKeysReady: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InitControlKeys(dir, ca); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestControlPlaneEndToEndWithUnixIssuerAndLease(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -64,6 +74,7 @@ func TestControlPlaneEndToEndWithUnixIssuerAndLease(t *testing.T) {
 	}
 	issuerClient := NewUnixSocketIssuerClient(sockPath)
 
+	setupControlKeys(t, meshDir, ca)
 	cpSrv, err := NewControlPlaneServer(meshDir, issuerClient)
 	if err != nil {
 		t.Fatal(err)
@@ -630,6 +641,7 @@ func TestBootstrapSyncsFreshClusterYAMLRoleByRegionWithoutRestart(t *testing.T) 
 		t.Fatal(err)
 	}
 
+	setupControlKeys(t, dir, ca)
 	// Start control plane BEFORE cluster.yaml exists (just like mesh init -> mesh apply -> mesh join).
 	cpSrv, err := NewControlPlaneServer(dir, &RootIssuer{MeshDir: dir})
 	if err != nil {
@@ -896,6 +908,7 @@ func TestKickPruneAutoGCAndDiskDeletionSync(t *testing.T) {
 	if err := InitRevokedStore(filepath.Join(dir, "revoked.json")); err != nil {
 		t.Fatal(err)
 	}
+	setupControlKeys(t, dir, ca)
 	cpSrv, err := NewControlPlaneServer(dir, &RootIssuer{MeshDir: dir})
 	if err != nil {
 		t.Fatal(err)

@@ -22,7 +22,7 @@ import (
 	"xrayctl/internal/probe"
 )
 
-const cliVersion = "v1.8"
+const cliVersion = "v1.8.1"
 
 // Release builds set both values with -X, including when -buildvcs=false.
 var buildNumber = "dev"
@@ -556,13 +556,20 @@ func Run(args []string, source core.Source) error {
 		return d.status(path, jsonOutput, os.Stdout)
 	case "upstream sync":
 		if apply {
-			unlock, err := defaultMeshRuntime(d, path).lockControlMutation()
+			rt := defaultMeshRuntime(d, path)
+			if !opts.internal {
+				if err := rt.upgradeControlKeys(); err != nil {
+					return err
+				}
+			}
+			unlock, err := rt.lockControlMutation()
 			if err != nil {
 				return err
 			}
 			defer unlock()
 		}
 		res, err := d.reconcileMeshNode(path, apply, !opts.internal, nil)
+		err = res.syncError(err)
 		if jsonOutput {
 			_, werr := os.Stdout.Write(asJSON(res))
 			return errors.Join(err, werr)

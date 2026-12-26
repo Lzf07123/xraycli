@@ -340,6 +340,27 @@ type meshSyncResult struct {
 	ActiveRevision   string            `json:"active_revision,omitempty"`
 }
 
+func updateControlFailure(dir string, id mesh.AgentIdentity, st mesh.NodeStatus) error {
+	if !id.IsControlPlane {
+		return nil
+	}
+	cp, err := mesh.NewControlPlaneServer(dir, nil)
+	if err == nil {
+		_, _, err = cp.UpdateControlPlaneSelfStatus(id.NodeID, st)
+	}
+	if err != nil {
+		return fmt.Errorf("更新控制机异常状态失败，%w", err)
+	}
+	return nil
+}
+
+func (r meshSyncResult) syncError(err error) error {
+	if len(r.SubStoreErrors) > 0 {
+		return errors.Join(err, errors.New("控制面状态更新或订阅发布失败，请检查 mesh sub status 和 mesh alerts"))
+	}
+	return err
+}
+
 // loadVerifiedMeshTrustAndSpec implements strict fail-closed trust verification
 // for the privileged root reconciler and rollback paths (SEC-03).
 // Any missing/corrupt/bad-permission root_trust.json, uninitialized spec.json,
@@ -760,7 +781,7 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 			if err := mesh.SaveAgentStatus(meshDir, st); err != nil {
 				return res, err
 			}
-			if err := fixMeshOwnership(meshDir); err != nil {
+			if err := errors.Join(updateControlFailure(meshDir, id, st), fixMeshOwnership(meshDir)); err != nil {
 				return res, err
 			}
 			res.Phase = mesh.PhaseDegraded
@@ -880,14 +901,8 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 		if sErr := mesh.SaveAgentStatus(meshDir, st); sErr != nil {
 			errs = append(errs, fmt.Errorf("写入失败状态文件失败：%w", sErr))
 		}
-		if id.IsControlPlane {
-			cp, statusErr := mesh.NewControlPlaneServer(meshDir, nil)
-			if statusErr == nil {
-				_, _, statusErr = cp.UpdateControlPlaneSelfStatus(id.NodeID, st)
-			}
-			if statusErr != nil {
-				errs = append(errs, fmt.Errorf("更新控制机失败状态失败：%w", statusErr))
-			}
+		if err := updateControlFailure(meshDir, id, st); err != nil {
+			errs = append(errs, err)
 		}
 		if pErr := fixMeshOwnership(meshDir); pErr != nil {
 			errs = append(errs, fmt.Errorf("修复集群目录权限失败：%w", pErr))

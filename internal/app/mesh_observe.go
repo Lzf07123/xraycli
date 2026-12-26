@@ -26,8 +26,7 @@ type clusterView struct {
 	at         time.Time
 }
 
-// Read a consistent snapshot without instantiating a server, signing targets,
-// or loading Sub-Store credentials. Release the state lock before aggregation.
+// Release the state lock before checking target fingerprints and aggregating.
 func (rt meshRuntime) observeCluster() (clusterView, error) {
 	dir := rt.meshDir()
 	trust, err := controlTrust(dir)
@@ -84,7 +83,7 @@ func (rt meshRuntime) observeCluster() (clusterView, error) {
 	if !hasControl {
 		return clusterView{}, errors.New("控制机不在有效成员中")
 	}
-	meta, metaErr := mesh.LoadSubPushMetaMap(dir)
+	meta, metaErr := mesh.LoadCurrentSubPushMeta(dir, compiled)
 	view.RolloutSummary = mesh.BuildRolloutSummaryWithOptions(compiled, records, meta, mesh.RolloutSummaryOptions{
 		RemoteSubStoreRequired: mesh.IsRemoteSubStoreConfigured(dir, compiled.SubStore), SubMetaErr: metaErr,
 	})

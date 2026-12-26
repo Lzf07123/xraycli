@@ -274,10 +274,7 @@ func TestAuditSEC02RoleTransitionMatrixAndControlPlaneSetRole(t *testing.T) {
 	if err := InitRevokedStore(filepath.Join(dir, "revoked.json")); err != nil {
 		t.Fatal(err)
 	}
-	srvCert, srvKey, err := IssueServerCertificate(ca)
-	if err != nil {
-		t.Fatal(err)
-	}
+	setupControlKeys(t, dir, ca)
 	if err := SaveAgentIdentity(dir, AgentIdentity{
 		ClusterID:      ca.ClusterID,
 		NodeID:         "node-cp",
@@ -285,8 +282,6 @@ func TestAuditSEC02RoleTransitionMatrixAndControlPlaneSetRole(t *testing.T) {
 		Role:           RoleRelay,
 		IsControlPlane: true,
 		CACertPEM:      ca.CertPEM,
-		ServerCertPEM:  srvCert,
-		ServerKeyPEM:   srvKey,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -294,7 +289,6 @@ func TestAuditSEC02RoleTransitionMatrixAndControlPlaneSetRole(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cp.SetSigningKey(srvCert, srvKey)
 	if err := cp.InitState(ClusterState{
 		ClusterID: ca.ClusterID,
 		Nodes: map[string]ClusterNodeRecord{
@@ -331,6 +325,19 @@ func TestAuditSEC02RoleTransitionMatrixAndControlPlaneSetRole(t *testing.T) {
 	if err := VerifyNodeSpecSignature(rec.DesiredSpec, ca.CertPEM, time.Now().UTC()); err != nil {
 		t.Fatalf("DesiredSpec after SetNodeRole (without cluster.yaml) must be validly signed: %v", err)
 	}
+	keys, err := LoadControlKeys(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuer := RootIssuer{MeshDir: dir}
+	if _, err := issuer.signTargets(targetRequest{State: st}, keys); err != nil {
+		t.Fatal(err)
+	}
+	rec.Role = RoleRelay
+	st.Nodes[rec.NodeID] = rec
+	if _, err := issuer.signTargets(targetRequest{State: st}, keys); err == nil {
+		t.Fatal("issuer accepted a role without a signed authorization")
+	}
 }
 
 // TestAuditSEC03TrustValidationAndStrictSpecSignature verifies SEC-03
@@ -344,7 +351,7 @@ func TestAuditSEC03TrustValidationAndStrictSpecSignature(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srvCert1, srvKey1, err := IssueServerCertificate(ca1)
+	srvCert1, srvKey1, err := IssueSpecCertificate(ca1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -535,15 +542,11 @@ func TestAuditSEC05MissingCRLStopsSpecGenerationAndPreservesLastValid(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	srvCert, srvKey, err := IssueServerCertificate(ca)
-	if err != nil {
-		t.Fatal(err)
-	}
+	setupControlKeys(t, dir, ca)
 	cp, err := NewControlPlaneServer(dir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cp.SetSigningKey(srvCert, srvKey)
 	if err := cp.InitState(ClusterState{
 		ClusterID: ca.ClusterID,
 		Nodes: map[string]ClusterNodeRecord{

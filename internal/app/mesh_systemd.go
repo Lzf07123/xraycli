@@ -70,6 +70,7 @@ const meshIssuerSocketText = `[Unit]
 Description=xrayctl mesh on-demand root certificate issuer socket
 
 [Socket]
+ExecStartPre=/usr/bin/install -d -o root -g ` + meshUserName + ` -m 0750 /run/xrayctl-mesh
 ListenStream=/run/xrayctl-mesh/issuer.sock
 SocketMode=0660
 SocketUser=root
@@ -247,6 +248,16 @@ func (m meshSystemd) installUnits(isControlPlane bool) error {
 	if _, err := m.ctl("daemon-reload"); err != nil {
 		return err
 	}
+	if isControlPlane {
+		// enable --now alone leaves an already active socket on the old
+		// directory permissions and may retain an old issuer process.
+		if _, err := m.ctl("stop", meshIssuerService); err != nil {
+			return err
+		}
+		if _, err := m.ctl("restart", meshIssuerSocket); err != nil {
+			return err
+		}
+	}
 	for _, u := range enableUnits {
 		if _, err := m.ctl("enable", "--now", u); err != nil {
 			return fmt.Errorf("启用 %s 失败，%w", u, err)
@@ -254,8 +265,7 @@ func (m meshSystemd) installUnits(isControlPlane bool) error {
 	}
 	if isControlPlane {
 		if _, err := os.Stat(mesh.DefaultIssuerSocket); err != nil {
-			_, _ = m.ctl("stop", meshIssuerService)
-			_, _ = m.ctl("restart", meshIssuerSocket)
+			return fmt.Errorf("控制面签发器 Socket 不可用，%w", err)
 		}
 	}
 	if _, err := m.ctl("restart", meshAgentUnit); err != nil {
@@ -397,7 +407,7 @@ func fixMeshOwnership(meshDir string) error {
 
 	// Strictly root-only secret files & directories.
 	for _, name := range []string{
-		"ca.key.json", "tokens.json", "tokens.json.lock", "revoked.json.lock", "revoked.json.bak",
+		"ca.key.json", mesh.ControlKeysFile, "tokens.json", "tokens.json.lock", "revoked.json.lock", "revoked.json.bak",
 		"substore.secret.yaml", "local_policy.json", "tombstones.json", "sync_meta.json", "root_trust.json",
 		"leave_tx.json",
 	} {

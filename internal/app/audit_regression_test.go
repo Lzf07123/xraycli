@@ -35,7 +35,7 @@ func setupSignedMemberNode(t *testing.T, host, tag, role, nodeID, nodeName strin
 	if err != nil {
 		t.Fatal(err)
 	}
-	srvCert, srvKey, err := mesh.IssueServerCertificate(ca)
+	srvCert, srvKey, err := mesh.IssueSpecCertificate(ca)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -842,6 +842,11 @@ subscriptions:
 		t.Fatalf("SEC-07 REGRESSION: blocked snapshot/meta write was silently treated as synced! %s", applyOut)
 	}
 
+	result, syncErr := cpRT.dep.reconcileMeshNode(cpRT.statePath, true, false, cpRT.subClient)
+	if len(result.SubStoreErrors) == 0 || result.syncError(syncErr) == nil {
+		t.Fatal("internal sync must report a partial publication failure")
+	}
+
 	// Remove blocker directory and test cmdSubSync preview & apply cleanly.
 	_ = os.RemoveAll(metaBlocker)
 	if syncPrev, err := runMeshCapture(t, cpRT, "", "sub", "sync", "--json"); err != nil || !strings.Contains(syncPrev, `"direct-nodes"`) {
@@ -955,7 +960,7 @@ func TestAuditSEC07RemoteSubStoreMetaMissingAndCorruptE2E(t *testing.T) {
 		t.Fatalf("mesh init: %v", err)
 	}
 
-	subSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	subSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method == http.MethodGet {
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -971,10 +976,7 @@ func TestAuditSEC07RemoteSubStoreMetaMissingAndCorruptE2E(t *testing.T) {
 		}
 	}))
 	defer subSrv.Close()
-	cpRT.subClient = &mesh.SubStoreClient{
-		HTTPClient:           &http.Client{Timeout: 5 * time.Second},
-		AllowInsecureForTest: true,
-	}
+	cpRT.subClient = &mesh.SubStoreClient{HTTPClient: subSrv.Client()}
 
 	credsYAML := "apiVersion: xrayctl/v1\nkind: SubStoreCredentials\nbackends:\n  main:\n    backendUrl: " + subSrv.URL + "/api\n"
 	credsPath := filepath.Join(cpRT.meshDir(), "substore.secret.yaml")
@@ -1091,6 +1093,53 @@ subscriptions:
 	v, l, p, f = countStates(sumRestored)
 	if !sumRestored.Converged || v != 3 || l != 0 || p != 0 || f != 0 {
 		t.Fatalf("restored state mismatch: converged=%v verified=%d localOnly=%d pending=%d failed=%d", sumRestored.Converged, v, l, p, f)
+	}
+
+	// A verified revision belongs to exactly one destination.
+	if err := os.WriteFile(credsPath, []byte(strings.Replace(credsYAML, "/api", "/changed", 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	view, err := cpRT.observeCluster()
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, _, p, _ = countStates(view.RolloutSummary)
+	if view.Converged || v != 0 || p != 3 {
+		t.Fatal("old backend confirmation still counts after a target change")
+	}
+	out, err := runMeshCapture(t, cpRT, "", "sub", "status", "--json")
+	if err != nil || strings.Count(out, string(mesh.SubStatePending)) != 3 || strings.Contains(out, "/changed") {
+		t.Fatal("status must show the new target as pending without exposing its URL")
+	}
+	// Refuse to delete a custom credentials file and keep metadata intact.
+	current := filepath.Join(cpRT.meshDir(), "cluster.yaml")
+	custom := strings.Replace(specYAML, "defaultBackend: main", "defaultBackend: main\n  credentialsFile: "+credsPath, 1)
+	if err := os.WriteFile(current, []byte(custom), 0640); err != nil {
+		t.Fatal(err)
+	}
+	if out, err = runMeshCapture(t, cpRT, "", "sub", "clear", "--apply", "--json"); err == nil || !strings.Contains(out, `"external_credentials": true`) {
+		t.Fatal("clear did not reject a custom credentials path")
+	}
+	if _, err := os.Stat(credsPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(current, []byte(specYAML), 0640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(credsPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(credsPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(credsPath, "keep"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err = runMeshCapture(t, cpRT, "", "sub", "clear", "--apply", "--json"); err == nil || !strings.Contains(out, `"applied": false`) {
+		t.Fatal("clear hid a filesystem error")
+	}
+	if _, err := os.Stat(metaPath); err != nil {
+		t.Fatal("clear removed metadata after credential deletion failed")
 	}
 }
 

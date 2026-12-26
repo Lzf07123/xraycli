@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"xrayctl/internal/mesh"
@@ -189,12 +190,16 @@ func planSpec(dir string, t mesh.RootTrust, spec mesh.ClusterSpec) (specPlan, er
 	return p, nil
 }
 
-func stageTargets(st mesh.ClusterState, c mesh.CompiledCluster, id mesh.AgentIdentity) ([]byte, error) {
+func stageTargets(dir string, st mesh.ClusterState, c mesh.CompiledCluster, id mesh.AgentIdentity) ([]byte, error) {
 	if _, ok := c.NodeSpecs[id.NodeID]; !ok {
 		return nil, errors.New("控制机目标缺失")
 	}
+	keys, err := mesh.LoadControlKeys(dir)
+	if err != nil {
+		return nil, err
+	}
 	for key, n := range c.NodeSpecs {
-		if err := mesh.SignNodeSpec(&n, id.ServerCertPEM, id.ServerKeyPEM); err != nil {
+		if err := mesh.SignNodeSpec(&n, keys.SpecCert, keys.SpecKey); err != nil {
 			return nil, err
 		}
 		if err := mesh.VerifyNodeSpecSignature(n, id.CACertPEM, time.Now()); err != nil {
@@ -248,7 +253,7 @@ func (p *specPlan) commit(dir string, id mesh.AgentIdentity, data []byte, source
 	if !p.changed && !p.targetsChanged && !p.repair {
 		return true, nil
 	}
-	raw, err := stageTargets(p.state, p.after, id)
+	raw, err := stageTargets(dir, p.state, p.after, id)
 	if err != nil {
 		return false, err
 	}
@@ -321,7 +326,7 @@ func recoverSpec(dir string, t mesh.RootTrust, id mesh.AgentIdentity) error {
 	if err != nil {
 		return err
 	}
-	raw, err := stageTargets(st, c, id)
+	raw, err := stageTargets(dir, st, c, id)
 	if err != nil {
 		return err
 	}
@@ -329,6 +334,100 @@ func recoverSpec(dir string, t mesh.RootTrust, id mesh.AgentIdentity) error {
 		return err
 	}
 	return finishRevision(dir, r)
+}
+
+// Only an explicit sync on a legacy controller may generate new keys.
+// Never regenerate lost keys after the upgrade has completed.
+func (rt meshRuntime) upgradeControlKeys() error {
+	dir := rt.meshDir()
+	t, err := mesh.LoadRootTrust(dir)
+	if errors.Is(err, mesh.ErrRootTrustMissing) || (err == nil && (!t.IsControlPlane || t.ControlKeysReady)) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	unlock, err := mesh.LockFile(filepath.Join(dir, "spec.lock"), 0600)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	t, err = controlTrust(dir)
+	if err != nil || t.ControlKeysReady {
+		return err
+	}
+	id, ca, err := rt.requireControlPlane()
+	if err != nil {
+		return err
+	}
+	if ca.ClusterID != t.ClusterID || ca.CertPEM != t.CACertPEM || len(id.ControlPlanes) == 0 {
+		return errors.New("控制机 CA 或入口与本机身份不一致，已中止密钥升级")
+	}
+	if _, err = os.Lstat(filepath.Join(dir, mesh.ControlKeysFile)); os.IsNotExist(err) {
+		_, err = mesh.InitControlKeys(dir, ca)
+	}
+	if err != nil {
+		return err
+	}
+	if _, err = mesh.LoadControlKeys(dir); err != nil {
+		return err
+	}
+	if err = rt.systemd.stopAgent(); err != nil {
+		return err
+	}
+	if err = migrateControlTargets(dir, t, id); err != nil {
+		return errors.Join(err, rt.systemd.startAgent())
+	}
+	if err = rt.systemd.installUnits(true); err != nil {
+		return fmt.Errorf("更新控制面服务失败，请修复后重新执行 upstream sync --apply，%w", err)
+	}
+	if rt.systemd.ctl != nil {
+		if err = verifyControlPlaneListening(id.ControlPlanes[0].ControlPort, 5*time.Second); err != nil {
+			return err
+		}
+	}
+	t.ControlKeysReady = true
+	return mesh.SaveRootTrust(dir, t)
+}
+
+func migrateControlTargets(dir string, t mesh.RootTrust, id mesh.AgentIdentity) error {
+	if _, err := os.Lstat(filepath.Join(dir, "spec.pending")); err == nil {
+		if err = recoverSpec(dir, t, id); err != nil {
+			return err
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	unlock, err := mesh.LockFile(stateFile(dir)+".lock", 0600)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	st, revoked, err := readSpecState(dir, t)
+	if err != nil {
+		return err
+	}
+	if st.Nodes[t.NodeID].NodeName != t.NodeName || !slices.Equal(st.ControlPlanes, id.ControlPlanes) {
+		return errors.New("集群状态中的控制机身份或入口不一致")
+	}
+	targets, err := mesh.DeclaredTargets(dir, st, revoked)
+	if err != nil {
+		return err
+	}
+	for _, rec := range mesh.ManagedRecords(st, revoked) {
+		if _, active := targets[rec.NodeID]; !active && rec.LeaseState == mesh.LeaseOffline {
+			// Recovery recompiles the policy before sending the next target.
+			targets[rec.NodeID] = mesh.DefaultNodeSpec(st, rec, revoked)
+		}
+	}
+	raw, err := stageTargets(dir, st, mesh.CompiledCluster{DesiredGen: st.SpecGen, NodeSpecs: targets}, id)
+	if err != nil {
+		return err
+	}
+	if err = mesh.SaveAgentIdentity(dir, id); err != nil {
+		return err
+	}
+	return persistTargets(dir, raw, targets[t.NodeID])
 }
 
 func (rt meshRuntime) lockControlMutation() (func(), error) {
