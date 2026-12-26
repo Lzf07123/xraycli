@@ -542,7 +542,7 @@ subscriptions:
 }
 
 func TestMeshSpecHistoryAndRecovery(t *testing.T) {
-	rt, _, _ := newMockMeshRuntime(t, "203.0.113.10", "HK")
+	rt, svc, fw := newMockMeshRuntime(t, "203.0.113.10", "HK")
 	run := func(args ...string) string {
 		t.Helper()
 		out, err := runMeshCapture(t, rt, "", args...)
@@ -552,20 +552,38 @@ func TestMeshSpecHistoryAndRecovery(t *testing.T) {
 		return out
 	}
 	dir := rt.meshDir()
-	file := filepath.Join(t.TempDir(), "cluster.yaml")
+	file := filepath.Join(t.TempDir(), "fresh", "cluster.yaml")
 	save := func(path, data string) {
 		t.Helper()
 		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	save(file, mesh.ClusterExampleYAML)
+	run("spec", "init-template", "--output", file)
+	if _, err := runMeshCapture(t, rt, "", "spec", "init-template", "--secret", "--output", file); err == nil {
+		t.Fatal("template initialization overwrote an existing file")
+	}
 	nodes := filepath.Join(t.TempDir(), "nodes.yaml")
 	save(nodes, "nodes: [{name: HK01, role: entry}]")
 	offline := rt
 	offline.skipPlatform = false
 	if out, err := runMeshCapture(t, offline, "", "validate", "--file", file, "--nodes", nodes, "--json"); err != nil || !strings.Contains(out, `"desired": 1`) {
 		t.Fatalf("offline simulation: %v", err)
+	}
+	save(nodes, "nodes: [{name: TW01, role: exit}]")
+	for _, out := range []string{run("validate", "--file", file, "--nodes", nodes), run("validate", "--file", file, "--nodes", nodes, "--json")} {
+		if !strings.Contains(out, "订阅 direct-nodes 未匹配线路") || strings.Count(out, "未匹配线路") != 1 {
+			t.Fatal("missing or spurious no-match warning")
+		}
+	}
+	compact := "apiVersion: xrayctl/v1\nkind: ClusterSpec\nsubscriptions:\n- name: sample\n  routes:\n  - kind: direct\n    entry: {protocol: vless, tags: [" + strings.Repeat("x", mesh.MaxClusterYAMLSize-256) + "]}\n"
+	if _, err := mesh.ParseClusterSpec([]byte(compact)); err != nil {
+		t.Fatalf("compact source must fit the input limits: %v", err)
+	}
+	large := filepath.Join(t.TempDir(), "large.yaml")
+	save(large, compact)
+	if _, err := runMeshCapture(t, rt, "", "validate", "--file", large); err == nil || !strings.Contains(err.Error(), "回滚校验") {
+		t.Fatal("accepted a declaration that cannot be rolled back")
 	}
 	save(nodes, "nodes: [{name: HK01, role: entry}, {name: HK01, role: exit}]")
 	for _, args := range [][]string{
@@ -593,7 +611,42 @@ func TestMeshSpecHistoryAndRecovery(t *testing.T) {
 	if !strings.Contains(run("history", "--json"), `"untracked": true`) {
 		t.Fatal("expected untracked declaration")
 	}
-	run("apply", "--file", file, "--wait", "--timeout", "3s")
+	if out := run("diff", "--file", file, "--json"); !strings.Contains(out, `"spec_changed": false`) || !strings.Contains(out, "target_drift") || !strings.Contains(out, `"changed_nodes": 1`) {
+		t.Fatal("identical YAML hid a different persisted node target")
+	}
+	var first specApplyResult
+	if err := json.Unmarshal([]byte(run("apply", "--file", file, "--wait", "--timeout", "3s", "--json")), &first); err != nil || !first.ClusterConverged {
+		t.Fatalf("initial apply did not converge: %v", err)
+	}
+	checkRepair := func(restarts int) {
+		t.Helper()
+		starts := svc.starts
+		var got specApplyResult
+		err := json.Unmarshal([]byte(run("apply", "--file", file, "--wait", "--timeout", "3s", "--json")), &got)
+		if err != nil || !got.ClusterConverged || !got.ServiceHealthy || got.Action != "reconcile" || got.Gen != first.Gen || got.Revision != first.Revision || svc.starts != starts+restarts {
+			t.Fatalf("unexpected repair: err=%v action=%s gen=%d rev=%d restarts=%d", err, got.Action, got.Gen, got.Revision, svc.starts-starts)
+		}
+	}
+	clear(fw.rules)
+	checkRepair(0)
+	if len(fw.rules) != 2 {
+		t.Fatal("missing runtime or permanent firewall rule")
+	}
+	svc.active, svc.enabled = false, false
+	checkRepair(1)
+	svc.port = 0
+	checkRepair(1)
+	zones := fw.zones
+	fw.zones = ""
+	out, applyErr := runMeshCapture(t, rt, "", "apply", "--file", file, "--wait", "--timeout", "3s", "--json")
+	var failed specApplyResult
+	if applyErr == nil || json.Unmarshal([]byte(out), &failed) != nil || failed.ServiceHealthy || failed.ClusterConverged || failed.LocalSync.Phase != mesh.PhaseFailed {
+		t.Fatal("unrecoverable runtime drift reported as healthy")
+	}
+	if status, err := mesh.LoadAgentStatus(dir); err != nil || len(status.PublishedRoutes) != 0 || status.SyncPhase != mesh.PhaseFailed {
+		t.Fatal("unhealthy routes were still advertised")
+	}
+	fw.zones = zones
 	save(file, "# comment\n"+strings.Replace(mesh.ClusterExampleYAML, "protocol: vless", "protocol: VLESS", 1))
 	if out := run("diff", "--file", file, "--json"); !strings.Contains(out, `"spec_changed": false`) {
 		t.Fatal("semantic no-op reported as a change")
@@ -1060,6 +1113,12 @@ func TestMeshNodeKickPruneAndPublicIPReporting(t *testing.T) {
 	}
 	if err := cpSrv.InitState(st); err != nil {
 		t.Fatal(err)
+	}
+
+	var report bytes.Buffer
+	var diagnosis clusterDoctorReport
+	if err := runClusterDoctor(cpRT.statePath, true, &report); err != nil || json.Unmarshal(report.Bytes(), &diagnosis) != nil || diagnosis.Rollout.TotalNodes != 2 || diagnosis.Rollout.OfflineCnt != 0 {
+		t.Fatalf("retired node must not block cluster doctor: %v", err)
 	}
 
 	// 1. mesh nodes, rollout status, and node describe all include public IPv4!

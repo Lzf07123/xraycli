@@ -711,24 +711,34 @@ func (s *ControlPlaneServer) now() time.Time {
 	return time.Now().UTC()
 }
 
+func (s *ControlPlaneServer) readStateLocked(info os.FileInfo) error {
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("拒绝读取非普通状态文件 %s", s.StatePath)
+	}
+	data, err := ReadFileSafe(s.StatePath, MaxMeshStateFileSize)
+	if err != nil {
+		return err
+	}
+	var st ClusterState
+	if err := json.Unmarshal(data, &st); err != nil {
+		return fmt.Errorf("解析 cluster_state.json 失败，%w", err)
+	}
+	if s.state.ClusterID != "" && st.ClusterID != s.state.ClusterID {
+		return errors.New("集群状态归属已变化，拒绝写回")
+	}
+	s.state = st
+	s.stateInfo = info
+	return nil
+}
+
 // ReloadFromDisk loads cluster_state.json and optional cluster.yaml from disk.
 func (s *ControlPlaneServer) ReloadFromDisk() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if info, err := os.Lstat(s.StatePath); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			return fmt.Errorf("拒绝读取非普通状态文件 %s", s.StatePath)
-		}
-		data, err := ReadFileSafe(s.StatePath, MaxMeshStateFileSize)
-		if err != nil {
+		if err := s.readStateLocked(info); err != nil {
 			return err
 		}
-		var st ClusterState
-		if err := json.Unmarshal(data, &st); err != nil {
-			return fmt.Errorf("解析 cluster_state.json 失败，%w", err)
-		}
-		s.state = st
-		s.stateInfo = info
 	} else if !os.IsNotExist(err) {
 		return err
 	}
@@ -859,9 +869,22 @@ func (s *ControlPlaneServer) UpdateControlPlaneSelfStatus(selfNodeID string, sta
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// The daemon may have saved worker heartbeats between construction and
+	// the file lock. Merge the self update into that exact snapshot.
+	if s.StatePath != "" {
+		info, err := os.Lstat(s.StatePath)
+		if err != nil {
+			return ClusterState{}, CompiledCluster{}, err
+		}
+		if diskFileChanged(s.stateInfo, info) {
+			if err := s.readStateLocked(info); err != nil {
+				return ClusterState{}, CompiledCluster{}, err
+			}
+		}
+	}
 	s.syncDiskChangesLocked()
 	rec, ok := s.state.Nodes[selfNodeID]
-	if !ok {
+	if !ok || !rec.IsControlPlane {
 		return ClusterState{}, CompiledCluster{}, fmt.Errorf("集群状态中未找到控制面节点 %s", selfNodeID)
 	}
 	status.NodeID = selfNodeID
@@ -1319,7 +1342,7 @@ func (s *ControlPlaneServer) PruneRemovedNodes() ([]ClusterNodeRecord, error) {
 
 // TickLeases executes the Node Lease state machine transitions:
 // Ready -> Suspect (after suspectThreshold*heartbeatInterval, no restarts)
-// Suspect -> Offline -> Removed (after offlineGrace, triggers recompile & Sub-Store update).
+// Suspect -> Offline after offlineGrace. Only explicit retirement uses Removed.
 func (s *ControlPlaneServer) TickLeases(now time.Time) bool {
 	s.mu.Lock()
 	s.syncDiskChangesLocked()
@@ -1338,7 +1361,7 @@ func (s *ControlPlaneServer) TickLeases(now time.Time) bool {
 		if rec.IsControlPlane || rec.LeaseState == LeaseDraining {
 			continue
 		}
-		if rec.LeaseState == LeaseRemoved {
+		if rec.LeaseState == LeaseRemoved || rec.LeaseState == LeaseOffline {
 			removedAt := rec.OfflineSince
 			if removedAt.IsZero() {
 				removedAt = rec.DrainingSince
@@ -1370,7 +1393,7 @@ func (s *ControlPlaneServer) TickLeases(now time.Time) bool {
 		}
 		age := now.Sub(rec.LastHeartbeat)
 		if age >= offlineAfter {
-			rec.LeaseState = LeaseRemoved
+			rec.LeaseState = LeaseOffline
 			rec.OfflineSince = now.UTC()
 			rec.Status.SyncPhase = PhaseOffline
 			rec.Status.PublishedRoutes = nil
@@ -1879,6 +1902,8 @@ func (s *ControlPlaneServer) handleHeartbeat(w http.ResponseWriter, r *http.Requ
 		}
 	} else {
 		rec.LeaseState = LeaseReady
+		rec.OfflineSince = time.Time{}
+		rec.DrainingSince = time.Time{}
 		if prevLease == LeaseSuspect || prevLease == LeaseOffline || prevLease == LeaseRemoved {
 			needRecompile = true
 			ev = &Event{

@@ -8,6 +8,11 @@ import (
 )
 
 func TestClusterSpecStrictValidation(t *testing.T) {
+	duplicateRegion := strings.Replace(ClusterExampleYAML, "HK: entry", "HK: entry\n    hk: exit", 1)
+	if _, err := ParseClusterSpec([]byte(duplicateRegion)); err == nil || !strings.Contains(err.Error(), "归一化后重复") {
+		t.Fatalf("conflicting aliases must fail deterministically: %v", err)
+	}
+
 	// Unknown field must be rejected by KnownFields(true).
 	badUnknown := strings.Replace(ClusterExampleYAML, "apiVersion: xrayctl/v1", "apiVersion: xrayctl/v1\nunknownTypoField: true", 1)
 	if _, err := ParseClusterSpec([]byte(badUnknown)); err == nil {

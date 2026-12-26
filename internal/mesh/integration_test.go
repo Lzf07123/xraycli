@@ -295,8 +295,10 @@ func TestControlPlaneEndToEndWithUnixIssuerAndLease(t *testing.T) {
 	_, _, _ = jp.agent.Step(ctx)
 	_, _, _ = us.agent.Step(ctx)
 	cpSrv.TickLeases(nowFn())
-	if st := cpSrv.StateSnapshot(); st.Nodes[tw.id].LeaseState != LeaseRemoved {
-		t.Fatalf("expected TW01 Removed after 16m, got %s", st.Nodes[tw.id].LeaseState)
+	if st := cpSrv.StateSnapshot(); st.Nodes[tw.id].LeaseState != LeaseOffline {
+		t.Fatalf("expected TW01 Offline after 16m, got %s", st.Nodes[tw.id].LeaseState)
+	} else if roll := BuildRolloutSummary(cpSrv.CompiledSnapshot(), ManagedRecords(st, nil), nil); roll.OfflineCnt != 1 || roll.Converged {
+		t.Fatal("a timed-out worker must still block convergence")
 	}
 	if len(cpSrv.CompiledSnapshot().NodeSpecs[cpNodeID].Upstreams) != 2 {
 		t.Fatalf("expected 2 upstreams after TW01 offline, got %d", len(cpSrv.CompiledSnapshot().NodeSpecs[cpNodeID].Upstreams))
@@ -323,6 +325,8 @@ func TestControlPlaneEndToEndWithUnixIssuerAndLease(t *testing.T) {
 	}
 	if st := cpSrv.StateSnapshot(); st.Nodes[us.id].LeaseState != LeaseRemoved {
 		t.Fatalf("expected US01 Removed immediately on draining, got %s", st.Nodes[us.id].LeaseState)
+	} else if len(ManagedRecords(st, nil)) != len(st.Nodes)-1 {
+		t.Fatal("drained member must not block rollout")
 	}
 
 	// 7. Revoke JP01 -> CRL rejects subsequent heartbeats (either at TLS handshake or HTTP 403)!
@@ -933,6 +937,19 @@ func TestKickPruneAutoGCAndDiskDeletionSync(t *testing.T) {
 		t.Fatal(err)
 	}
 	daemonSrv.Now = func() time.Time { return now }
+
+	// A sync command opened its snapshot just before the daemon wrote a heartbeat.
+	fresh := daemonSrv.StateSnapshot()
+	worker := fresh.Nodes["us1-id"]
+	worker.Status.Port = 54433
+	fresh.Nodes[worker.NodeID] = worker
+	if err := daemonSrv.InitState(fresh); err != nil {
+		t.Fatal(err)
+	}
+	merged, _, err := cpSrv.UpdateControlPlaneSelfStatus("cp-id", fresh.Nodes["cp-id"].Status)
+	if err != nil || merged.Nodes[worker.NodeID].Status.Port != worker.Status.Port {
+		t.Fatalf("sync overwrote a newer worker heartbeat: %v", err)
+	}
 
 	// Cannot kick control plane itself.
 	if _, err := cpSrv.KickNode("HK01", "admin_kicked"); err == nil {

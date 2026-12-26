@@ -684,14 +684,18 @@ func TestAuditSEC05DoctorClusterChecksCRLAndTrust(t *testing.T) {
 		t.Fatal("expected runClusterDoctor to return non-nil error when revoked.json is missing")
 	}
 	var repBad struct {
-		OK     bool              `json:"ok"`
-		Checks []diagnosticCheck `json:"checks"`
+		OK      bool                `json:"ok"`
+		Checks  []diagnosticCheck   `json:"checks"`
+		Rollout mesh.RolloutSummary `json:"rollout"`
 	}
 	if err := json.Unmarshal(buf.Bytes(), &repBad); err != nil {
 		t.Fatalf("decode doctor bad JSON: %v\n%s", err, buf.String())
 	}
 	if c, ok := findCheck(repBad.Checks, "crl_integrity"); !ok || c.Status != "fail" || repBad.OK {
 		t.Fatalf("expected crl_integrity fail and OK=false when revoked.json missing, got check=%+v OK=%v", c, repBad.OK)
+	}
+	if repBad.Rollout.Converged || repBad.Rollout.TotalNodes != 0 {
+		t.Fatal("unverified membership must not yield a healthy rollout")
 	}
 }
 

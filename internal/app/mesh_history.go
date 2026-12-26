@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"xrayctl/internal/mesh"
+
+	"gopkg.in/yaml.v3"
 )
 
 const specHistoryDir = "spec-history"
@@ -55,6 +57,38 @@ type specRevision struct {
 	Checksum  string                             `json:"checksum,omitempty"`
 }
 
+// History stores defaulted declarations. Verify that the exact YAML rollback
+// would write passes the same size, structure and schema checks as a new file.
+func rollbackYAML(spec mesh.ClusterSpec) ([]byte, error) {
+	data, err := yaml.Marshal(spec)
+	if err != nil {
+		return nil, errors.New("无法生成回滚声明")
+	}
+	parsed, err := mesh.ParseClusterSpec(data)
+	if err != nil || mesh.SpecDigest(parsed) != mesh.SpecDigest(spec) {
+		return nil, errors.New("补全默认值后的声明无法通过回滚校验，请精简配置并检查 YAML 大小和节点数限制")
+	}
+	return data, nil
+}
+
+func describeNode(n mesh.NodeSpec) specNode {
+	row := specNode{Name: n.NodeName, Role: n.Role, Hash: n.DesiredHash, Direct: n.AllowDirect, Hy2: n.Hy2.Enabled, Exit: n.ExposeExit, Hy2Exit: n.ExposeHy2Exit, Memberships: n.SubMemberships}
+	n.Maintenance = mesh.MaintenanceConfig{}
+	n.SubMemberships = nil
+	n.RevokedPeerIDs = nil
+	if !n.Hy2.Enabled {
+		n.Hy2 = mesh.DesiredHy2{}
+	}
+	n.Upstreams = slices.Clone(n.Upstreams)
+	for i, u := range n.Upstreams {
+		row.Upstreams = append(row.Upstreams, u.Name)
+		n.Upstreams[i].PeerGen = 0
+		n.Upstreams[i].PeerTags = nil
+	}
+	row.DataHash = n.ComputeHash()
+	return row
+}
+
 func describeSpec(spec mesh.ClusterSpec, c mesh.CompiledCluster, rev uint64) specRevision {
 	r := specRevision{Version: 1, ClusterID: c.ClusterID, Spec: spec, Digest: mesh.SpecDigest(spec),
 		Nodes: make(map[string]specNode, len(c.NodeSpecs)), Routes: make(map[string][]mesh.SemanticRouteKey, len(c.SubOrder))}
@@ -63,21 +97,7 @@ func describeSpec(spec mesh.ClusterSpec, c mesh.CompiledCluster, rev uint64) spe
 		r.Previous = rev - 1
 	}
 	for id, n := range c.NodeSpecs {
-		row := specNode{Name: n.NodeName, Role: n.Role, Hash: n.DesiredHash, Direct: n.AllowDirect, Hy2: n.Hy2.Enabled, Exit: n.ExposeExit, Hy2Exit: n.ExposeHy2Exit, Memberships: n.SubMemberships}
-		n.Maintenance = mesh.MaintenanceConfig{}
-		n.SubMemberships = nil
-		n.RevokedPeerIDs = nil
-		if !n.Hy2.Enabled {
-			n.Hy2 = mesh.DesiredHy2{}
-		}
-		n.Upstreams = slices.Clone(n.Upstreams)
-		for i, u := range n.Upstreams {
-			row.Upstreams = append(row.Upstreams, u.Name)
-			n.Upstreams[i].PeerGen = 0
-			n.Upstreams[i].PeerTags = nil
-		}
-		row.DataHash = n.ComputeHash()
-		r.Nodes[id] = row
+		r.Nodes[id] = describeNode(n)
 	}
 	for name, sub := range c.Subscriptions {
 		keys := make([]mesh.SemanticRouteKey, 0, len(sub.DesiredRoutes))

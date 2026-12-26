@@ -538,11 +538,14 @@ func runClusterDoctor(statePath string, jsonOutput bool, out io.Writer) error {
 		return err
 	}
 	st := cpSrv.StateSnapshot()
-	recs := make([]mesh.ClusterNodeRecord, 0, len(st.Nodes))
-	for _, r := range st.Nodes {
-		recs = append(recs, r)
+	revoked, revErr := mesh.RevokedIDs(meshDir)
+	// Preserve the structured diagnosis on CRL failure without treating
+	// unverified members as active or an empty cluster as converged.
+	rollout := mesh.RolloutSummary{ClusterID: st.ClusterID, DesiredGen: st.SpecGen}
+	var metaErr error
+	if revErr == nil {
+		rollout, metaErr = buildClusterRolloutSummary(meshDir, cpSrv.CompiledSnapshot(), mesh.ManagedRecords(st, revoked))
 	}
-	rollout, metaErr := buildClusterRolloutSummary(meshDir, cpSrv.CompiledSnapshot(), recs)
 
 	rep := clusterDoctorReport{
 		OK:        true,
@@ -564,10 +567,9 @@ func runClusterDoctor(statePath string, jsonOutput bool, out io.Writer) error {
 	addCheck("root_trust_integrity", trustErr == nil, "控制机根信任锚 (root_trust.json) 完整性", "检查 root_trust.json 权限与内容")
 
 	revokedPath := filepath.Join(meshDir, "revoked.json")
-	revStore, revErr := mesh.LoadRevokedStore(revokedPath)
 	bakData, bakErr := mesh.ReadPrivateFileSafe(mesh.RevokedBackupPath(revokedPath), mesh.MaxMeshStateFileSize)
 	crlOK := revErr == nil && bakErr == nil && len(bakData) > 0
-	crlMsg := fmt.Sprintf("节点吊销列表 (revoked.json) 与备份完整性（已吊销 %d 个节点）", len(revStore.Revoked))
+	crlMsg := fmt.Sprintf("节点吊销列表 (revoked.json) 与备份完整性（已吊销 %d 个节点）", len(revoked))
 	if revErr != nil {
 		crlMsg = "节点吊销列表缺失或损坏: " + mesh.SanitizeMessage(revErr.Error())
 	} else if bakErr != nil {
@@ -579,7 +581,7 @@ func runClusterDoctor(statePath string, jsonOutput bool, out io.Writer) error {
 		addCheck("substore_meta_integrity", false, "订阅发布状态元数据 (subscriptions/meta.json) 损坏", "检查 subscriptions/meta.json 并重新执行 mesh sub sync --apply")
 	}
 
-	nodesHealthy := rollout.OfflineCnt == 0 && rollout.FailedCnt == 0
+	nodesHealthy := revErr == nil && rollout.OfflineCnt == 0 && rollout.FailedCnt == 0
 	addCheck("cluster_leases", nodesHealthy,
 		fmt.Sprintf("全网节点存活与同步健康 (%d/%d Converged, Offline=%d, Failed=%d)", rollout.ConvergedCnt, rollout.TotalNodes, rollout.OfflineCnt, rollout.FailedCnt),
 		"使用 xrayctl mesh nodes 与 mesh node describe 定位异常节点")
@@ -589,7 +591,7 @@ func runClusterDoctor(statePath string, jsonOutput bool, out io.Writer) error {
 		fmt.Sprintf("全网声明式配置收敛 (gen=%d)", rollout.DesiredGen),
 		"查看 xrayctl mesh rollout status 与 mesh events")
 
-	subOK := true
+	subOK := revErr == nil && metaErr == nil
 	var subIssues []string
 	for _, sub := range rollout.Subscriptions {
 		if !sub.Enabled {

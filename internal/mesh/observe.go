@@ -532,21 +532,7 @@ func BuildRolloutSummaryWithOptions(compiled CompiledCluster, records []ClusterN
 		return strings.Compare(a.NodeName, b.NodeName)
 	})
 
-	// Index verified published routes by semantic key (Publish-After-Verify).
-	publishedKeys := make(map[SemanticRouteKey]bool)
-	publishedStatic := make(map[string]bool) // entryNodeID|entryProto|staticName
 	for _, rec := range sorted {
-		if rec.Role != RoleNone && (rec.LeaseState == LeaseReady || rec.LeaseState == LeaseSuspect) {
-			for _, pr := range rec.Status.PublishedRoutes {
-				if pr.EntryNodeID != rec.NodeID {
-					continue
-				}
-				publishedKeys[pr.SemanticKey()] = true
-				if pr.ExitKind == "static" {
-					publishedStatic[pr.EntryNodeID+"|"+pr.EntryProtocol+"|"+pr.ExitKey] = true
-				}
-			}
-		}
 		phase := EvaluateNodePhase(rec)
 		summary.TotalNodes++
 		switch phase {
@@ -615,7 +601,6 @@ func BuildRolloutSummaryWithOptions(compiled CompiledCluster, records []ClusterN
 			Enabled:            csub.Spec.IsEnabled(),
 			Format:             csub.Spec.Format,
 			Desired:            len(csub.DesiredRoutes),
-			SubRevision:        meta.SubRevision,
 			LastPushedRev:      meta.LastPushedRev,
 			TargetID:           meta.TargetID,
 			LastPushedTargetID: meta.LastPushedTargetID,
@@ -628,17 +613,12 @@ func BuildRolloutSummaryWithOptions(compiled CompiledCluster, records []ClusterN
 			summary.Subscriptions = append(summary.Subscriptions, row)
 			continue
 		}
-		for _, want := range csub.DesiredRoutes {
-			found := publishedKeys[want.Key]
-			if !found && want.IncludesStatic {
-				found = publishedStatic[want.Key.EntryNodeID+"|"+want.Key.EntryProtocol+"|"+want.Key.ExitKey]
-			}
-			if found {
-				row.Published++
-			} else {
-				row.Missing = append(row.Missing, want.Label)
-			}
-		}
+		// A heartbeat can change the content before the next publisher run.
+		// Compare the same rendered, deduplicated slice that Push would send.
+		agg, aggErr := AggregateSubscription(csub, records)
+		row.SubRevision = agg.SubRevision
+		row.Published = len(agg.Routes)
+		row.Missing = agg.MissingRoutes
 
 		// Determine explicit PublishState and Synced consistently (SEC-07).
 		// Remote requirement is derived independently from effective cluster
@@ -650,14 +630,17 @@ func BuildRolloutSummaryWithOptions(compiled CompiledCluster, records []ClusterN
 			meta.RemoteEnabled || meta.TargetID != "" || meta.LastPushedRev != "" ||
 			meta.State == SubStateVerified || meta.State == SubStatePublishing || meta.State == SubStateFailed
 		row.RemoteEnabled = remoteRequired
-		targetMatches := meta.TargetID == "" || (meta.LastPushedTargetID != "" && meta.LastPushedTargetID == meta.TargetID)
-		revMatches := meta.SubRevision != "" && meta.LastPushedRev != "" && meta.SubRevision == meta.LastPushedRev
+		targetMatches := meta.TargetID != "" && meta.LastPushedTargetID == meta.TargetID
+		revMatches := agg.SubRevision != "" && meta.SubRevision == agg.SubRevision && meta.LastPushedRev == agg.SubRevision
 
 		switch {
 		case opts.SubMetaErr != nil:
 			row.PublishState = SubStateFailed
 			row.Synced = false
 			row.LastError = SanitizeMessage(fmt.Sprintf("订阅同步元数据读取或解析失败：%v", opts.SubMetaErr))
+		case aggErr != nil:
+			row.PublishState = SubStateFailed
+			row.LastError = "无法聚合当前订阅线路"
 		case meta.LastError != "" || meta.State == SubStateFailed:
 			row.PublishState = SubStateFailed
 			row.Synced = false
@@ -671,7 +654,7 @@ func BuildRolloutSummaryWithOptions(compiled CompiledCluster, records []ClusterN
 			} else if meta.State == SubStatePublishing {
 				row.PublishState = SubStatePublishing
 				row.Synced = false
-			} else if revMatches && targetMatches && (meta.State == SubStateVerified || meta.State == "") {
+			} else if revMatches && targetMatches && meta.State == SubStateVerified && !(agg.EmptyGuard && len(agg.Routes) == 0) {
 				row.PublishState = SubStateVerified
 				row.Synced = true
 			} else {
@@ -679,7 +662,7 @@ func BuildRolloutSummaryWithOptions(compiled CompiledCluster, records []ClusterN
 				row.Synced = false
 			}
 		default:
-			if hasMeta && meta.State == SubStatePending {
+			if hasMeta && (meta.State != SubStateLocalOnly || meta.SubRevision != agg.SubRevision) {
 				row.PublishState = SubStatePending
 				row.Synced = false
 			} else {

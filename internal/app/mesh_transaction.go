@@ -16,6 +16,8 @@ type specPlan struct {
 	records        []mesh.ClusterNodeRecord
 	before, after  mesh.CompiledCluster
 	base, next     specRevision
+	drifted        map[string]specNode
+	invalidTargets []string
 	importBase     bool
 	changed        bool
 	targetsChanged bool
@@ -124,6 +126,9 @@ func planSpec(dir string, t mesh.RootTrust, spec mesh.ClusterSpec) (specPlan, er
 	}
 	p.base = describeSpec(current, p.before, rev)
 	if p.importBase {
+		if _, err = rollbackYAML(current); err != nil {
+			return p, fmt.Errorf("当前声明无法导入历史，%w", err)
+		}
 		if err = p.base.seal("import", 0, head.Digest); err != nil {
 			return p, err
 		}
@@ -139,12 +144,22 @@ func planSpec(dir string, t mesh.RootTrust, spec mesh.ClusterSpec) (specPlan, er
 	if _, ok := p.after.NodeSpecs[t.NodeID]; !ok {
 		return p, errors.New("控制机不在当前有效成员列表中")
 	}
+	p.drifted = make(map[string]specNode)
 	for id, n := range p.after.NodeSpecs {
 		prev := st.Nodes[id].DesiredSpec
-		if prev.DesiredHash != n.DesiredHash && prev.DesiredHash != "" && prev.ComputeHash() == prev.DesiredHash {
+		validHash := prev.DesiredHash != "" && prev.ComputeHash() == prev.DesiredHash
+		if prev.DesiredHash != n.DesiredHash && validHash {
 			p.targetsChanged = true
 		}
-		if prev.DesiredHash != n.DesiredHash || prev.ComputeHash() != n.DesiredHash || prev.DesiredGen != n.DesiredGen || mesh.VerifyNodeSpecSignature(prev, t.CACertPEM, time.Now()) != nil {
+		if !validHash || prev.NodeID != id || prev.ClusterID != t.ClusterID || mesh.VerifyNodeSpecSignature(prev, t.CACertPEM, time.Now()) != nil {
+			p.invalidTargets = append(p.invalidTargets, n.NodeName)
+			p.repair = true
+			continue
+		}
+		if prev.DesiredHash != p.base.Nodes[id].Hash {
+			p.drifted[id] = describeNode(prev)
+		}
+		if prev.DesiredHash != n.DesiredHash || prev.DesiredGen != n.DesiredGen {
 			p.repair = true
 		}
 	}

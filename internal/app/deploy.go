@@ -227,7 +227,8 @@ func (d deployment) resolveEndpoint(old selection, prior serviceState, owned int
 	}
 	var report *sniReport
 	resolveZone := d.fw.zone
-	if !r.dry && r.edit != "upstream prune" {
+	// Background mesh repair must not activate a stopped host firewall.
+	if !r.dry && !r.meshSync && r.edit != "upstream prune" {
 		resolveZone = d.deploymentZone
 	}
 	r.needUDP = !r.rollback && r.port == 0 && (old.Port == 0 || r.rotatePort) && n.hy2UsesSamePort(*r)
@@ -415,7 +416,8 @@ func (d deployment) up(r request) (node, error) {
 		return nil
 	}
 	var update func() error
-	if old != s || prior.overwriteHash != "" || len(changes) != 0 || !prior.active || !prior.enabled {
+	repairListener := r.meshSync && prior.active && !d.service.listening(prior.pid, old)
+	if old != s || prior.overwriteHash != "" || len(changes) != 0 || !prior.active || !prior.enabled || repairListener {
 		update = func() error {
 			if current.Hy2 != nil && n.Hy2 != nil && current.Hy2.Pin != n.Hy2.Pin {
 				fmt.Fprintln(os.Stderr, pinChangeWarning)
@@ -425,7 +427,7 @@ func (d deployment) up(r request) (node, error) {
 					}
 				}
 			}
-			if err := d.service.activate(dir, prior, s, b, upgrade, runningPID); err != nil {
+			if err := d.service.activate(dir, prior, s, b, upgrade, repairListener, runningPID); err != nil {
 				return err
 			}
 			return verify()

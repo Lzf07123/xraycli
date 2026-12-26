@@ -31,6 +31,9 @@ func loadCandidate(path string) ([]byte, mesh.ClusterSpec, error) {
 		}
 		return nil, spec, errors.New(quotedSpecValue.ReplaceAllString(mesh.StripControlChars(msg), "[已隐藏]"))
 	}
+	if _, err := rollbackYAML(spec); err != nil {
+		return nil, spec, err
+	}
 	return data, spec, nil
 }
 
@@ -71,7 +74,7 @@ func (rt meshRuntime) cmdValidate(opts meshCLIOptions) error {
 				fmt.Fprintf(&b, "    %s\n", label)
 			}
 			if sub.Spec.IsEnabled() && len(routes) == 0 {
-				fmt.Fprintln(&b, "    未匹配线路，请检查地区、角色和选择器")
+				c.Warnings = append(c.Warnings, fmt.Sprintf("订阅 %s 未匹配线路，请检查地区、角色和选择器", name))
 			}
 			rows = append(rows, object{"name": name, "enabled": sub.Spec.IsEnabled(), "desired": len(routes), "routes": routes})
 		}
@@ -268,7 +271,12 @@ func (d *specDiff) warn(code, name, message string) {
 }
 
 func previewDiff(dir string, p specPlan, rollback uint64) (specDiff, error) {
-	d := compareSpecs(p.base, p.next)
+	// Compiling both declarations against today's members can hide a topology
+	// change. Only the live diff uses the last signed targets as its baseline.
+	base := p.base
+	base.Nodes = maps.Clone(base.Nodes)
+	maps.Copy(base.Nodes, p.drifted)
+	d := compareSpecs(base, p.next)
 	d.Mode = "file"
 	if rollback != 0 {
 		d.Mode = "rollback"
@@ -276,6 +284,13 @@ func previewDiff(dir string, p specPlan, rollback uint64) (specDiff, error) {
 	}
 	if p.importBase {
 		d.warn("untracked", "", "当前声明尚未归档，正式应用时将先导入")
+	}
+	for _, id := range slices.Sorted(maps.Keys(p.drifted)) {
+		d.warn("target_drift", p.drifted[id].Name, "已保存的节点目标与当前声明重新编译结果不同")
+	}
+	slices.Sort(p.invalidTargets)
+	for _, name := range p.invalidTargets {
+		d.warn("target_repair", name, "已保存的节点目标缺失或校验失败，应用时将重新签发")
 	}
 	meta, metaErr := mesh.LoadSubPushMetaMap(dir)
 	if metaErr != nil {

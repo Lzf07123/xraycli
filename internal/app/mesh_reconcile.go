@@ -213,6 +213,10 @@ func buildNodeStatus(
 	pub, _ := n.publicKey()
 	_, certExp, _ := mesh.NeedsCertRenewal(id.ClientCertPEM, now)
 	pubRoutes := buildPublishedRoutes(n, id)
+	exits := buildExitEndpoints(n)
+	if !localHealthOK {
+		pubRoutes, exits = nil, nil
+	}
 
 	var hy2Exp time.Time
 	var hy2Port int
@@ -280,7 +284,7 @@ func buildNodeStatus(
 		Hy2Pin:          hy2Pin,
 		Hy2SelfSigned:   hy2SelfSigned,
 		Hy2ExpiresAt:    hy2Exp,
-		ExitEndpoints:   buildExitEndpoints(n),
+		ExitEndpoints:   exits,
 		StaticUpstreams: buildStaticUpstreamNames(n),
 		SeenGen:         spec.DesiredGen,
 		SeenHash:        spec.DesiredHash,
@@ -549,9 +553,16 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 		(plan.ExposeHy2Exit == (current.Mesh.ExitHy2Auth != "")) &&
 		(plan.NoProxy == current.Mesh.NoProxy) &&
 		(plan.DenyDirect == current.Mesh.DenyDirect)
-	if !plan.HasChanges && len(plan.WarningReasons) == 0 && prevStatus.SyncPhase == mesh.PhaseConverged &&
+	aligned := !plan.HasChanges && len(plan.WarningReasons) == 0 && prevStatus.SyncPhase == mesh.PhaseConverged &&
 		prevStatus.AppliedGen == spec.DesiredGen && prevStatus.AppliedHash == spec.DesiredHash &&
-		roleAligned && exitAligned {
+		roleAligned && exitAligned
+	// A matching generation says nothing about the current unit, listeners or
+	// firewall. Let the normal deployment transaction repair any drift.
+	if aligned && d.verifyBeforeCommit(filepath.Dir(statePath), s) != nil {
+		res.Changed = true
+		aligned = false
+	}
+	if aligned {
 		newStatus := buildNodeStatus(current, id, spec, spec.DesiredGen, spec.DesiredHash, mesh.PhaseConverged, "converged", "", nil, 0, plan.Hy2Action == mesh.Hy2Frozen, true, "", now)
 		if err := mesh.SaveAgentStatus(meshDir, newStatus); err != nil {
 			return res, err
@@ -841,11 +852,25 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 			NodeID: id.NodeID, NodeName: id.NodeName, Reason: reason,
 			Message: fmt.Sprintf("协调应用 gen=%d (ip=%s) 失败并回滚保留旧修订：%s", spec.DesiredGen, current.Host, upErr.Error()),
 		})
-		st := buildNodeStatus(current, id, spec, prevStatus.AppliedGen, prevStatus.AppliedHash, mesh.PhaseFailed, reason, upErr.Error(), upstreamIssues, hy2FallbackPort, plan.Hy2Action == mesh.Hy2Frozen, true, "", now)
+		healthErr := d.verifyBeforeCommit(filepath.Dir(statePath), s)
+		healthMsg := ""
+		if healthErr != nil {
+			healthMsg = mesh.SanitizeMessage(healthErr.Error())
+		}
+		st := buildNodeStatus(current, id, spec, prevStatus.AppliedGen, prevStatus.AppliedHash, mesh.PhaseFailed, reason, upErr.Error(), upstreamIssues, hy2FallbackPort, plan.Hy2Action == mesh.Hy2Frozen, healthErr == nil, healthMsg, now)
 		st.RetryAfter = now.Add(2 * time.Minute)
 		errs := []error{upErr}
 		if sErr := mesh.SaveAgentStatus(meshDir, st); sErr != nil {
 			errs = append(errs, fmt.Errorf("写入失败状态文件失败：%w", sErr))
+		}
+		if id.IsControlPlane {
+			cp, statusErr := mesh.NewControlPlaneServer(meshDir, nil)
+			if statusErr == nil {
+				_, _, statusErr = cp.UpdateControlPlaneSelfStatus(id.NodeID, st)
+			}
+			if statusErr != nil {
+				errs = append(errs, fmt.Errorf("更新控制机失败状态失败：%w", statusErr))
+			}
 		}
 		if pErr := fixMeshOwnership(meshDir); pErr != nil {
 			errs = append(errs, fmt.Errorf("修复集群目录权限失败：%w", pErr))

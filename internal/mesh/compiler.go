@@ -130,6 +130,9 @@ func ValidateAndDefaultClusterSpec(spec *ClusterSpec) error {
 			if reg == "" {
 				return fmt.Errorf("nodes.roleByRegion 包含无效地区码 %q", k)
 			}
+			if _, exists := normalized[reg]; exists {
+				return fmt.Errorf("nodes.roleByRegion 地区 %s 归一化后重复，请仅保留一个映射", reg)
+			}
 			role := strings.ToLower(strings.TrimSpace(v))
 			if !ValidNodeRole(role) {
 				return fmt.Errorf("nodes.roleByRegion[%s] 角色 %q 无效（支持 entry|exit|relay|none）", k, v)

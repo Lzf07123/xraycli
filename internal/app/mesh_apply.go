@@ -3,11 +3,10 @@ package app
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"xrayctl/internal/mesh"
-
-	"gopkg.in/yaml.v3"
 )
 
 func (rt meshRuntime) cmdSpecChange(command string, opts meshCLIOptions) error {
@@ -35,13 +34,10 @@ func (rt meshRuntime) cmdSpecChange(command string, opts meshCLIOptions) error {
 		if err != nil {
 			return err
 		}
-		data, err = yaml.Marshal(target.Spec)
+		spec = target.Spec
+		data, err = rollbackYAML(spec)
 		if err != nil {
 			return err
-		}
-		spec, err = mesh.ParseClusterSpec(data)
-		if err != nil || mesh.SpecDigest(spec) != target.Digest {
-			return errors.New("历史声明重新校验失败，无法回滚")
 		}
 	} else {
 		data, spec, err = loadCandidate(opts.file)
@@ -85,6 +81,17 @@ func (rt meshRuntime) cmdSpecChange(command string, opts meshCLIOptions) error {
 	if err != nil && result.Revision == 0 {
 		return err
 	}
+	if err == nil && opts.wait {
+		// A later successful publication can resolve a subscription error, but
+		// cannot prove that this operation saved its state or fixed permissions.
+		for key := range result.LocalSync.SubStoreErrors {
+			if strings.HasPrefix(key, "_") {
+				err = errors.New("发布阶段写入或校验失败，请检查集群状态及目录权限")
+				result.FailureStage = "publish"
+				break
+			}
+		}
+	}
 	if err == nil {
 		if opts.wait {
 			wait, _ := time.ParseDuration(opts.timeout)
@@ -101,12 +108,13 @@ func (rt meshRuntime) cmdSpecChange(command string, opts meshCLIOptions) error {
 		}
 	}
 	result.Applied = result.LocalCommitted
-	result.ClusterConverged = result.Rollout.Converged && err == nil
-	result.SubscriptionSynced = result.Rollout.DesiredGen >= result.Gen && rolloutSubscriptionsSynced(result.Rollout) && len(result.LocalSync.SubStoreErrors) == 0
+	publishFailed := len(result.LocalSync.SubStoreErrors) > 0 && !(opts.wait && err == nil)
+	result.ClusterConverged = result.Rollout.Converged && err == nil && !publishFailed
+	result.SubscriptionSynced = result.Rollout.DesiredGen >= result.Gen && rolloutSubscriptionsSynced(result.Rollout) && !publishFailed
 	if _, bad := result.LocalSync.SubStoreErrors["_permissions"]; bad {
 		result.PermissionsVerified = false
 	}
-	if result.FailureStage == "" && len(result.LocalSync.SubStoreErrors) > 0 {
+	if result.FailureStage == "" && publishFailed {
 		result.FailureStage = "publish"
 	}
 	result.PartialFailure = err != nil || result.FailureStage != "" || !result.ServiceHealthy || !result.PermissionsVerified
@@ -172,6 +180,17 @@ func (rt meshRuntime) applyDeclaration(t mesh.RootTrust, id mesh.AgentIdentity, 
 	expected := p.after.NodeSpecs[t.NodeID]
 	repairSelf := e != nil || local.DesiredHash != expected.DesiredHash || local.DesiredGen != expected.DesiredGen || mesh.VerifyNodeSpecSignature(local, t.CACertPEM, time.Now()) != nil
 	pause := p.changed || p.targetsChanged || p.repair || repairSelf
+	port := 0
+	if len(id.ControlPlanes) > 0 {
+		port = id.ControlPlanes[0].ControlPort
+	}
+	if !pause && rt.systemd.ctl != nil {
+		unit := rt.systemd.inspectUnit(meshAgentUnit)
+		if !unit.Loaded || port <= 0 {
+			return out, errors.New("无法确认控制面服务或监听端口，请运行 doctor --cluster")
+		}
+		pause = !unit.Active || verifyControlPlaneListening(port, time.Second) != nil
+	}
 	commit := func() error {
 		unlock, err := mesh.LockFile(stateFile(dir)+".lock", 0600)
 		if err != nil {
@@ -196,7 +215,7 @@ func (rt meshRuntime) applyDeclaration(t mesh.RootTrust, id mesh.AgentIdentity, 
 			out.Action = "apply"
 		case p.importBase:
 			out.Action = "import"
-		case p.targetsChanged || p.repair:
+		case pause:
 			out.Action = "reconcile"
 		default:
 			out.Action = "unchanged"
@@ -222,16 +241,15 @@ func (rt meshRuntime) applyDeclaration(t mesh.RootTrust, id mesh.AgentIdentity, 
 		return nil
 	}
 	if !pause {
-		out.ServiceHealthy, out.PermissionsVerified = true, true
 		err = apply()
+		out.ServiceHealthy, out.PermissionsVerified = err == nil, err == nil
 		return out, err
-	}
-	port := 0
-	if len(id.ControlPlanes) > 0 {
-		port = id.ControlPlanes[0].ControlPort
 	}
 	var fnErr, postErr error
 	out.ServiceHealthy, out.PermissionsVerified, fnErr, postErr = rt.runWithControlPlaneDaemonPaused(port, apply)
+	if fnErr != nil {
+		out.ServiceHealthy = false
+	}
 	if postErr != nil && fnErr == nil {
 		out.FailureStage = "service"
 	}

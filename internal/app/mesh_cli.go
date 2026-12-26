@@ -348,6 +348,9 @@ func runMeshCommand(args []string, rt meshRuntime) error {
 			_, err := io.WriteString(rt.stdout, content)
 			return err
 		}
+		if err := os.MkdirAll(filepath.Dir(opts.out), 0700); err != nil {
+			return fmt.Errorf("创建模板目录失败，%w", err)
+		}
 		return writeAtomic(opts.out, []byte(content), mode, false)
 	}
 
@@ -3084,15 +3087,26 @@ func (rt meshRuntime) cmdRunAgent(opts meshCLIOptions) error {
 	}
 	defer agent.Close()
 
-	interval := 30 * time.Second
-	if spec, err := mesh.LoadAgentSpec(meshDir); err == nil && spec.Maintenance.HeartbeatInterval.Duration >= 10*time.Second {
-		interval = spec.Maintenance.HeartbeatInterval.Duration
+	interval := mesh.DefaultMaintenanceConfig().HeartbeatInterval.Duration
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	refreshInterval := func() {
+		spec, err := mesh.LoadAgentSpec(meshDir)
+		next := spec.Maintenance.HeartbeatInterval.Duration
+		if err == nil && next >= 10*time.Second && next <= 5*time.Minute && next != interval {
+			interval = next
+			ticker.Reset(interval)
+		}
 	}
+	refreshInterval()
 	evLog := mesh.NewEventLog(filepath.Join(meshDir, "events.jsonl"))
 	consecutiveFailures := 0
 	lastErrKind := ""
 	runAgentStep := func() {
-		_, renewed, stepErr := agent.Step(ctx)
+		changed, renewed, stepErr := agent.Step(ctx)
+		if changed {
+			refreshInterval()
+		}
 		if stepErr != nil {
 			consecutiveFailures++
 			errKind := "HeartbeatFailed"
@@ -3130,8 +3144,6 @@ func (rt meshRuntime) cmdRunAgent(opts meshCLIOptions) error {
 	// Run immediate initial heartbeat.
 	runAgentStep()
 
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():

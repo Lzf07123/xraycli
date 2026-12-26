@@ -752,6 +752,12 @@ func TestAuditSEC07SubStoreConvergenceAndTargetIdentityBinding(t *testing.T) {
 			},
 		},
 	}
+	route := &nodes[0].Status.PublishedRoutes[0]
+	route.Host, route.Port = "203.0.113.10", 443
+	current, err := AggregateSubscription(compiled.Subscriptions["daily-main"], nodes)
+	if err != nil || len(current.Routes) != 1 {
+		t.Fatalf("expected a publishable route: %v", err)
+	}
 	// Audit simulation: SubRevision differs from LastPushedRev -> Converged MUST be false!
 	staleMeta := map[string]SubPushMeta{
 		"daily-main": {
@@ -759,7 +765,7 @@ func TestAuditSEC07SubStoreConvergenceAndTargetIdentityBinding(t *testing.T) {
 			RemoteEnabled:      true,
 			State:              SubStatePending,
 			TargetID:           "tgt-a",
-			SubRevision:        "rev-new-002",
+			SubRevision:        current.SubRevision,
 			LastPushedRev:      "rev-old-001",
 			LastPushedTargetID: "tgt-a",
 		},
@@ -779,8 +785,8 @@ func TestAuditSEC07SubStoreConvergenceAndTargetIdentityBinding(t *testing.T) {
 			RemoteEnabled:      true,
 			State:              SubStateVerified,
 			TargetID:           "tgt-b",
-			SubRevision:        "rev-new-002",
-			LastPushedRev:      "rev-new-002",
+			SubRevision:        current.SubRevision,
+			LastPushedRev:      current.SubRevision,
 			LastPushedTargetID: "tgt-a",
 		},
 	}
@@ -796,14 +802,19 @@ func TestAuditSEC07SubStoreConvergenceAndTargetIdentityBinding(t *testing.T) {
 			RemoteEnabled:      true,
 			State:              SubStateVerified,
 			TargetID:           "tgt-b",
-			SubRevision:        "rev-new-002",
-			LastPushedRev:      "rev-new-002",
+			SubRevision:        current.SubRevision,
+			LastPushedRev:      current.SubRevision,
 			LastPushedTargetID: "tgt-b",
 		},
 	}
 	summaryOK := BuildRolloutSummary(compiled, nodes, verifiedMeta)
 	if !summaryOK.Converged || !summaryOK.Subscriptions[0].Synced {
 		t.Fatalf("expected Converged=true and Synced=true once Verified, got %+v", summaryOK)
+	}
+	route.Port++
+	changed := BuildRolloutSummary(compiled, nodes, verifiedMeta)
+	if changed.Converged || changed.Subscriptions[0].PublishState != SubStatePending || changed.Subscriptions[0].SubRevision == current.SubRevision {
+		t.Fatal("verified metadata from the previous endpoint must not confirm new content")
 	}
 
 	// SubStoreClient.Push must re-push when backend URL changes even with identical content!

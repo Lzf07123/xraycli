@@ -253,7 +253,7 @@ func (m service) checkDeployment(dir string, old selection, force bool) (service
 	return s, nil
 }
 
-func (m service) activate(dir string, prior serviceState, next selection, b bundle, upgrade bool, runningPID int) (err error) {
+func (m service) activate(dir string, prior serviceState, next selection, b bundle, upgrade, repairListener bool, runningPID int) (err error) {
 	server := filepath.Join(dir, "server.json")
 	var original string
 	if prior.loaded {
@@ -292,7 +292,7 @@ func (m service) activate(dir string, prior serviceState, next selection, b bund
 			return errors.New("systemd 加载失败")
 		}
 	}
-	if changed || !prior.active || upgrade {
+	if changed || !prior.active || upgrade || repairListener {
 		if err = m.run("restart"); err != nil {
 			return err
 		}

@@ -20,7 +20,7 @@ import (
 	"xrayctl/internal/probe"
 )
 
-const cliVersion = "v1.7"
+const cliVersion = "v1.7.1"
 
 func writeVersion(out io.Writer, jsonOutput bool) error {
 	if jsonOutput {
