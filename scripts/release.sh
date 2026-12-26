@@ -41,11 +41,19 @@ mkdir -p "$root"
 cp --parents "${manifest[@]}" "$root/"
 programs=(xrayctl)
 downloads=()
+build_number=${GITHUB_RUN_NUMBER:-dev}
+commit=${GITHUB_SHA:-unknown}
+if [[ $commit == unknown && -e .git ]] && command -v git >/dev/null; then
+  commit=$(git rev-parse --verify HEAD)
+fi
+[[ $build_number == dev || $build_number =~ ^[1-9][0-9]{0,18}$ ]]
+[[ $commit == unknown || $commit =~ ^[a-f0-9]{40}$ || $commit =~ ^[a-f0-9]{64}$ ]]
+ldflags="-s -w -X xrayctl/internal/app.buildNumber=$build_number -X xrayctl/internal/app.gitCommit=$commit"
 for arch in amd64 arm64; do
   exe=xrayctl-linux-$arch
   (
     export CGO_ENABLED=0 GOOS=linux GOARCH="$arch"
-    flags=(-buildvcs=false -trimpath -ldflags="-s -w")
+    flags=(-buildvcs=false -trimpath -ldflags="$ldflags")
     go build "${flags[@]}" -o "$stage/$exe" .
     go build "${flags[@]}" -tags externalcore -o "$root/bin/$exe" .
   )

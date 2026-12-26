@@ -33,7 +33,9 @@
 | `uninstall` | 预览卸载与端口清理范围，支持 `--purge`、`--remove-core`、`--force`、`--resolve-pending` 和 `--json` |
 | `select` | 部署前独立选参并写入运行时和永久防火墙规则，不启动服务 |
 | `completion bash \| zsh \| fish` | 输出对应 Shell 的自动补齐脚本到标准输出（仅 RPM 安装自动配置到系统目录） |
-| `version [--json]` | 显示 xrayctl 版本与内置 Xray-core 版本 |
+| `version [--json]` | 显示 CLI 版本、内置核心版本、构建编号和 Git 提交 |
+| `dashboard [--once] [--interval 3s]` | [查看集群看板](#集群观测)，按 Enter 查看节点详情 |
+| `mesh versions [--json]` / `mesh alerts [--json]` / `mesh metrics [--listen 127.0.0.1:9108]` | [查询版本分布、故障告警和 Prometheus 指标](#集群观测) |
 
 **`recover`、`prune`、`upstream prune` 和 `uninstall` 默认预览，添加 `--apply` 才执行。** `up`、`rollback`、`select`、上游增删改清和修改标签需要加 `--dry-run` 才仅预览。
 
@@ -381,6 +383,18 @@ sudo /usr/local/bin/xrayctl uninstall --purge --apply
 ```
 
 新模板仅启用 `direct-nodes`，默认匹配 HK、SG、US。使用 Sub-Store 时请先建好同名本地订阅。仅本地使用可跳过 `mesh sub set` 和 `mesh sub test`。其他三份订阅在匹配节点就绪后按需启用，已有 YAML 不会自动更新。
+
+`mesh sub test` 和 `mesh sub sync` 默认只处理启用的订阅。指定 `--subscription` 时，名称为空、不存在或已停用均返回非零，预览和正式同步采用相同规则。全部停用时批量操作也会提示没有可处理的订阅。
+
+### 集群观测
+
+在控制机运行 `xrayctl dashboard`。默认每 3 秒刷新，`--interval` 最短为 1 秒。↑/↓ 或 J/K 选择和滚动，Enter 查看详情或返回，S 查看订阅，A 查看告警，E 查看近期事件，R 刷新，Q 退出。`--once` 或非交互终端只输出一份快照。运行时间是节点上次采集的主机开机时长。
+
+`mesh versions --json` 按 CLI、构建编号、Git 提交和已部署的核心版本分组。版本来自最近的节点状态上报，离线节点单独标记，未上报的字段显示 `unknown`。本机 `version --json` 的 `core_version` 是内置核心版本。发布构建写入 `build_number` 和 `git_commit`，本地开发构建编号为 `dev`。
+
+`mesh alerts --json` 列出离线、协调失败、降级、节点证书过期或 7 天内到期、订阅发布失败、空内容保护和发布元数据异常。有活动告警时退出码非零，正常等待收敛只计入进度。停用订阅不计入同步比例。
+
+`mesh metrics` 默认向标准输出写一次 Prometheus 文本。显式执行 `mesh metrics --listen 127.0.0.1:9108` 后，前台进程提供 `GET /metrics`，仅允许回环 IP 与 1024–65535 端口，按 Ctrl+C 停止。采集失败返回 HTTP 503。指标不含地址、凭据和错误原文。可用 `xrayctl_mesh_alert == 1` 区分告警目标，用 `xrayctl_mesh_converged == 0` 观察持续未收敛。通知由已有监控系统发送。
 
 ### 集群配置修订
 

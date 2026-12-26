@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"time"
@@ -17,17 +18,37 @@ import (
 	"unicode/utf8"
 
 	"xrayctl/internal/core"
+	"xrayctl/internal/mesh"
 	"xrayctl/internal/probe"
 )
 
-const cliVersion = "v1.7.1"
+const cliVersion = "v1.8"
+
+// Release builds set both values with -X, including when -buildvcs=false.
+var buildNumber = "dev"
+var gitCommit = "unknown"
+
+func softwareVersion(coreVersion string) mesh.SoftwareVersion {
+	commit := gitCommit
+	if commit == "unknown" {
+		if info, ok := debug.ReadBuildInfo(); ok {
+			for _, setting := range info.Settings {
+				if setting.Key == "vcs.revision" {
+					commit = setting.Value
+				}
+			}
+		}
+	}
+	return mesh.SoftwareVersion{Version: cliVersion, CoreVersion: coreVersion, BuildNumber: buildNumber, GitCommit: commit}
+}
 
 func writeVersion(out io.Writer, jsonOutput bool) error {
+	v := softwareVersion(core.Version)
 	if jsonOutput {
-		_, err := out.Write(asJSON(object{"version": cliVersion, "core_version": core.Version}))
+		_, err := out.Write(asJSON(v))
 		return err
 	}
-	_, err := fmt.Fprintf(out, "xrayctl %s (Xray-core %s)\n", cliVersion, core.Version)
+	_, err := fmt.Fprintf(out, "xrayctl %s (Xray-core %s) build %s commit %s\n", v.Version, v.CoreVersion, v.BuildNumber, v.GitCommit)
 	return err
 }
 
@@ -42,6 +63,8 @@ const help = "xrayctl " + cliVersion + " · RHEL 系 VLESS + REALITY + Vision �
 	"  upstream list | add | update | remove | clear | detach | policy | sync  管理静态与集群托管上游\n" +
 	"  upstream prune [--apply]                      预览或一键清理连续两次转发失败的上游\n" +
 	"  mesh init | token | join | leave | validate | diff | apply | history | rollback | rollout | nodes | node | sub | events | status  集群组网与声明式编排\n" +
+	"  mesh versions | alerts | metrics               版本分布、故障告警与 Prometheus 指标\n" +
+	"  dashboard [--once] [--interval 3s]             控制机只读集群看板\n" +
 	"  tag list | add | remove | set                 管理入口标签，用 tag --help 查看参数\n" +
 	"  history [--json]                              列出本节点保留的完整修订，标出当前和上一修订\n" +
 	"  diff [--from 编号] [--to 编号] [--json]       比较本节点修订，默认从上一修订到当前修订\n" +
@@ -59,7 +82,7 @@ const help = "xrayctl " + cliVersion + " · RHEL 系 VLESS + REALITY + Vision �
 	"  prune [--all] [--json] [--apply]               预览或清理非当前、非上一历史修订\n" +
 	"  select                                         仅选参并放行端口，部署前使用\n" +
 	"  completion bash | zsh | fish                   输出自动补齐脚本（RPM 安装已自动配置）\n" +
-	"  version [--json]                               显示 xrayctl 版本与内置 Xray-core 版本\n" +
+	"  version [--json]                               显示 CLI、内置核心、构建编号和 Git 提交\n" +
 	"每个命令可加 --help 查看参数。首次部署可用 --target 域名替代 --sni-file。"
 
 func (r *request) setTag(tag string) error {
@@ -136,6 +159,8 @@ func prompt(r *request, fw firewallCmd) error {
 }
 
 type cliOptions struct {
+	once           bool
+	interval       time.Duration
 	req            request
 	show           bool
 	nonInteractive bool
@@ -290,8 +315,11 @@ func buildCommandFlagSet(action string, opts *cliOptions) (*flag.FlagSet, bool) 
 		})
 		fs.StringVar(&opts.format, "format", "uri", "uri 或 stash（带握手提示的链接）、shadowrocket（原始链接）、substore（共用 JSON 源）、substore-jsonl（每条线路两行）、universal（Sub-Store 每条线路一行）、universal-script（配套脚本，仅需配置一次）、json（Xray 客户端）")
 		fs.StringVar(&opts.out, "output", "", "保存至新文件，默认输出至终端")
+	case "dashboard":
+		fs.BoolVar(&opts.once, "once", false, "只输出一次文本快照")
+		fs.DurationVar(&opts.interval, "interval", 3*time.Second, "自动刷新间隔，最短 1s")
 	case "version":
-		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出 CLI 与内置核心版本")
+		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出 CLI、内置核心、构建编号和 Git 提交")
 	default:
 		return nil, false
 	}
@@ -458,11 +486,14 @@ func Run(args []string, source core.Source) error {
 	if e != nil {
 		return e
 	}
-	if e = preparePath(path, query || r.dry || action == "status" || action == "export" || action == "diff" || action == "uninstall" || action == "prune" || action == "recover" || diagnostic); e != nil {
+	if e = preparePath(path, query || r.dry || action == "dashboard" || action == "status" || action == "export" || action == "diff" || action == "uninstall" || action == "prune" || action == "recover" || diagnostic); e != nil {
 		if diagnostic && jsonOutput {
 			return diagnosticFailure(os.Stdout, "path", "请检查状态文件路径、所有者和权限")
 		}
 		return e
+	}
+	if action == "dashboard" {
+		return defaultMeshRuntime(deployment{}, path).dashboard(opts.once, opts.interval)
 	}
 	if action == "diff" {
 		return showDiff(path, from, to, jsonOutput, os.Stdout)

@@ -44,31 +44,40 @@ func readSpecState(dir string, t mesh.RootTrust) (mesh.ClusterState, []string, e
 	return st, revoked, err
 }
 
-// A preview never creates lock files or loads the control plane signing key.
-// Before the first state lock exists, reject a concurrent atomic replacement.
 func previewSpec(dir string, t mesh.RootTrust, spec mesh.ClusterSpec) (specPlan, error) {
+	var plan specPlan
+	err := withSpecRead(dir, func() error {
+		var e error
+		plan, e = planSpec(dir, t, spec)
+		return e
+	})
+	return plan, err
+}
+
+// Read-only views never create lock files or load the control plane signing key.
+// Before the first state lock exists, reject a concurrent atomic replacement.
+func withSpecRead(dir string, read func() error) error {
 	lock, err := mesh.OpenRegularNoFollow(stateFile(dir)+".lock", os.O_RDONLY, 0)
 	if err == nil {
 		defer lock.Close()
 		release, e := mesh.FlockFD(lock)
 		if e != nil {
-			return specPlan{}, e
+			return e
 		}
 		defer release()
 	} else if !os.IsNotExist(err) {
-		return specPlan{}, err
+		return err
 	}
 	paths := []string{stateFile(dir), filepath.Join(dir, "cluster.yaml"), filepath.Join(dir, "revoked.json")}
 	prior := make([]os.FileInfo, len(paths))
 	for i, path := range paths {
 		prior[i], err = os.Lstat(path)
 		if err != nil && !os.IsNotExist(err) {
-			return specPlan{}, err
+			return err
 		}
 	}
-	plan, err := planSpec(dir, t, spec)
-	if err != nil {
-		return plan, err
+	if err := read(); err != nil {
+		return err
 	}
 	for i, path := range paths {
 		now, e := os.Lstat(path)
@@ -76,10 +85,10 @@ func previewSpec(dir string, t mesh.RootTrust, spec mesh.ClusterSpec) (specPlan,
 			continue
 		}
 		if e != nil || prior[i] == nil || !os.SameFile(prior[i], now) || !now.ModTime().Equal(prior[i].ModTime()) || now.Size() != prior[i].Size() {
-			return plan, errors.New("预览期间集群状态发生变化，请重试")
+			return errors.New("读取期间集群状态发生变化，请重试")
 		}
 	}
-	return plan, mesh.CheckSpecPending(dir)
+	return mesh.CheckSpecPending(dir)
 }
 
 // Caller holds the state lock. Read the persisted targets BEFORE compiling;

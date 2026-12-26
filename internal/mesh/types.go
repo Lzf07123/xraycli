@@ -907,7 +907,41 @@ type Condition struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
+// SoftwareVersion is informational. It never participates in target hashes or routing.
+type SoftwareVersion struct {
+	Version     string `json:"version"`
+	CoreVersion string `json:"core_version"`
+	BuildNumber string `json:"build_number"`
+	GitCommit   string `json:"git_commit"`
+}
+
+var (
+	cliVersionPattern  = regexp.MustCompile(`^v[0-9]{1,5}\.[0-9]{1,5}(\.[0-9]{1,5})?$`)
+	coreVersionPattern = regexp.MustCompile(`^[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}$`)
+	buildNumberPattern = regexp.MustCompile(`^(dev|[1-9][0-9]{0,18})$`)
+	commitPattern      = regexp.MustCompile(`^(unknown|[a-f0-9]{40}|[a-f0-9]{64})$`)
+)
+
+// Validated drops malformed labels independently, including on old mixed fleets.
+func (v SoftwareVersion) Validated() SoftwareVersion {
+	if !cliVersionPattern.MatchString(v.Version) {
+		v.Version = ""
+	}
+	if !coreVersionPattern.MatchString(v.CoreVersion) {
+		v.CoreVersion = ""
+	}
+	if !buildNumberPattern.MatchString(v.BuildNumber) {
+		v.BuildNumber = ""
+	}
+	if !commitPattern.MatchString(v.GitCommit) {
+		v.GitCommit = ""
+	}
+	return v
+}
+
 type NodeStatus struct {
+	Software        SoftwareVersion  `json:"software,omitzero"`
+	UptimeSeconds   int64            `json:"uptime_seconds,omitempty"`
 	NodeID          string           `json:"node_id"`
 	NodeName        string           `json:"node_name"`
 	Region          string           `json:"region,omitempty"`

@@ -36,6 +36,9 @@ const meshHelp = `xrayctl mesh · 集群自动发现、协议编排与声明式�
   mesh spec show [--effective] [--json]
   mesh spec init-template [--secret] [--output 文件]
   mesh rollout status [--json]
+  mesh versions [--json]                       全网 CLI、构建与已部署核心版本分布
+  mesh alerts [--json]                         列出当前故障，有告警时返回非零
+  mesh metrics [--listen 127.0.0.1:9108]       输出 Prometheus 指标，可选回环 /metrics
   mesh nodes [--json]
   mesh node describe <节点编号> [--json]
   mesh node set-role --node 节点编号 --role 角色 [--json]
@@ -111,10 +114,20 @@ type meshCLIOptions struct {
 	unfreezeProto      bool
 	socket             string
 	idleTimeout        string
+	listen             string
 }
 
 func buildMeshFlagSet(subAction string, opts *meshCLIOptions) (*flag.FlagSet, bool) {
 	fs := newLongFlagSet("mesh " + subAction)
+	subscriptionFlag := func(usage string) {
+		fs.Func("subscription", usage, func(name string) error {
+			if strings.TrimSpace(name) == "" || opts.sub != "" {
+				return errors.New("请指定一个非空的订阅名")
+			}
+			opts.sub = name
+			return nil
+		})
+	}
 	revisionFlag := func(name string, dst *uint64) {
 		fs.Func(name, "集群配置修订号（正十进制整数）", func(value string) error {
 			n, err := strconv.ParseUint(value, 10, 64)
@@ -187,6 +200,10 @@ func buildMeshFlagSet(subAction string, opts *meshCLIOptions) (*flag.FlagSet, bo
 		fs.StringVar(&opts.out, "output", "", "保存至新文件，默认输出至标准输出")
 	case "rollout status":
 		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出全网收敛进度与订阅缺口")
+	case "versions", "alerts":
+		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出集群观测结果")
+	case "metrics":
+		fs.StringVar(&opts.listen, "listen", "", "可选回环地址和端口（如 127.0.0.1:9108），默认仅输出一次")
 	case "nodes":
 		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出全网节点列表")
 	case "node describe":
@@ -218,12 +235,12 @@ func buildMeshFlagSet(subAction string, opts *meshCLIOptions) (*flag.FlagSet, bo
 		fs.StringVar(&opts.file, "file", "", "0600 私有 substore.secret.yaml 凭据文件")
 		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出导入结果（不含凭据）")
 	case "sub test":
-		fs.StringVar(&opts.sub, "subscription", "", "仅测试指定订阅名，默认测试全部启用订阅")
+		subscriptionFlag("仅测试指定订阅名，默认测试全部启用订阅")
 		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出只读契约检测结果")
 	case "sub status":
 		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出各订阅推送与指纹状态")
 	case "sub sync":
-		fs.StringVar(&opts.sub, "subscription", "", "仅同步指定订阅名")
+		subscriptionFlag("仅同步指定订阅名")
 		fs.BoolVar(&opts.apply, "apply", false, "执行无损推送，默认仅预览")
 		fs.BoolVar(&opts.force, "force", false, "忽略 sub_revision 相同跳过优化，强制推送")
 		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出结果")
@@ -394,6 +411,8 @@ func runMeshCommand(args []string, rt meshRuntime) error {
 		return rt.cmdSpecShow(opts)
 	case "rollout status":
 		return rt.cmdRolloutStatus(opts)
+	case "versions", "alerts", "metrics":
+		return rt.runObserver(subAction, opts)
 	case "nodes":
 		return rt.cmdNodes(opts)
 	case "node describe":
@@ -412,12 +431,10 @@ func runMeshCommand(args []string, rt meshRuntime) error {
 		return rt.cmdPolicyLocal(opts)
 	case "sub set":
 		return rt.cmdSubSet(opts)
-	case "sub test":
-		return rt.cmdSubTest(opts)
+	case "sub test", "sub sync":
+		return rt.runSelectedSubscriptions(subAction, opts)
 	case "sub status":
 		return rt.cmdSubStatus(opts)
-	case "sub sync":
-		return rt.cmdSubSync(opts)
 	case "sub clear":
 		return rt.cmdSubClear(opts)
 	case "rotate-exit":
@@ -717,7 +734,7 @@ func (rt meshRuntime) cmdInit(opts meshCLIOptions) error {
 		return err
 	}
 
-	selfStatus := buildNodeStatus(updated, agentID, defaultSpec, 0, defaultSpec.DesiredHash, mesh.PhaseConverged, "converged", "", nil, 0, false, true, "", now)
+	selfStatus := buildNodeStatus(updated, s.version(), agentID, defaultSpec, 0, defaultSpec.DesiredHash, mesh.PhaseConverged, "converged", "", nil, 0, false, true, "", now)
 	if err := mesh.SaveAgentStatus(meshDir, selfStatus); err != nil {
 		return err
 	}
@@ -2569,17 +2586,62 @@ func (rt meshRuntime) loadSubStoreCreds() (mesh.SubStoreCredentials, error) {
 	return mesh.ParseSubStoreCredentials(raw)
 }
 
-func (rt meshRuntime) cmdSubTest(opts meshCLIOptions) error {
+func checkSubSelection(spec mesh.ClusterSpec, name string) error {
+	for _, sub := range spec.Subscriptions {
+		if name != "" && sub.Name != name {
+			continue
+		}
+		if sub.IsEnabled() {
+			return nil
+		}
+		if name != "" {
+			return errors.New("指定订阅已停用，请先在 cluster.yaml 中启用并应用")
+		}
+	}
+	if name == "" {
+		return errors.New("当前没有已启用的订阅")
+	}
+	return errors.New("指定订阅不存在，请检查已应用的 cluster.yaml")
+}
+
+func (rt meshRuntime) runSelectedSubscriptions(action string, opts meshCLIOptions) error {
 	if _, _, err := rt.requireControlPlane(); err != nil {
 		return err
 	}
+	if err := mesh.CheckSpecPending(rt.meshDir()); err != nil {
+		return err
+	}
+	spec, err := currentDeclaration(rt.meshDir())
+	if err == nil {
+		if spec.Kind == "" {
+			err = errors.New("请先使用 xrayctl mesh apply --file cluster.yaml 声明订阅列表")
+		} else {
+			err = checkSubSelection(spec, opts.sub)
+		}
+	}
+	if err != nil {
+		if opts.jsonOutput {
+			result := object{"ok": false, "error": err.Error()}
+			if action == "sub test" {
+				result["results"] = []object{}
+			} else {
+				result["applied"] = false
+			}
+			_, writeErr := rt.stdout.Write(asJSON(result))
+			return errors.Join(err, writeErr)
+		}
+		return err
+	}
+	if action == "sub sync" {
+		return rt.cmdSubSync(opts, spec)
+	}
+	return rt.cmdSubTest(opts, spec)
+}
+
+func (rt meshRuntime) cmdSubTest(opts meshCLIOptions, spec mesh.ClusterSpec) error {
 	creds, err := rt.loadSubStoreCreds()
 	if err != nil {
 		return err
-	}
-	spec, err := mesh.LoadClusterSpecFile(filepath.Join(rt.meshDir(), "cluster.yaml"))
-	if err != nil {
-		return errors.New("请先使用 xrayctl mesh apply --file cluster.yaml 声明订阅列表")
 	}
 	client := rt.subClient
 	if client == nil {
@@ -2714,22 +2776,22 @@ func shortHash(h string) string {
 	return h
 }
 
-func (rt meshRuntime) cmdSubSync(opts meshCLIOptions) error {
-	if _, _, err := rt.requireControlPlane(); err != nil {
-		return err
-	}
+func (rt meshRuntime) cmdSubSync(opts meshCLIOptions, spec mesh.ClusterSpec) error {
 	meshDir := rt.meshDir()
 	if !opts.apply {
-		cpSrv, err := mesh.NewControlPlaneServer(meshDir, nil)
+		trust, err := controlTrust(meshDir)
 		if err != nil {
 			return err
 		}
-		st := cpSrv.StateSnapshot()
-		recs := make([]mesh.ClusterNodeRecord, 0, len(st.Nodes))
-		for _, r := range st.Nodes {
-			recs = append(recs, r)
+		st, revoked, err := readSpecState(meshDir, trust)
+		if err != nil {
+			return err
 		}
-		compiled := cpSrv.CompiledSnapshot()
+		recs := mesh.ManagedRecords(st, revoked)
+		compiled, err := mesh.CompileState(spec, st, revoked, st.SpecGen)
+		if err != nil {
+			return err
+		}
 		metaMap, err := mesh.LoadSubPushMetaMap(meshDir)
 		if err != nil {
 			return fmt.Errorf("读取订阅同步元数据失败：%w", err)
@@ -2864,7 +2926,7 @@ func (rt meshRuntime) cmdRotateExit(opts meshCLIOptions) error {
 		return err
 	}
 	prevSt, _ := mesh.LoadAgentStatus(meshDir)
-	st := buildNodeStatus(updated, id, spec, prevSt.AppliedGen, prevSt.AppliedHash, mesh.PhaseConverged, "converged", "", nil, 0, false, true, "", time.Now().UTC())
+	st := buildNodeStatus(updated, s.version(), id, spec, prevSt.AppliedGen, prevSt.AppliedHash, mesh.PhaseConverged, "converged", "", nil, 0, false, true, "", time.Now().UTC())
 	if err := mesh.SaveAgentStatus(meshDir, st); err != nil {
 		return err
 	}

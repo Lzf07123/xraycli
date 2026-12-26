@@ -457,19 +457,23 @@ type SubPushMeta struct {
 }
 
 type RolloutNodeRow struct {
-	NodeName       string     `json:"node_name"`
-	NodeID         string     `json:"node_id"`
-	Host           string     `json:"host,omitempty"`
-	Region         string     `json:"region,omitempty"`
-	Role           string     `json:"role"`
-	LeaseState     LeaseState `json:"lease_state"`
-	Protocols      []string   `json:"protocols"`
-	DesiredGen     uint64     `json:"desired_gen"`
-	SeenGen        uint64     `json:"seen_gen"`
-	AppliedGen     uint64     `json:"applied_gen"`
-	UpstreamsReady string     `json:"upstreams_ready"`
-	Phase          SyncPhase  `json:"phase"`
-	Issue          string     `json:"issue,omitempty"`
+	Software       SoftwareVersion `json:"software,omitzero"`
+	LastHeartbeat  time.Time       `json:"last_heartbeat,omitzero"`
+	UptimeSeconds  int64           `json:"uptime_seconds,omitempty"`
+	CertExpiresAt  time.Time       `json:"cert_expires_at,omitzero"`
+	NodeName       string          `json:"node_name"`
+	NodeID         string          `json:"node_id"`
+	Host           string          `json:"host,omitempty"`
+	Region         string          `json:"region,omitempty"`
+	Role           string          `json:"role"`
+	LeaseState     LeaseState      `json:"lease_state"`
+	Protocols      []string        `json:"protocols"`
+	DesiredGen     uint64          `json:"desired_gen"`
+	SeenGen        uint64          `json:"seen_gen"`
+	AppliedGen     uint64          `json:"applied_gen"`
+	UpstreamsReady string          `json:"upstreams_ready"`
+	Phase          SyncPhase       `json:"phase"`
+	Issue          string          `json:"issue,omitempty"`
 }
 
 type RolloutSubRow struct {
@@ -577,6 +581,10 @@ func BuildRolloutSummaryWithOptions(compiled CompiledCluster, records []ClusterN
 			}
 		}
 		summary.Nodes = append(summary.Nodes, RolloutNodeRow{
+			Software:       rec.Status.Software.Validated(),
+			LastHeartbeat:  rec.LastHeartbeat,
+			UptimeSeconds:  rec.Status.UptimeSeconds,
+			CertExpiresAt:  rec.Status.CertExpiresAt,
 			NodeName:       rec.NodeName,
 			NodeID:         rec.NodeID,
 			Host:           rec.Status.Host,

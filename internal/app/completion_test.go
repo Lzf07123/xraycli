@@ -805,7 +805,7 @@ func TestCompletionEdgeCases(t *testing.T) {
 		t.Fatalf("unexpected text version: %q (%v)", verBuf.String(), err)
 	}
 	verBuf.Reset()
-	if err := writeVersion(&verBuf, true); err != nil || !strings.Contains(verBuf.String(), `"`+cliVersion+`"`) || !strings.Contains(verBuf.String(), `"core_version"`) {
+	if err := writeVersion(&verBuf, true); err != nil || !strings.Contains(verBuf.String(), `"`+cliVersion+`"`) || !strings.Contains(verBuf.String(), `"core_version"`) || !strings.Contains(verBuf.String(), `"build_number"`) || !strings.Contains(verBuf.String(), `"git_commit"`) {
 		t.Fatalf("unexpected json version: %q (%v)", verBuf.String(), err)
 	}
 

@@ -216,6 +216,9 @@ func meshSubcommands() []cmdSpec {
 				{Name: "json", Desc: "以 JSON 输出收敛状态", Kind: compBool},
 			}},
 		}},
+		{Name: "versions", Desc: "查看集群构建及核心版本分布", Flags: []flagSpec{{Name: "json", Desc: "以 JSON 输出版本分布", Kind: compBool}}},
+		{Name: "alerts", Desc: "检查当前集群告警", Flags: []flagSpec{{Name: "json", Desc: "以 JSON 输出告警", Kind: compBool}}},
+		{Name: "metrics", Desc: "输出 Prometheus 指标", Flags: []flagSpec{{Name: "listen", Desc: "回环监听地址与端口", Kind: compString}}},
 		{Name: "nodes", Desc: "列出全网节点编号、角色、版本与收敛状态", Flags: []flagSpec{
 			{Name: "json", Desc: "以 JSON 输出节点列表", Kind: compBool},
 		}},
@@ -453,7 +456,11 @@ func completionCommands() []cmdSpec {
 			{Name: "zsh", Desc: "输出 Zsh 自动补齐脚本"},
 			{Name: "fish", Desc: "输出 Fish 自动补齐脚本"},
 		}},
-		{Name: "version", Desc: "显示 xrayctl 与内置 Xray-core 版本", Flags: []flagSpec{
+		{Name: "dashboard", Desc: "控制机只读集群看板", Flags: []flagSpec{
+			{Name: "once", Desc: "只输出一次文本快照", Kind: compBool},
+			{Name: "interval", Desc: "自动刷新间隔", Kind: compString},
+		}},
+		{Name: "version", Desc: "显示 CLI、内置核心与构建信息", Flags: []flagSpec{
 			{Name: "json", Desc: "以 JSON 输出版本信息", Kind: compBool},
 		}},
 		{Name: "help", Desc: "显示命令帮助说明"},

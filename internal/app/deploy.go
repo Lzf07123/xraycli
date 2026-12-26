@@ -480,7 +480,7 @@ func notifyMeshAfterLocalEdit(statePath string, updated node) error {
 	if phase == "" {
 		phase = mesh.PhaseConverged
 	}
-	st := buildNodeStatus(updated, id, spec, prevSt.AppliedGen, prevSt.AppliedHash, phase, "converged", "", nil, 0, false, true, "", time.Now().UTC())
+	st := buildNodeStatus(updated, core.Version, id, spec, prevSt.AppliedGen, prevSt.AppliedHash, phase, "converged", "", nil, 0, false, true, "", time.Now().UTC())
 	var errs []error
 	if err := mesh.SaveAgentStatus(meshDir, st); err != nil {
 		errs = append(errs, fmt.Errorf("写入节点状态失败：%w", err))

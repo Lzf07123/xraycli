@@ -87,14 +87,15 @@ jobs:
         run: |
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" bash scripts/release.sh --rpm
           # Reproducible build verification: rebuild amd64 standalone CLI and compare byte-for-byte.
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -buildvcs=false -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/xrayctl-repro-amd64" .
+          ldflags="-s -w -X xrayctl/internal/app.buildNumber=$GITHUB_RUN_NUMBER -X xrayctl/internal/app.gitCommit=$GITHUB_SHA"
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -buildvcs=false -trimpath -ldflags="$ldflags" -o "$RUNNER_TEMP/xrayctl-repro-amd64" .
           cmp "$RUNNER_TEMP/xrayctl-repro-amd64" dist/xrayctl-linux-amd64
           cd dist
           sha256sum -c *.sha256
           sha256sum -c xrayctl-*-SHA256SUMS
           python3 -c 'import glob, json; d = json.load(open(glob.glob("xrayctl-sbom-*.spdx.json")[0])); assert d["spdxVersion"] == "SPDX-2.3" and len(d["packages"]) >= 5'
           ./xrayctl-linux-amd64 version
-          ./xrayctl-linux-amd64 version --json
+          ./xrayctl-linux-amd64 version --json | python3 -c 'import json,os,sys; v=json.load(sys.stdin); assert v["build_number"] == os.environ["GITHUB_RUN_NUMBER"] and v["git_commit"] == os.environ["GITHUB_SHA"]'
           ./xrayctl-linux-amd64 help
           ./xrayctl-linux-amd64 completion bash | bash -n
           ./xrayctl-linux-amd64 completion zsh | zsh -n

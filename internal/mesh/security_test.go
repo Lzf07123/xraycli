@@ -237,6 +237,22 @@ func TestSecurityCrossNodeRoutePoisoningAndFieldSanitization(t *testing.T) {
 		},
 	}
 
+	baseline := twRec
+	if err := sanitizeWorkerHeartbeatStatus(twRec, &baseline.Status); err != nil {
+		t.Fatal(err)
+	}
+	st := baseline.Status
+	st.Software = SoftwareVersion{Version: "v1.8", CoreVersion: "26.12.22", BuildNumber: "42", GitCommit: strings.Repeat("a", 40)}
+	st.UptimeSeconds = 123
+	if err := sanitizeWorkerHeartbeatStatus(twRec, &st); err != nil || st.Software.BuildNumber != "42" || nodeRoutingMetadataChanged(baseline, st) {
+		t.Fatal("software-only change affected routing")
+	}
+	st.Software = SoftwareVersion{Version: "v1.8\n", CoreVersion: "invalid", BuildNumber: "1\x1b[2J", GitCommit: strings.Repeat("x", 400)}
+	st.UptimeSeconds = -1
+	if err := sanitizeWorkerHeartbeatStatus(twRec, &st); err != nil || st.Software != (SoftwareVersion{}) || st.UptimeSeconds != 0 {
+		t.Fatal("untrusted version labels entered cluster state")
+	}
+
 	// 1. Worker heartbeat reporting loopback or IMDS ExitEndpoints must be strictly rejected.
 	for _, badHost := range []string{"127.0.0.1", "169.254.169.254"} {
 		badSt := NodeStatus{

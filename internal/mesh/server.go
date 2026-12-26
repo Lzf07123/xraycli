@@ -1725,6 +1725,10 @@ func (s *ControlPlaneServer) authenticateMTLS(r *http.Request) (nodeID string, l
 }
 
 func sanitizeWorkerHeartbeatStatus(rec ClusterNodeRecord, status *NodeStatus) error {
+	status.Software = status.Software.Validated()
+	if status.UptimeSeconds < 0 || status.UptimeSeconds > 100*365*86400 {
+		status.UptimeSeconds = 0
+	}
 	// Pin control-plane authoritative identity and selector metadata.
 	status.NodeID = rec.NodeID
 	status.NodeName = rec.NodeName

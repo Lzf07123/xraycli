@@ -235,6 +235,9 @@ subscriptions:
 	if out, err := runMeshCapture(t, cpRT, "", "sub", "test", "--json"); err != nil || !strings.Contains(out, `"ok": true`) {
 		t.Fatalf("mesh sub test failed: %v\n%s", err, out)
 	}
+	if out, err := runMeshCapture(t, cpRT, "", "alerts", "--json"); err == nil || strings.Count(out, `"code": "empty_guard"`) != 2 {
+		t.Fatalf("expected two blocked empty subscriptions, err=%v", err)
+	}
 
 	// 3. Start control-plane TLS server backed by RootIssuer so workers TW01 & JP01 can bootstrap & join!
 	cpID, err := mesh.LoadAgentIdentity(cpRT.meshDir())
@@ -354,6 +357,12 @@ subscriptions:
 	}
 	for !bgDone.Load() {
 		time.Sleep(50 * time.Millisecond)
+	}
+	if out, err := runMeshCapture(t, cpRT, "", "versions", "--json"); err != nil || !strings.Contains(out, `"count": 3`) || !strings.Contains(out, cliVersion) || strings.Contains(out, "203.0.113.") {
+		t.Fatalf("worker software reports missing or leaked an address: %v", err)
+	}
+	if out, err := runMeshCapture(t, cpRT, "", "alerts", "--json"); err != nil || !strings.Contains(out, `"count": 0`) {
+		t.Fatalf("resolved alerts remained active: %v", err)
 	}
 
 	// Verify HK01 derived Hy2, mounted TW01, JP01, JP01-H; JP01 derived Hy2; TW01 stayed pure VLESS!
@@ -487,6 +496,9 @@ subscriptions:
 	if err := runClusterDoctor(cpRT.statePath, true, &docBuf); err == nil || !strings.Contains(docBuf.String(), `"ok": false`) {
 		t.Fatalf("doctor --cluster must return non-zero on failed node: err=%v out=%s", err, docBuf.String())
 	}
+	if out, err := runMeshCapture(t, cpRT, "", "alerts", "--json"); err == nil || !strings.Contains(out, `"code": "node_failed"`) || !strings.Contains(out, `"target": "TW01"`) {
+		t.Fatal("failed worker did not trigger an actionable alert")
+	}
 
 	// Verify mesh rotate-exit & revoke & spec init-template!
 	if out, err := runMeshCapture(t, twRT, "", "rotate-exit", "--apply", "--json"); err != nil || !strings.Contains(out, `"applied": true`) {
@@ -494,6 +506,9 @@ subscriptions:
 	}
 	if out, err := runMeshCapture(t, cpRT, "", "revoke", "--node", "JP01", "--apply", "--json"); err != nil || !strings.Contains(out, `"revoked_node_name": "JP01"`) {
 		t.Fatalf("mesh revoke failed: %v\n%s", err, out)
+	}
+	if out, err := runMeshCapture(t, cpRT, "", "versions"); err != nil || strings.Contains(out, "JP01") || !strings.Contains(out, "TW01") {
+		t.Fatal("version distribution did not reflect revocation")
 	}
 	if out, err := runMeshCapture(t, cpRT, "", "spec", "init-template"); err != nil || !strings.Contains(out, "kind: ClusterSpec") {
 		t.Fatalf("mesh spec init-template failed: %v", err)
@@ -538,6 +553,97 @@ subscriptions:
 		if _, err := os.Stat(filepath.Join(unitDir, u)); !os.IsNotExist(err) {
 			t.Fatalf("uninstall --purge left residual mesh unit %s", u)
 		}
+	}
+}
+
+func TestMeshSubscriptionSelectionAndObservation(t *testing.T) {
+	rt, _, _ := newMockMeshRuntime(t, "203.0.113.10", "HK")
+	file := filepath.Join(t.TempDir(), "cluster.yaml")
+	for _, args := range [][]string{
+		{"init", "--role", "entry"}, {"spec", "init-template", "--output", file},
+		{"apply", "--file", file, "--wait", "--timeout", "3s"},
+	} {
+		if _, err := runMeshCapture(t, rt, "", args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	metaPath := filepath.Join(rt.meshDir(), "subscriptions", "meta.json")
+	before, err := os.ReadFile(metaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"sub", "test"}, {"sub", "sync"}, {"sub", "sync", "--apply", "--force"}} {
+		for name, reason := range map[string]string{"missing": "不存在", "daily-main": "已停用", "": "非空"} {
+			out, err := runMeshCapture(t, rt, "", append(slices.Clone(args), "--subscription", name, "--json")...)
+			if err == nil || !strings.Contains(err.Error(), reason) || strings.Contains(out, `"applied": true`) || strings.Contains(out, `"ok": true`) {
+				t.Fatalf("bad subscription %q was not rejected by %v: %v", name, args, err)
+			}
+			if name != "" && (!json.Valid([]byte(out)) || !strings.Contains(out, `"ok": false`)) {
+				t.Fatal("selection failure missing JSON status")
+			}
+		}
+	}
+	after, err := os.ReadFile(metaPath)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatal("invalid selection changed metadata")
+	}
+	if out, err := runMeshCapture(t, rt, "", "sub", "sync", "--subscription", "direct-nodes", "--json"); err != nil || !strings.Contains(out, "direct-nodes") || strings.Contains(out, "daily-main") {
+		t.Fatal("explicit enabled subscription was not selected")
+	}
+	if out, err := runMeshCapture(t, rt, "", "metrics"); err != nil || !strings.Contains(out, `xrayctl_mesh_node_phase{node="HK01",phase="Converged"} 1`) || strings.Contains(out, "daily-main") || strings.Contains(out, "203.0.113.") || strings.Contains(out, "vless://") {
+		t.Fatalf("incorrect metrics for one local subscription: %v", err)
+	}
+	for _, listen := range []string{"0.0.0.0:9108", "[::]:9108", "localhost:9108", "127.0.0.1:22"} {
+		if _, err := metricsAddress(listen); err == nil {
+			t.Fatal("unexpected listen address accepted")
+		}
+	}
+	if _, err := metricsAddress("127.0.0.1:9108"); err != nil {
+		t.Fatal(err)
+	}
+	handler := rt.metricsHandler()
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if rec.Code != 200 || !strings.Contains(rec.Header().Get("Content-Type"), "version=0.0.4") || !strings.Contains(rec.Body.String(), "xrayctl_mesh_alerts 0\n") {
+		t.Fatal("invalid metrics scrape")
+	}
+	var buf bytes.Buffer
+	rt.stdout = &buf
+	if err := rt.dashboard(false, time.Second); err != nil || strings.Contains(buf.String(), "\x1b") || !strings.Contains(buf.String(), "Subscriptions 1/1 synced") {
+		t.Fatalf("non-terminal dashboard: %v", err)
+	}
+	v, err := rt.observeCluster()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var d dashboardState
+	d.key('\n', 1)
+	if !strings.Contains(d.render(v, nil, 85, 24), "LeaseHealthy") {
+		t.Fatal("node details missing")
+	}
+	d.key('e', 1)
+	if !strings.Contains(d.render(v, []mesh.Event{{Type: "SpecApplied"}}, 85, 24), "SpecApplied") || !d.key('q', 1) {
+		t.Fatal("event page or quit failed")
+	}
+	v.Nodes[0].Software = mesh.SoftwareVersion{}
+	v.Nodes[0].Phase = mesh.PhaseOffline
+	buf.Reset()
+	if err = v.writeVersions(&buf, true); err != nil || !strings.Contains(buf.String(), `"version": "unknown"`) || !strings.Contains(buf.String(), `"offline"`) {
+		t.Fatal("old offline worker was misclassified")
+	}
+	if err = os.WriteFile(metaPath, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := runMeshCapture(t, rt, "", "alerts", "--json"); err == nil || !strings.Contains(out, "metadata_invalid") {
+		t.Fatal("metadata corruption did not trigger an alert")
+	}
+	if err = os.WriteFile(filepath.Join(rt.meshDir(), "spec.pending"), []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if rec.Code != 503 || strings.Contains(rec.Body.String(), rt.meshDir()) {
+		t.Fatal("partial commit exposed a snapshot or local path")
 	}
 }
 

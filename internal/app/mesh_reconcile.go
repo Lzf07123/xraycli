@@ -193,9 +193,24 @@ func buildStaticUpstreamNames(n node) []string {
 	return names
 }
 
+// Report a sampled OS uptime. Join time is not an indication of host uptime.
+func hostUptimeSeconds() int64 {
+	raw, err := os.ReadFile("/proc/uptime")
+	if err != nil {
+		return 0
+	}
+	seconds, _, _ := strings.Cut(string(raw), ".")
+	n, err := strconv.ParseInt(seconds, 10, 64)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
 // buildNodeStatus constructs the sanitized NodeStatus uploaded to the control plane.
 func buildNodeStatus(
 	n node,
+	coreVersion string,
 	id mesh.AgentIdentity,
 	spec mesh.NodeSpec,
 	appliedGen uint64,
@@ -268,6 +283,8 @@ func buildNodeStatus(
 	})
 
 	return mesh.NodeStatus{
+		Software:        softwareVersion(coreVersion),
+		UptimeSeconds:   hostUptimeSeconds(),
 		NodeID:          id.NodeID,
 		NodeName:        id.NodeName,
 		Region:          reg,
@@ -534,7 +551,7 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 	if plan.DeferRestart && !forceCooldown && plan.HasChanges {
 		res.Phase = mesh.PhasePending
 		res.Warnings = append(res.Warnings, "处于常规重启冷却期 (restartCooldown)，稍后重试")
-		st := buildNodeStatus(current, id, spec, prevStatus.AppliedGen, prevStatus.AppliedHash, mesh.PhasePending, "cooldown", "处于常规重启冷却期", nil, 0, plan.Hy2Action == mesh.Hy2Frozen, true, "", now)
+		st := buildNodeStatus(current, s.version(), id, spec, prevStatus.AppliedGen, prevStatus.AppliedHash, mesh.PhasePending, "cooldown", "处于常规重启冷却期", nil, 0, plan.Hy2Action == mesh.Hy2Frozen, true, "", now)
 		if err := mesh.SaveAgentStatus(meshDir, st); err != nil {
 			return res, err
 		}
@@ -563,7 +580,7 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 		aligned = false
 	}
 	if aligned {
-		newStatus := buildNodeStatus(current, id, spec, spec.DesiredGen, spec.DesiredHash, mesh.PhaseConverged, "converged", "", nil, 0, plan.Hy2Action == mesh.Hy2Frozen, true, "", now)
+		newStatus := buildNodeStatus(current, s.version(), id, spec, spec.DesiredGen, spec.DesiredHash, mesh.PhaseConverged, "converged", "", nil, 0, plan.Hy2Action == mesh.Hy2Frozen, true, "", now)
 		if err := mesh.SaveAgentStatus(meshDir, newStatus); err != nil {
 			return res, err
 		}
@@ -739,7 +756,7 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 				Message: fmt.Sprintf("节点 %s 全部候选上游预检失败且禁止直出，已保留原安全配置不开放直出", id.NodeName),
 			})
 			specMsg := strings.Join(append(slices.Clone(res.Warnings), upstreamIssues...), "; ")
-			st := buildNodeStatus(current, id, spec, prevStatus.AppliedGen, prevStatus.AppliedHash, mesh.PhaseDegraded, "direct_egress_denied", specMsg, upstreamIssues, 0, plan.Hy2Action == mesh.Hy2Frozen, true, "", now)
+			st := buildNodeStatus(current, s.version(), id, spec, prevStatus.AppliedGen, prevStatus.AppliedHash, mesh.PhaseDegraded, "direct_egress_denied", specMsg, upstreamIssues, 0, plan.Hy2Action == mesh.Hy2Frozen, true, "", now)
 			if err := mesh.SaveAgentStatus(meshDir, st); err != nil {
 				return res, err
 			}
@@ -857,7 +874,7 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 		if healthErr != nil {
 			healthMsg = mesh.SanitizeMessage(healthErr.Error())
 		}
-		st := buildNodeStatus(current, id, spec, prevStatus.AppliedGen, prevStatus.AppliedHash, mesh.PhaseFailed, reason, upErr.Error(), upstreamIssues, hy2FallbackPort, plan.Hy2Action == mesh.Hy2Frozen, healthErr == nil, healthMsg, now)
+		st := buildNodeStatus(current, s.version(), id, spec, prevStatus.AppliedGen, prevStatus.AppliedHash, mesh.PhaseFailed, reason, upErr.Error(), upstreamIssues, hy2FallbackPort, plan.Hy2Action == mesh.Hy2Frozen, healthErr == nil, healthMsg, now)
 		st.RetryAfter = now.Add(2 * time.Minute)
 		errs := []error{upErr}
 		if sErr := mesh.SaveAgentStatus(meshDir, st); sErr != nil {
@@ -926,7 +943,7 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 		_ = mesh.SaveAgentIdentity(meshDir, id)
 	}
 
-	newStatus := buildNodeStatus(updated, id, spec, spec.DesiredGen, spec.DesiredHash, phase, specReason, specMsg, upstreamIssues, hy2FallbackPort, plan.Hy2Action == mesh.Hy2Frozen, true, "", now)
+	newStatus := buildNodeStatus(updated, s.version(), id, spec, spec.DesiredGen, spec.DesiredHash, phase, specReason, specMsg, upstreamIssues, hy2FallbackPort, plan.Hy2Action == mesh.Hy2Frozen, true, "", now)
 	if err := mesh.SaveAgentStatus(meshDir, newStatus); err != nil {
 		return res, err
 	}
@@ -1054,7 +1071,7 @@ func publishControlPlaneSubscriptions(
 	specPath := filepath.Join(meshDir, "cluster.yaml")
 	spec, err := mesh.LoadClusterSpecFile(specPath)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) && onlySub == "" {
 			if len(pushErrors) == 0 {
 				return nil, nil // No cluster.yaml applied yet.
 			}
@@ -1062,6 +1079,12 @@ func publishControlPlaneSubscriptions(
 		}
 		pushErrors["_spec"] = mesh.SanitizeMessage(fmt.Sprintf("读取或解析集群配置 %s 失败：%v", specPath, err))
 		return nil, pushErrors
+	}
+	if onlySub != "" {
+		if err := checkSubSelection(spec, onlySub); err != nil {
+			pushErrors["_spec"] = err.Error()
+			return nil, pushErrors
+		}
 	}
 	revoked, err := mesh.RevokedIDs(meshDir)
 	if err != nil {
