@@ -29,6 +29,7 @@ type deployment struct {
 	measure        func(context.Context, string) probe.Result
 	prepareVerify  func(context.Context, string, string) (routeVerifier, error)
 	detectPublicIP func(context.Context) (string, error)
+	sshPort        int
 }
 
 type request struct {
@@ -80,6 +81,22 @@ func (d deployment) deploymentZone(want string) (string, error) {
 	zone, err := d.fw.zone(want)
 	if !errors.Is(err, errFirewalldStopped) {
 		return zone, err
+	}
+	sshPort := d.sshPort
+	if sshPort == 0 {
+		sshPort = parseSSHConnectionPort(os.Getenv("SSH_CONNECTION"))
+	}
+	if sshPort > 0 && d.offlineFw != nil {
+		allowed, defZone, checkErr := offlineAllowsTCPPort(d.offlineFw, sshPort)
+		if checkErr != nil {
+			return "", fmt.Errorf("firewalld 未运行且无法检查当前 SSH 端口 %d/TCP 的离线放行策略，拒绝自动启动以防失联（%w）", sshPort, checkErr)
+		}
+		if !allowed {
+			if defZone == "" {
+				defZone = "public"
+			}
+			return "", fmt.Errorf("firewalld 未运行且离线默认区域 %s 未放行当前 SSH 端口 %d/TCP，拒绝自动启动以防失联；请先执行: sudo firewall-offline-cmd --zone=%s --add-port=%d/tcp", defZone, sshPort, defZone, sshPort)
+		}
 	}
 	fmt.Fprintln(os.Stderr, "firewalld 未运行，正在启动，现有防火墙策略将生效")
 	if _, err = d.service.ctl("start", "firewalld.service"); err != nil {

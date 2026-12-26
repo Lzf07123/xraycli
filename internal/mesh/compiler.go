@@ -6,24 +6,83 @@ import (
 	"fmt"
 	"io"
 	"net/url"
-	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"gopkg.in/yaml.v3"
 )
 
-var validSubFormats = []string{
-	"universal", "uri", "stash", "shadowrocket", "substore", "substore-jsonl",
+var (
+	validSubFormats  = []string{"universal", "uri", "stash", "shadowrocket", "substore", "substore-jsonl"}
+	subNamePattern   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+	headerNamePat    = regexp.MustCompile(`^[!#$%&'*+\-.^_` + "`" + `|~0-9A-Za-z]{1,128}$`)
+	reservedSubStore = map[string]bool{
+		"host":              true,
+		"content-length":    true,
+		"transfer-encoding": true,
+		"content-type":      true,
+		"connection":        true,
+		"upgrade":           true,
+	}
+)
+
+const (
+	maxYAMLNodes         = 10000
+	maxYAMLAliases       = 16
+	maxYAMLDepth         = 32
+	maxSubscriptionsCap  = 64
+	maxRoutesPerSubCap   = 64
+	maxBackendsCap       = 32
+	maxHeadersPerBackend = 32
+)
+
+func checkYAMLSafety(data []byte) error {
+	var root yaml.Node
+	if err := yaml.Unmarshal(data, &root); err != nil {
+		return err
+	}
+	var nodes, aliases int
+	var walk func(n *yaml.Node, depth int) error
+	walk = func(n *yaml.Node, depth int) error {
+		if n == nil {
+			return nil
+		}
+		if depth > maxYAMLDepth {
+			return errors.New("YAML 嵌套层级超过安全上限")
+		}
+		nodes++
+		if nodes > maxYAMLNodes {
+			return errors.New("YAML 节点数量超过安全上限")
+		}
+		if n.Kind == yaml.AliasNode {
+			aliases++
+			if aliases > maxYAMLAliases {
+				return errors.New("YAML 别名引用过多，已拒绝以防资源耗尽")
+			}
+			return nil
+		}
+		for _, child := range n.Content {
+			if err := walk(child, depth+1); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return walk(&root, 0)
 }
 
 // ParseClusterSpec strictly parses a ClusterSpec YAML document with
-// KnownFields(true), applies defaults, and validates all fields.
+// KnownFields(true), YAML bomb guards, defaults, and full schema validation.
 func ParseClusterSpec(data []byte) (ClusterSpec, error) {
 	if len(data) > MaxClusterYAMLSize {
 		return ClusterSpec{}, errors.New("ClusterSpec YAML 文件超过 512 KiB")
+	}
+	if err := checkYAMLSafety(data); err != nil {
+		return ClusterSpec{}, fmt.Errorf("ClusterSpec YAML 安全校验失败，%w", err)
 	}
 	var spec ClusterSpec
 	dec := yaml.NewDecoder(bytes.NewReader(data))
@@ -41,16 +100,9 @@ func ParseClusterSpec(data []byte) (ClusterSpec, error) {
 	return spec, nil
 }
 
-// LoadClusterSpecFile reads and strictly parses a cluster.yaml file.
+// LoadClusterSpecFile safely reads (O_NOFOLLOW + size cap) and parses cluster.yaml.
 func LoadClusterSpecFile(path string) (ClusterSpec, error) {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return ClusterSpec{}, err
-	}
-	if !info.Mode().IsRegular() {
-		return ClusterSpec{}, fmt.Errorf("拒绝读取非普通文件 %s", path)
-	}
-	data, err := os.ReadFile(path)
+	data, err := ReadFileSafe(path, MaxClusterYAMLSize)
 	if err != nil {
 		return ClusterSpec{}, err
 	}
@@ -186,12 +238,15 @@ func ValidateAndDefaultClusterSpec(spec *ClusterSpec) error {
 	if len(spec.Subscriptions) == 0 {
 		return errors.New("subscriptions 不能为空，至少需声明 1 条订阅")
 	}
+	if len(spec.Subscriptions) > maxSubscriptionsCap {
+		return fmt.Errorf("subscriptions 数量超过上限 (%d)", maxSubscriptionsCap)
+	}
 	seenSubs := make(map[string]bool, len(spec.Subscriptions))
 	for i := range spec.Subscriptions {
 		sub := &spec.Subscriptions[i]
 		sub.Name = strings.TrimSpace(sub.Name)
-		if sub.Name == "" || strings.ContainsAny(sub.Name, "/\\ \t\r\n") {
-			return fmt.Errorf("subscriptions[%d].name %q 无效", i, sub.Name)
+		if !subNamePattern.MatchString(sub.Name) || sub.Name == "." || sub.Name == ".." || strings.Contains(sub.Name, "..") || strings.EqualFold(sub.Name, "meta") {
+			return fmt.Errorf("subscriptions[%d].name %q 无效（仅支持字母数字及 ._-，且禁止路径片段与保留名 meta）", i, sub.Name)
 		}
 		if seenSubs[sub.Name] {
 			return fmt.Errorf("订阅名称 %q 重复", sub.Name)
@@ -225,6 +280,9 @@ func ValidateAndDefaultClusterSpec(spec *ClusterSpec) error {
 		if len(sub.Routes) == 0 {
 			return fmt.Errorf("订阅 %s 的 routes 不能为空", sub.Name)
 		}
+		if len(sub.Routes) > maxRoutesPerSubCap {
+			return fmt.Errorf("订阅 %s 的 routes 数量超过上限 (%d)", sub.Name, maxRoutesPerSubCap)
+		}
 
 		subUsesHy2Entry := false
 		for j := range sub.Routes {
@@ -237,9 +295,7 @@ func ValidateAndDefaultClusterSpec(spec *ClusterSpec) error {
 				return fmt.Errorf("订阅 %s routes[%d].entry 无效，%w", sub.Name, j, err)
 			}
 			entryProtos := rule.Entry.ResolvedProtocols()
-			if slices.Contains(entryProtos, ProtoHy2) {
-				subUsesHy2Entry = true
-			}
+			ruleUsesHy2 := slices.Contains(entryProtos, ProtoHy2)
 			if rule.Kind == "direct" {
 				if rule.Exit != nil {
 					return fmt.Errorf("订阅 %s routes[%d] 为 direct 类型，禁止配置 exit", sub.Name, j)
@@ -263,6 +319,9 @@ func ValidateAndDefaultClusterSpec(spec *ClusterSpec) error {
 				if rule.Exit.MaxExitsPerEntry < 0 || rule.Exit.MaxExitsPerEntry > MaxUpstreamsHardCap {
 					return fmt.Errorf("订阅 %s routes[%d].exit.maxExitsPerEntry 须在 0 到 %d 之间", sub.Name, j, MaxUpstreamsHardCap)
 				}
+				if len(rule.ExcludeCombos) > maxRoutesPerSubCap || len(rule.IncludeStatic) > maxRoutesPerSubCap {
+					return fmt.Errorf("订阅 %s routes[%d] 规则项数量超过上限 (%d)", sub.Name, j, maxRoutesPerSubCap)
+				}
 				for k := range rule.ExcludeCombos {
 					c := &rule.ExcludeCombos[k]
 					c.Entry = strings.ToLower(strings.TrimSpace(c.Entry))
@@ -271,8 +330,9 @@ func ValidateAndDefaultClusterSpec(spec *ClusterSpec) error {
 						return fmt.Errorf("订阅 %s routes[%d].excludeCombos[%d] 协议组合无效", sub.Name, j, k)
 					}
 				}
-				// If every combo with entry=hy2 is excluded, Hy2 entry is not actually produced.
-				if slices.Contains(entryProtos, ProtoHy2) {
+				// If every combo with entry=hy2 is excluded and no includeStatic emits hy2,
+				// this specific rule does not produce Hy2 entries (never clobber prior rules).
+				if ruleUsesHy2 && len(rule.IncludeStatic) == 0 {
 					exitProtos := rule.Exit.ResolvedProtocols()
 					hasHy2Entry := false
 					for _, xp := range exitProtos {
@@ -282,9 +342,12 @@ func ValidateAndDefaultClusterSpec(spec *ClusterSpec) error {
 						}
 					}
 					if !hasHy2Entry {
-						subUsesHy2Entry = false
+						ruleUsesHy2 = false
 					}
 				}
+			}
+			if ruleUsesHy2 {
+				subUsesHy2Entry = true
 			}
 		}
 
@@ -387,6 +450,9 @@ func parseSubStoreCredentials(data []byte, allowHTTP bool) (SubStoreCredentials,
 	if len(data) > MaxClusterYAMLSize {
 		return SubStoreCredentials{}, errors.New("Sub-Store 凭据文件超过 512 KiB")
 	}
+	if err := checkYAMLSafety(data); err != nil {
+		return SubStoreCredentials{}, fmt.Errorf("Sub-Store 凭据 YAML 安全校验失败，%w", err)
+	}
 	var creds SubStoreCredentials
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
@@ -403,6 +469,9 @@ func parseSubStoreCredentials(data []byte, allowHTTP bool) (SubStoreCredentials,
 	if len(creds.Backends) == 0 {
 		return SubStoreCredentials{}, errors.New("Sub-Store 凭据必须至少配置一个 backends 条目")
 	}
+	if len(creds.Backends) > maxBackendsCap {
+		return SubStoreCredentials{}, fmt.Errorf("Sub-Store backends 数量超过上限 (%d)", maxBackendsCap)
+	}
 	for name, b := range creds.Backends {
 		u, err := url.Parse(strings.TrimSpace(b.BackendURL))
 		if err != nil || u.Host == "" {
@@ -410,6 +479,20 @@ func parseSubStoreCredentials(data []byte, allowHTTP bool) (SubStoreCredentials,
 		}
 		if u.Scheme != "https" && !(allowHTTP && u.Scheme == "http") {
 			return SubStoreCredentials{}, fmt.Errorf("backends.%s.backendUrl 必须使用 https://", name)
+		}
+		if len(b.Headers) > maxHeadersPerBackend {
+			return SubStoreCredentials{}, fmt.Errorf("backends.%s.headers 数量超过上限 (%d)", name, maxHeadersPerBackend)
+		}
+		for hk, hv := range b.Headers {
+			if !headerNamePat.MatchString(hk) {
+				return SubStoreCredentials{}, fmt.Errorf("backends.%s.headers 包含非法请求头名 %q", name, hk)
+			}
+			if reservedSubStore[strings.ToLower(hk)] {
+				return SubStoreCredentials{}, fmt.Errorf("backends.%s.headers 禁止覆盖协议保留请求头 %q", name, hk)
+			}
+			if len(hv) > 4096 || strings.IndexFunc(hv, func(r rune) bool { return r == '\r' || r == '\n' || (unicode.IsControl(r) && r != '\t') }) >= 0 {
+				return SubStoreCredentials{}, fmt.Errorf("backends.%s.headers[%q] 值包含非法控制字符或超长", name, hk)
+			}
 		}
 		b.BackendURL = strings.TrimRight(strings.TrimSpace(b.BackendURL), "/")
 		if b.Timeout.Duration == 0 {
@@ -553,13 +636,20 @@ func Compile(spec ClusterSpec, clusterID string, records []ClusterNodeRecord, co
 	nodeUpstreams := make(map[string]map[upstreamKey]DesiredUpstream, len(active))
 	nodeSubs := make(map[string]map[string]bool, len(active))
 	for _, rec := range active {
+		cps := slices.Clone(controlPlanes)
+		if !rec.IsControlPlane {
+			// ControlPort is strictly local to the control plane; strip it from member specs.
+			for i := range cps {
+				cps[i].ControlPort = 0
+			}
+		}
 		ns := NodeSpec{
 			ClusterID:     clusterID,
 			NodeID:        rec.NodeID,
 			NodeName:      rec.NodeName,
 			Role:          rec.Role,
 			DesiredGen:    gen,
-			ControlPlanes: slices.Clone(controlPlanes),
+			ControlPlanes: cps,
 			Maintenance:   spec.Nodes.Maintenance,
 			Hy2: DesiredHy2{
 				Enabled:       false,
@@ -695,6 +785,8 @@ func Compile(spec ClusterSpec, clusterID string, records []ClusterNodeRecord, co
 											Name:     upName,
 											PeerID:   exitRec.NodeID,
 											PeerName: exitRec.NodeName,
+											PeerRole: exitRec.Role,
+											PeerTags: slices.Clone(exitRec.Tags),
 											PeerGen:  exitRec.StateGen,
 											Protocol: xp,
 											Endpoint: epInfo,
@@ -791,13 +883,25 @@ func Compile(spec ClusterSpec, clusterID string, records []ClusterNodeRecord, co
 		nodeSpecs[nodeID] = ns
 	}
 
+	if len(relayEdges) > 0 {
+		adj := make(map[string][]string, len(relayEdges))
+		for src, dsts := range relayEdges {
+			for dst := range dsts {
+				adj[src] = append(adj[src], dst)
+			}
+		}
+		if cycles := DetectRelayCycles(adj); len(cycles) > 0 {
+			compiled.Warnings = append(compiled.Warnings, fmt.Sprintf("检测到 %d 条中继双向关系（mesh-exit 已强制直出防止路由环路）", len(cycles)))
+		}
+	}
+
 	compiled.NodeSpecs = nodeSpecs
 	return compiled, nil
 }
 
 func findExitEndpoint(status NodeStatus, proto string) (ExitEndpoint, bool) {
 	for _, ep := range status.ExitEndpoints {
-		if ep.Protocol == proto && ep.Host != "" && ep.Port > 0 {
+		if ep.Protocol == proto && ValidateExitEndpoint(ep, false) == nil {
 			return ep, true
 		}
 	}

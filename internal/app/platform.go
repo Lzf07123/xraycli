@@ -71,8 +71,10 @@ func preparePath(path string, dry bool) error {
 			}
 		} else {
 			permMask := os.FileMode(0022)
+			specialMask := os.ModeSetuid | os.ModeSetgid
 			if p == stateDir {
 				permMask = 0077
+				specialMask |= os.ModeSticky
 				// When joined to a mesh cluster, /var/lib/xrayctl may use 0710
 				// (root:_xrayctl-mesh) so the low-privilege agent can traverse
 				// into /var/lib/xrayctl/mesh/agent without listing or reading
@@ -80,8 +82,13 @@ func preparePath(path string, dry bool) error {
 				if info.Mode().Perm() == 0710 && meshGroupOwned(info) {
 					permMask = 0067
 				}
+			} else if p == abs {
+				specialMask |= os.ModeSticky
+				if strings.HasPrefix(abs, stateDir+string(filepath.Separator)) || strings.HasSuffix(abs, ".json") || strings.HasSuffix(abs, ".pending") {
+					permMask = 0077
+				}
 			}
-			if !rootOwned(info) || info.Mode().Perm()&permMask != 0 || (p == abs && !info.Mode().IsRegular()) || (p != abs && !info.IsDir()) {
+			if !rootOwned(info) || info.Mode()&specialMask != 0 || info.Mode().Perm()&permMask != 0 || (p == abs && !info.Mode().IsRegular()) || (p != abs && !info.IsDir()) {
 				return fmt.Errorf("状态路径 %s 必须由 root 所有，不可为符号链接或允许其他用户访问", p)
 			}
 		}
@@ -111,6 +118,6 @@ func restoreLabel(path string) error {
 	if _, e := os.Stat("/sys/fs/selinux/enforce"); os.IsNotExist(e) {
 		return nil
 	}
-	_, e := command(15*time.Second, "/usr/sbin/restorecon", path)
+	_, e := command(15*time.Second, "/usr/sbin/restorecon", "--", path)
 	return e
 }

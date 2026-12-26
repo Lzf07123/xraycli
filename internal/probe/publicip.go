@@ -2,6 +2,7 @@ package probe
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -83,16 +84,32 @@ func detectPublicIPv4FromEndpoints(ctx context.Context, endpoints []string, clie
 	probeCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
 
+	var ownedTransport *http.Transport
 	if client == nil {
 		dialer := &net.Dialer{Timeout: 4 * time.Second}
+		ownedTransport = &http.Transport{
+			DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+				return dialer.DialContext(ctx, "tcp4", addr)
+			},
+			TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
+			TLSHandshakeTimeout:   4 * time.Second,
+			ResponseHeaderTimeout: 4 * time.Second,
+			MaxIdleConns:          8,
+		}
+		defer ownedTransport.CloseIdleConnections()
 		client = &http.Client{
-			Timeout: 5 * time.Second,
-			Transport: &http.Transport{
-				DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
-					return dialer.DialContext(ctx, "tcp4", addr)
-				},
+			Timeout:   5 * time.Second,
+			Transport: ownedTransport,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
 			},
 		}
+	} else {
+		cp := *client
+		cp.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+		client = &cp
 	}
 
 	type result struct {
@@ -132,20 +149,33 @@ func detectPublicIPv4FromEndpoints(ctx context.Context, endpoints []string, clie
 		}(endpoint)
 	}
 
+	// Require quorum consensus (>= 2 independent agreeing endpoints when multiple
+	// endpoints are configured) so a single compromised/MITM'd echo service cannot
+	// poison --host or cluster advertised addresses.
+	need := 2
+	if len(endpoints) < 2 {
+		need = 1
+	}
+	counts := make(map[string]int, len(endpoints))
 	var lastErr error
 	for range len(endpoints) {
 		select {
 		case res := <-ch:
 			if res.err == nil && res.ip != "" {
-				cancel()
-				return res.ip, nil
-			}
-			if res.err != nil {
+				counts[res.ip]++
+				if counts[res.ip] >= need {
+					cancel()
+					return res.ip, nil
+				}
+			} else if res.err != nil {
 				lastErr = res.err
 			}
 		case <-probeCtx.Done():
 			return "", fmt.Errorf("自动探测公网 IPv4 超时，请使用 --host 手动指定，%w", probeCtx.Err())
 		}
+	}
+	if len(counts) > 0 {
+		return "", errors.New("公网 IPv4 探测结果不一致或有效响应不足，请使用 --host 手动指定")
 	}
 	return "", fmt.Errorf("自动探测公网 IPv4 失败，请使用 --host 手动指定（%v）", lastErr)
 }

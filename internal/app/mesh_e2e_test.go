@@ -35,7 +35,7 @@ func newMockMeshRuntime(t *testing.T, host, tag string) (meshRuntime, *testManag
 		statePath:    r.path,
 		dep:          d,
 		systemd:      meshSystemd{unitDir: filepath.Dir(m.unit), ctl: nil},
-		subClient:    &mesh.SubStoreClient{HTTPClient: &http.Client{Timeout: 5 * time.Second}},
+		subClient:    &mesh.SubStoreClient{HTTPClient: &http.Client{Timeout: 5 * time.Second}, AllowInsecureForTest: true},
 		skipPlatform: true,
 	}
 	return rt, m, fw

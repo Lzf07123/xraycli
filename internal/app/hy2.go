@@ -145,10 +145,11 @@ func (h *hy2Listener) issue() error {
 	if err != nil {
 		return err
 	}
-	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 127))
 	if err != nil {
 		return err
 	}
+	serial.Add(serial, big.NewInt(1))
 	now := time.Now()
 	tmpl := &x509.Certificate{
 		SerialNumber: serial, NotBefore: now.Add(-5 * time.Minute), NotAfter: now.AddDate(1, 0, 0),
@@ -311,9 +312,9 @@ func (up upstream) hy2Outbound() object {
 func (up upstream) hy2Link(label string) string {
 	q := url.Values{"sni": {up.SNI}}
 	if up.Pin != "" {
-		// Official Hy2 clients require both fields for a self-signed leaf.
+		// Pin the leaf SHA-256 without setting insecure=1 so clients that
+		// ignore pinSHA256 fail closed instead of silently trusting any cert.
 		q.Set("pinSHA256", up.Pin)
-		q.Set("insecure", "1")
 	}
 	u := url.URL{Scheme: "hysteria2", User: url.User(up.Auth), Host: net.JoinHostPort(up.Host, strconv.Itoa(up.Port)), Path: "/", RawQuery: q.Encode(), Fragment: label}
 	return u.String() + "\n"

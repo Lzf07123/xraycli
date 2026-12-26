@@ -9,11 +9,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
 
 	"xrayctl/internal/core"
+	"xrayctl/internal/mesh"
 )
 
 const corePrefix = "/usr/local/bin/xrayctl-core-"
@@ -100,21 +102,26 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 	return orig, nil
 }
 
+var secretTokenLike = regexp.MustCompile(`[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[A-Za-z0-9+/_-]{32,}={0,2}`)
+
 func summarizeConfigTestError(output []byte) string {
 	lines := strings.Split(strings.TrimSpace(string(output)), "\n")
 	for i := len(lines) - 1; i >= 0; i-- {
-		line := strings.TrimSpace(lines[i])
+		line := strings.TrimSpace(mesh.SanitizeMessage(lines[i], ""))
 		if line == "" {
 			continue
 		}
 		if len(line) > 200 {
 			line = line[:200] + "..."
 		}
-		// Never echo lines that look like raw PEM blocks or JSON credential fields.
+		// Never echo lines that look like raw PEM blocks, keys, UUIDs, or JSON credential fields.
 		lower := strings.ToLower(line)
 		if strings.Contains(lower, "private") || strings.Contains(lower, "password") ||
+			strings.Contains(lower, "publickey") || strings.Contains(lower, "shortid") ||
 			strings.Contains(lower, `"auth"`) || strings.Contains(lower, `"pass"`) ||
-			strings.Contains(lower, `"id"`) || strings.Contains(lower, "-----begin") {
+			strings.Contains(lower, `"user"`) || strings.Contains(lower, `"id"`) ||
+			strings.Contains(lower, "-----begin") || strings.Contains(lower, "-----end") ||
+			secretTokenLike.MatchString(line) {
 			continue
 		}
 		return line
@@ -134,6 +141,7 @@ func verifyConfigs(path string, b bundle) error {
 		cmd.Stdout = io.Discard
 		cmd.Stderr = out
 		cmd.Dir = filepath.Dir(path)
+		cmd.SysProcAttr = unprivilegedClientProcess(path, false)
 		if runtime.GOOS == "linux" {
 			cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
 		}

@@ -18,7 +18,9 @@ const unitName = "xrayctl.service"
 const unitPath = "/etc/systemd/system/" + unitName
 const unitText = "[Unit]\nDescription=Xray-core managed by xrayctl\nAfter=network-online.target firewalld.service\nWants=network-online.target\n\n" +
 	"[Service]\nType=simple\nDynamicUser=yes\nStandardInput=file:/var/lib/xrayctl/server.json\nExecStart=" + corePath + " run -format json -c stdin:\n" +
-	"StandardOutput=journal\nStandardError=journal\nUMask=0077\nNoNewPrivileges=yes\nPrivateTmp=yes\nProtectSystem=strict\nProtectHome=yes\n" +
+	"StandardOutput=journal\nStandardError=journal\nUMask=0077\nNoNewPrivileges=yes\nPrivateTmp=yes\nPrivateDevices=yes\nProtectSystem=strict\nProtectHome=yes\n" +
+	"ProtectKernelTunables=yes\nProtectKernelModules=yes\nProtectControlGroups=yes\nRestrictNamespaces=yes\nLockPersonality=yes\n" +
+	"RestrictAddressFamilies=AF_INET AF_INET6\nSystemCallArchitectures=native\n" +
 	"CapabilityBoundingSet=CAP_NET_BIND_SERVICE\nAmbientCapabilities=CAP_NET_BIND_SERVICE\n" +
 	"Restart=on-failure\nRestartSec=3\nRestartPreventExitStatus=23\nLimitNOFILE=65536\nTimeoutStopSec=15\n\n[Install]\nWantedBy=multi-user.target\n"
 
@@ -235,7 +237,7 @@ func (m service) checkDeployment(dir string, old selection, force bool) (service
 	if e != nil {
 		return s, e
 	}
-	actual, e := managedFile(server)
+	actual, e := privateManagedFile(server)
 	if e != nil {
 		return s, fmt.Errorf("无法读取服务端配置，未覆盖，%w", e)
 	}
@@ -255,7 +257,7 @@ func (m service) activate(dir string, prior serviceState, next selection, b bund
 	server := filepath.Join(dir, "server.json")
 	var original string
 	if prior.loaded {
-		original, err = managedFile(server)
+		original, err = privateManagedFile(server)
 		if err != nil {
 			return err
 		}
@@ -336,7 +338,7 @@ func (s serviceState) healthError(port int, listening bool) error {
 func (m service) remove(dir string, state serviceState) error {
 	server := filepath.Join(dir, "server.json")
 	if state.overwriteHash != "" {
-		actual, err := managedFile(server)
+		actual, err := privateManagedFile(server)
 		if err != nil {
 			return fmt.Errorf("无法重新校验服务端配置，未删除，%w", err)
 		}
@@ -419,7 +421,7 @@ func (m service) checkTeardown(dir string, t transaction, force bool) (serviceSt
 		return serviceState{}, errors.New("托管服务状态与单元文件不一致，拒绝清理")
 	}
 	server := filepath.Join(dir, "server.json")
-	current, err := managedFile(server)
+	current, err := privateManagedFile(server)
 	if !os.IsNotExist(err) {
 		if err != nil {
 			return serviceState{}, fmt.Errorf("无法读取服务端配置，拒绝清理，%w", err)
@@ -481,7 +483,7 @@ func (m service) restore(dir string, t transaction) error {
 		return errors.New("服务文件与恢复记录不符")
 	}
 	server := filepath.Join(dir, "server.json")
-	current, err := managedFile(server)
+	current, err := privateManagedFile(server)
 	// A forced deployment can stop after journaling but before the atomic rename.
 	known := current != "" && (current == prior || current == next)
 	if t.OverwriteHash != "" && core.Digest([]byte(current)) == t.OverwriteHash {

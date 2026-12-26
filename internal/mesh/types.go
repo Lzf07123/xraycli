@@ -5,9 +5,11 @@ package mesh
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -15,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"gopkg.in/yaml.v3"
 )
@@ -152,11 +155,122 @@ func CanProvideExit(role string) bool {
 }
 
 var (
-	NodeNamePattern = regexp.MustCompile(`^[A-Z]{2,3}[0-9]{2,}$`)
-	RegionPattern   = regexp.MustCompile(`^[A-Z]{2,3}$`)
-	regionNumSplit  = regexp.MustCompile(`^([A-Z]{2,3})[-_]?([0-9]+)$`)
-	digitsOnly      = regexp.MustCompile(`^[0-9]+$`)
+	NodeNamePattern  = regexp.MustCompile(`^[A-Z]{2,3}[0-9]{2,4}$`)
+	RegionPattern    = regexp.MustCompile(`^[A-Z]{2,3}$`)
+	regionNumSplit   = regexp.MustCompile(`^([A-Z]{2,3})[-_]?([0-9]+)$`)
+	digitsOnly       = regexp.MustCompile(`^[0-9]+$`)
+	meshUUIDPattern  = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	meshHex64Pattern = regexp.MustCompile(`(?i)^[0-9a-f]{64}$`)
+	meshShortIDPat   = regexp.MustCompile(`(?i)^[0-9a-f]{1,16}$`)
+	meshDomainPat    = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$`)
+	ansiEscapePat    = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]`)
 )
+
+const MaxNodeSeq = 9999
+
+// StripControlChars removes ANSI terminal escape sequences and ASCII/Unicode
+// control characters from untrusted or diagnostic strings.
+func StripControlChars(s string) string {
+	cleaned := ansiEscapePat.ReplaceAllString(s, "")
+	return strings.Map(func(r rune) rune {
+		if r == '\t' || r == '\n' || r == '\r' {
+			return ' '
+		}
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, cleaned)
+}
+
+// IsPublicMeshIPv4 reports whether ip is a routable public IPv4 address
+// (excluding loopback, RFC1918, CGNAT 100.64/10, link-local/IMDS 169.254/16,
+// 0.0.0.0/8, multicast, and reserved >= 224.0.0.0).
+func IsPublicMeshIPv4(ip netip.Addr) bool {
+	if !ip.Is4() || !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return false
+	}
+	b := ip.As4()
+	if b[0] == 0 || b[0] >= 224 {
+		return false
+	}
+	if b[0] == 100 && b[1] >= 64 && b[1] <= 127 {
+		return false // CGNAT RFC 6598
+	}
+	return true
+}
+
+// ValidateHostForMesh validates a mesh node or exit endpoint host string.
+func ValidateHostForMesh(host string, allowLoopback bool) error {
+	h := strings.TrimSpace(host)
+	if h == "" || len(h) > 253 || strings.IndexFunc(h, unicode.IsControl) >= 0 {
+		return errors.New("主机地址为空或格式无效")
+	}
+	if ip, err := netip.ParseAddr(h); err == nil {
+		if !ip.Is4() {
+			return errors.New("节点地址必须为 IPv4 或域名")
+		}
+		if allowLoopback && ip.IsLoopback() {
+			return nil
+		}
+		if !IsPublicMeshIPv4(ip) {
+			return fmt.Errorf("拒绝非公网 IPv4 地址 %s", ip.String())
+		}
+		return nil
+	}
+	lower := strings.ToLower(strings.TrimSuffix(h, "."))
+	if lower == "localhost" || strings.HasSuffix(lower, ".localhost") || strings.HasSuffix(lower, ".local") || strings.HasSuffix(lower, ".internal") {
+		return fmt.Errorf("拒绝内部域名 %q", h)
+	}
+	if !meshDomainPat.MatchString(lower) {
+		return fmt.Errorf("主机地址 %q 格式无效", h)
+	}
+	return nil
+}
+
+// ValidateExitEndpoint strictly validates a worker-reported or compiled ExitEndpoint.
+func ValidateExitEndpoint(ep ExitEndpoint, allowLoopback bool) error {
+	if ep.Protocol != ProtoVLESS && ep.Protocol != ProtoHy2 {
+		return fmt.Errorf("不支持的出口协议 %q", ep.Protocol)
+	}
+	if err := ValidateHostForMesh(ep.Host, allowLoopback); err != nil {
+		return fmt.Errorf("出口主机无效，%w", err)
+	}
+	if ep.Port < 1 || ep.Port > 65535 {
+		return fmt.Errorf("出口端口 %d 无效", ep.Port)
+	}
+	if err := ValidateHostForMesh(ep.SNI, allowLoopback); err != nil {
+		return fmt.Errorf("出口 SNI 无效，%w", err)
+	}
+	switch ep.Protocol {
+	case ProtoVLESS:
+		if !meshUUIDPattern.MatchString(ep.UUID) {
+			return errors.New("VLESS 出口 UUID 无效")
+		}
+		if ep.PublicKey == "" || len(ep.PublicKey) > 128 {
+			return errors.New("VLESS 出口 PublicKey 无效")
+		}
+		if raw, err := base64.RawURLEncoding.DecodeString(ep.PublicKey); err != nil || len(raw) == 0 {
+			if strings.IndexFunc(ep.PublicKey, func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) }) >= 0 {
+				return errors.New("VLESS 出口 PublicKey 格式无效")
+			}
+		}
+		if !meshShortIDPat.MatchString(ep.ShortID) || len(ep.ShortID)%2 != 0 {
+			return errors.New("VLESS 出口 ShortID 格式无效")
+		}
+	case ProtoHy2:
+		if strings.TrimSpace(ep.Auth) == "" || len(ep.Auth) > 512 || strings.IndexFunc(ep.Auth, unicode.IsControl) >= 0 {
+			return errors.New("Hy2 出口认证凭据无效")
+		}
+		if ep.Pin != "" {
+			cleanPin := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(ep.Pin), ":", ""))
+			if !meshHex64Pattern.MatchString(cleanPin) {
+				return errors.New("Hy2 出口 pinSHA256 格式无效")
+			}
+		}
+	}
+	return nil
+}
 
 var chineseRegionAliases = map[string]string{
 	"香港":   "HK",
@@ -302,12 +416,12 @@ func AllocateNodeName(explicitName, region string, hintNum int, used map[string]
 	if explicitName != "" {
 		explicitName = strings.ToUpper(strings.TrimSpace(explicitName))
 		if !NodeNamePattern.MatchString(explicitName) {
-			return "", false, fmt.Errorf("节点名称 %q 不符合集群编号规范（须为 2-3 位大写地区码+至少两位数字，如 HK01、TW01）", explicitName)
+			return "", false, fmt.Errorf("节点名称 %q 不符合集群编号规范（须为 2-3 位大写地区码+2-4位数字，如 HK01、TW01）", explicitName)
 		}
 		if used[explicitName] {
 			return "", false, fmt.Errorf("节点名称 %q 已被集群占用", explicitName)
 		}
-		if r, num, ok := ParseNodeName(explicitName); ok && num >= nextSeq[r] {
+		if r, num, ok := ParseNodeName(explicitName); ok && num >= nextSeq[r] && num < MaxNodeSeq {
 			nextSeq[r] = num + 1
 		}
 		return explicitName, false, nil
@@ -316,10 +430,10 @@ func AllocateNodeName(explicitName, region string, hintNum int, used map[string]
 	if reg == "" {
 		reg = "ND"
 	}
-	if hintNum > 0 {
+	if hintNum > 0 && hintNum <= MaxNodeSeq {
 		candidate := FormatNodeName(reg, hintNum)
 		if !used[candidate] {
-			if hintNum >= nextSeq[reg] {
+			if hintNum >= nextSeq[reg] && hintNum < MaxNodeSeq {
 				nextSeq[reg] = hintNum + 1
 			}
 			return candidate, false, nil
@@ -330,7 +444,7 @@ func AllocateNodeName(explicitName, region string, hintNum int, used map[string]
 	if seq < 1 {
 		seq = 1
 	}
-	for {
+	for seq <= MaxNodeSeq {
 		candidate := FormatNodeName(reg, seq)
 		seq++
 		if !used[candidate] {
@@ -338,6 +452,7 @@ func AllocateNodeName(explicitName, region string, hintNum int, used map[string]
 			return candidate, adjusted, nil
 		}
 	}
+	return "", false, fmt.Errorf("地区 %s 可用节点编号已耗尽（上限 %d）", reg, MaxNodeSeq)
 }
 
 // --- YAML ClusterSpec schema ---
@@ -507,6 +622,8 @@ type DesiredUpstream struct {
 	Name     string       `json:"name"`
 	PeerID   string       `json:"peer_id"`
 	PeerName string       `json:"peer_name"`
+	PeerRole string       `json:"peer_role,omitempty"`
+	PeerTags []string     `json:"peer_tags,omitempty"`
 	PeerGen  uint64       `json:"peer_gen"`
 	Protocol string       `json:"protocol"`
 	Endpoint ExitEndpoint `json:"endpoint"`
@@ -536,16 +653,110 @@ type NodeSpec struct {
 	ExposeHy2Exit  bool                   `json:"expose_hy2_exit,omitempty"`
 	Upstreams      []DesiredUpstream      `json:"upstreams,omitempty"`
 	SubMemberships []string               `json:"sub_memberships,omitempty"`
+	Signature      string                 `json:"signature,omitempty"`
+	SigningCertPEM string                 `json:"signing_cert_pem,omitempty"`
 }
 
 // ComputeHash calculates a deterministic SHA-256 hash of the functional parts
-// of NodeSpec, excluding DesiredGen and DesiredHash.
+// of NodeSpec, excluding DesiredGen, DesiredHash, and signature envelope fields.
 func (s NodeSpec) ComputeHash() string {
 	clone := s
 	clone.DesiredGen = 0
 	clone.DesiredHash = ""
+	clone.Signature = ""
+	clone.SigningCertPEM = ""
 	raw, _ := json.Marshal(clone)
 	return fmt.Sprintf("%x", sha256.Sum256(raw))
+}
+
+// Redacted returns a deep copy of NodeSpec with ControlUUID, exit UUIDs,
+// and Hy2 passwords replaced by "[REDACTED]" for safe CLI/JSON display.
+func (s NodeSpec) Redacted() NodeSpec {
+	out := s
+	if len(s.ControlPlanes) > 0 {
+		out.ControlPlanes = make([]ControlPlaneEndpoint, len(s.ControlPlanes))
+		for i, cp := range s.ControlPlanes {
+			if cp.ControlUUID != "" {
+				cp.ControlUUID = "[REDACTED]"
+			}
+			if cp.PublicKey != "" {
+				cp.PublicKey = "[REDACTED]"
+			}
+			if cp.ShortID != "" {
+				cp.ShortID = "[REDACTED]"
+			}
+			out.ControlPlanes[i] = cp
+		}
+	}
+	if len(s.Upstreams) > 0 {
+		out.Upstreams = make([]DesiredUpstream, len(s.Upstreams))
+		for i, u := range s.Upstreams {
+			if u.Endpoint.UUID != "" {
+				u.Endpoint.UUID = "[REDACTED]"
+			}
+			if u.Endpoint.PublicKey != "" {
+				u.Endpoint.PublicKey = "[REDACTED]"
+			}
+			if u.Endpoint.ShortID != "" {
+				u.Endpoint.ShortID = "[REDACTED]"
+			}
+			if u.Endpoint.Auth != "" {
+				u.Endpoint.Auth = "[REDACTED]"
+			}
+			u.PeerTags = slices.Clone(u.PeerTags)
+			out.Upstreams[i] = u
+		}
+	}
+	out.SubMemberships = slices.Clone(s.SubMemberships)
+	out.Signature = ""
+	out.SigningCertPEM = ""
+	return out
+}
+
+// Redacted returns a copy of CompiledCluster with all node spec credentials redacted.
+func (c CompiledCluster) Redacted() CompiledCluster {
+	out := c
+	if len(c.NodeSpecs) > 0 {
+		out.NodeSpecs = make(map[string]NodeSpec, len(c.NodeSpecs))
+		for id, ns := range c.NodeSpecs {
+			out.NodeSpecs[id] = ns.Redacted()
+		}
+	}
+	out.SubOrder = slices.Clone(c.SubOrder)
+	out.Warnings = slices.Clone(c.Warnings)
+	return out
+}
+
+// RootTrust stores immutable cluster trust anchor metadata in a root-only file
+// (mesh/root_trust.json, 0600 root:root) outside _xrayctl-mesh's write boundary.
+type RootTrust struct {
+	ClusterID      string    `json:"cluster_id"`
+	NodeID         string    `json:"node_id"`
+	NodeName       string    `json:"node_name"`
+	IsControlPlane bool      `json:"is_control_plane"`
+	CACertPEM      string    `json:"ca_cert_pem"`
+	SavedAt        time.Time `json:"saved_at"`
+}
+
+func LoadRootTrust(meshDir string) (RootTrust, error) {
+	path := filepath.Join(meshDir, "root_trust.json")
+	data, err := ReadPrivateFileSafe(path, MaxMeshStateFileSize)
+	if err != nil {
+		return RootTrust{}, err
+	}
+	var trust RootTrust
+	if err := json.Unmarshal(data, &trust); err != nil {
+		return RootTrust{}, fmt.Errorf("解析 root_trust.json 失败，%w", err)
+	}
+	return trust, nil
+}
+
+func SaveRootTrust(meshDir string, trust RootTrust) error {
+	if trust.SavedAt.IsZero() {
+		trust.SavedAt = time.Now().UTC()
+	}
+	path := filepath.Join(meshDir, "root_trust.json")
+	return WriteFileAtomic(path, MarshalPrettyJSON(trust), 0600)
 }
 
 // SemanticRouteKey uniquely identifies a logical route for Layer 1 deduplication
@@ -767,7 +978,7 @@ func WriteFileAtomic(path string, data []byte, mode os.FileMode) error {
 		_ = f.Close()
 		return err
 	}
-	if _, err := f.Write(data); err == nil {
+	if _, err = f.Write(data); err == nil {
 		err = f.Sync()
 	}
 	if cerr := f.Close(); err == nil {

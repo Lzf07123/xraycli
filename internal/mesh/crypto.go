@@ -18,8 +18,10 @@ import (
 	"net"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const JoinTokenPrefix = "xrayctl-join://"
@@ -83,7 +85,17 @@ func GenerateClusterCA() (ClusterCA, error) {
 }
 
 func randomSerial() (*big.Int, error) {
-	return rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	limit := new(big.Int).Lsh(big.NewInt(1), 128)
+	for range 16 {
+		n, err := rand.Int(rand.Reader, limit)
+		if err != nil {
+			return nil, err
+		}
+		if n.Sign() > 0 {
+			return n, nil
+		}
+	}
+	return nil, errors.New("无法生成有效非零证书序列号")
 }
 
 // NodeIDFromPublicKey derives the immutable 16-char lowercase hex NodeID from
@@ -229,12 +241,14 @@ func IssueServerCertificate(ca ClusterCA) (certPEM, keyPEM string, err error) {
 			Organization: []string{"xrayctl-mesh"},
 			Locality:     []string{ca.ClusterID},
 		},
-		NotBefore:   now.Add(-5 * time.Minute),
-		NotAfter:    now.AddDate(5, 0, 0),
-		KeyUsage:    x509.KeyUsageDigitalSignature,
-		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		DNSNames:    []string{ControlDomain, "localhost"},
-		IPAddresses: []net.IP{net.ParseIP("127.0.0.1")},
+		NotBefore:             now.Add(-5 * time.Minute),
+		NotAfter:              now.AddDate(5, 0, 0),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  false,
+		DNSNames:              []string{ControlDomain, "localhost"},
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, pub, caKey)
 	if err != nil {
@@ -275,10 +289,12 @@ func IssueNodeCertificate(ca ClusterCA, pub ed25519.PublicKey, nodeID, nodeName,
 			OrganizationalUnit: []string{"role:" + role, "name:" + nodeName},
 			Locality:           []string{ca.ClusterID},
 		},
-		NotBefore:   now.Add(-5 * time.Minute),
-		NotAfter:    notAfter,
-		KeyUsage:    x509.KeyUsageDigitalSignature,
-		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		NotBefore:             now.Add(-5 * time.Minute),
+		NotAfter:              notAfter,
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  false,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, pub, caKey)
 	if err != nil {
@@ -321,6 +337,12 @@ func NeedsCertRenewal(certPEM string, now time.Time) (bool, time.Time, error) {
 // so bootstrap clients can cryptographically verify the CA SPKI hash while
 // regular endpoints enforce mTLS via VerifyClientCertIfGiven.
 func ServerTLSConfig(serverCertPEM, serverKeyPEM, caCertPEM string) (*tls.Config, error) {
+	return ServerTLSConfigWithRevocation(serverCertPEM, serverKeyPEM, caCertPEM, "")
+}
+
+// ServerTLSConfigWithRevocation additionally enforces certificate revocation
+// (fail-closed) during the TLS handshake whenever a client presents a mTLS cert.
+func ServerTLSConfigWithRevocation(serverCertPEM, serverKeyPEM, caCertPEM, revokedPath string) (*tls.Config, error) {
 	chainPEM := strings.TrimSpace(serverCertPEM) + "\n" + strings.TrimSpace(caCertPEM) + "\n"
 	pair, err := tls.X509KeyPair([]byte(chainPEM), []byte(serverKeyPEM))
 	if err != nil {
@@ -330,12 +352,104 @@ func ServerTLSConfig(serverCertPEM, serverKeyPEM, caCertPEM string) (*tls.Config
 	if !pool.AppendCertsFromPEM([]byte(caCertPEM)) {
 		return nil, errors.New("加载集群 CA 证书失败")
 	}
-	return &tls.Config{
+	cfg := &tls.Config{
 		MinVersion:   tls.VersionTLS13,
 		Certificates: []tls.Certificate{pair},
 		ClientAuth:   tls.VerifyClientCertIfGiven,
 		ClientCAs:    pool,
-	}, nil
+	}
+	if revokedPath != "" {
+		cfg.VerifyConnection = func(cs tls.ConnectionState) error {
+			if len(cs.VerifiedChains) == 0 || len(cs.VerifiedChains[0]) == 0 {
+				return nil
+			}
+			leaf := cs.VerifiedChains[0][0]
+			if leaf.IsCA {
+				return errors.New("拒绝 CA 证书作为客户端凭据")
+			}
+			id, _, _, _, err := ExtractCertIdentity(leaf)
+			if err != nil {
+				return err
+			}
+			revoked, err := LoadRevokedStore(revokedPath)
+			if err != nil {
+				return errors.New("无法读取节点吊销列表，拒绝 TLS 连接")
+			}
+			if revoked.IsRevoked(id) {
+				return errors.New("节点证书已被吊销")
+			}
+			return nil
+		}
+	}
+	return cfg, nil
+}
+
+func nodeSpecSigningPayload(spec NodeSpec) []byte {
+	hash := spec.ComputeHash()
+	return []byte(fmt.Sprintf("xrayctl-mesh-spec-v1|%s|%s|%d|%s", spec.ClusterID, spec.NodeID, spec.DesiredGen, hash))
+}
+
+// SignNodeSpec signs a compiled NodeSpec with the control plane's CA-signed Ed25519 key.
+func SignNodeSpec(spec *NodeSpec, serverCertPEM, serverKeyPEM string) error {
+	if spec == nil || strings.TrimSpace(serverCertPEM) == "" || strings.TrimSpace(serverKeyPEM) == "" {
+		return nil
+	}
+	priv, err := ParsePrivateKeyPEM(serverKeyPEM)
+	if err != nil {
+		return err
+	}
+	sig := ed25519.Sign(priv, nodeSpecSigningPayload(*spec))
+	spec.Signature = base64.RawURLEncoding.EncodeToString(sig)
+	spec.SigningCertPEM = strings.TrimSpace(serverCertPEM)
+	return nil
+}
+
+// VerifyNodeSpecSignature verifies that spec was signed by a valid control-plane
+// server certificate chained to caCertPEM.
+func VerifyNodeSpecSignature(spec NodeSpec, caCertPEM string, now time.Time) error {
+	if strings.TrimSpace(spec.Signature) == "" || strings.TrimSpace(spec.SigningCertPEM) == "" {
+		return errors.New("NodeSpec 缺少控制面签名")
+	}
+	if strings.TrimSpace(caCertPEM) == "" {
+		return errors.New("缺少根信任 CA 证书")
+	}
+	srvCert, err := ParseCertPEM(spec.SigningCertPEM)
+	if err != nil {
+		return fmt.Errorf("解析 NodeSpec 签名证书失败，%w", err)
+	}
+	if srvCert.IsCA {
+		return errors.New("NodeSpec 签名证书不能为 CA")
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM([]byte(caCertPEM)) {
+		return errors.New("加载集群根 CA 失败")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if _, err := srvCert.Verify(x509.VerifyOptions{
+		DNSName:     ControlDomain,
+		Roots:       roots,
+		CurrentTime: now,
+		KeyUsages:   []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}); err != nil {
+		return fmt.Errorf("NodeSpec 签名证书未通过 CA 验证，%w", err)
+	}
+	if spec.ClusterID != "" && len(srvCert.Subject.Locality) > 0 && srvCert.Subject.Locality[0] != spec.ClusterID {
+		return errors.New("NodeSpec 签名证书集群 ID 不匹配")
+	}
+	pub, ok := srvCert.PublicKey.(ed25519.PublicKey)
+	if !ok {
+		return errors.New("NodeSpec 签名证书公钥类型非 Ed25519")
+	}
+	sigBytes, err := base64.RawURLEncoding.DecodeString(spec.Signature)
+	if err != nil {
+		return errors.New("NodeSpec 签名编码无效")
+	}
+	if !ed25519.Verify(pub, nodeSpecSigningPayload(spec), sigBytes) {
+		return errors.New("NodeSpec 控制面签名校验失败")
+	}
+	return nil
 }
 
 // BootstrapClientTLSConfig constructs a TLS 1.3 client config that verifies
@@ -437,8 +551,20 @@ func (p JoinPayload) Validate() error {
 	if err != nil || host == "" || portStr == "" {
 		return errors.New("加入口令中的控制机地址无效")
 	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return errors.New("加入口令中的控制机端口无效")
+	}
+	if strings.IndexFunc(host, func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) }) >= 0 {
+		return errors.New("加入口令中的控制机地址包含非法字符")
+	}
 	if p.SNI == "" || p.PublicKey == "" || p.ShortID == "" || p.ControlUUID == "" {
 		return errors.New("加入口令缺少 REALITY 控制隧道参数")
+	}
+	for _, field := range []string{p.SNI, p.PublicKey, p.ShortID, p.ControlUUID} {
+		if strings.IndexFunc(field, func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) }) >= 0 {
+			return errors.New("加入口令包含非法空白或控制字符")
+		}
 	}
 	rawHash := strings.TrimPrefix(strings.ToLower(p.CACertHash), "sha256:")
 	if len(rawHash) != 64 {
@@ -490,19 +616,36 @@ func DecodeJoinToken(raw string) (JoinPayload, error) {
 	return p, nil
 }
 
+func shellQuoteSafe(s string) string {
+	safe := s != ""
+	for _, r := range s {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_') {
+			safe = false
+			break
+		}
+	}
+	if safe {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
 // FormatJoinCommand produces the copy-paste heredoc command that passes the
 // token via stdin so it never appears in ps/process arguments.
 // Hosts running join are expected to have root privileges (no sudo prefix).
 func FormatJoinCommand(joinURI, role, nodeName string) string {
+	cleanURI := strings.Join(strings.Fields(StripControlChars(joinURI)), "")
 	var args []string
 	args = append(args, "xrayctl mesh join --token-stdin")
-	if role != "" {
-		args = append(args, "--role "+role)
+	role = strings.ToLower(strings.TrimSpace(role))
+	if role != "" && (role == RoleAuto || ValidMemberRole(role)) {
+		args = append(args, "--role "+shellQuoteSafe(role))
 	}
-	if nodeName != "" {
-		args = append(args, "--name "+nodeName)
+	nodeName = strings.ToUpper(strings.TrimSpace(nodeName))
+	if nodeName != "" && NodeNamePattern.MatchString(nodeName) {
+		args = append(args, "--name "+shellQuoteSafe(nodeName))
 	}
-	return fmt.Sprintf("%s <<'EOF'\n%s\nEOF\n", strings.Join(args, " "), joinURI)
+	return fmt.Sprintf("%s <<'EOF'\n%s\nEOF\n", strings.Join(args, " "), cleanURI)
 }
 
 // --- Bootstrap Token Store (root-only tokens.json) ---
@@ -562,7 +705,7 @@ type TokenStore struct {
 }
 
 func LoadTokenStore(path string) (TokenStore, error) {
-	data, err := os.ReadFile(path)
+	data, err := ReadPrivateFileSafe(path, MaxMeshStateFileSize)
 	if os.IsNotExist(err) {
 		return TokenStore{}, nil
 	}
@@ -580,15 +723,41 @@ func SaveTokenStore(path string, store TokenStore) error {
 	return WriteFileAtomic(path, MarshalPrettyJSON(store), 0600)
 }
 
+// UpdateTokenStore executes fn under an exclusive cross-process file lock on tokens.json.lock.
+func UpdateTokenStore(path string, fn func(*TokenStore) error) error {
+	unlock, err := LockFile(path+".lock", 0600)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	store, err := LoadTokenStore(path)
+	if err != nil {
+		return err
+	}
+	if err := fn(&store); err != nil {
+		return err
+	}
+	return SaveTokenStore(path, store)
+}
+
 func randomTokenString(n int) (string, error) {
 	const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
-	buf := make([]byte, n)
-	raw := make([]byte, n)
-	if _, err := rand.Read(raw); err != nil {
-		return "", err
-	}
-	for i := range buf {
-		buf[i] = alphabet[int(raw[i])%len(alphabet)]
+	const maxUnbiased = 252 // 7 * 36 <= 256, rejection sampling avoids modulo bias
+	buf := make([]byte, 0, n)
+	var chunk [32]byte
+	for len(buf) < n {
+		if _, err := rand.Read(chunk[:]); err != nil {
+			return "", err
+		}
+		for _, b := range chunk {
+			if int(b) >= maxUnbiased {
+				continue
+			}
+			buf = append(buf, alphabet[int(b)%len(alphabet)])
+			if len(buf) == n {
+				break
+			}
+		}
 	}
 	return string(buf), nil
 }
@@ -639,9 +808,33 @@ func (s *TokenStore) CreateToken(allowedRoles []string, nodeName string, ttl tim
 			return "", TokenRecord{}, errors.New("预指定 --name 时令牌使用次数必须为 1")
 		}
 	}
-	id, err := randomTokenString(6)
-	if err != nil {
-		return "", TokenRecord{}, err
+	pruneBefore := now.UTC().Add(-24 * time.Hour)
+	s.Tokens = slices.DeleteFunc(s.Tokens, func(t TokenRecord) bool {
+		st := t.Status(now)
+		return (st == "expired" && t.ExpiresAt.Before(pruneBefore)) ||
+			(st == "exhausted" && t.CreatedAt.Before(pruneBefore))
+	})
+
+	var id string
+	for range 16 {
+		cand, err := randomTokenString(6)
+		if err != nil {
+			return "", TokenRecord{}, err
+		}
+		dup := false
+		for _, existing := range s.Tokens {
+			if existing.ID == cand {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			id = cand
+			break
+		}
+	}
+	if id == "" {
+		return "", TokenRecord{}, errors.New("无法分配唯一令牌 ID")
 	}
 	secret, err := randomTokenString(20)
 	if err != nil {
@@ -677,6 +870,7 @@ func (s *TokenStore) ValidateAndConsume(plainToken, requestedRole string, now ti
 	if err != nil {
 		return TokenRecord{}, err
 	}
+	const genericTokenErr = "Bootstrap Token 无效或已失效"
 	gotHash := hashTokenSecret(secret)
 	for i := range s.Tokens {
 		rec := &s.Tokens[i]
@@ -684,15 +878,10 @@ func (s *TokenStore) ValidateAndConsume(plainToken, requestedRole string, now ti
 			continue
 		}
 		if subtle.ConstantTimeCompare([]byte(rec.SecretHash), []byte(gotHash)) != 1 {
-			return TokenRecord{}, errors.New("Bootstrap Token 校验失败")
+			return TokenRecord{}, errors.New(genericTokenErr)
 		}
-		switch rec.Status(now) {
-		case "revoked":
-			return TokenRecord{}, errors.New("Bootstrap Token 已被吊销")
-		case "expired":
-			return TokenRecord{}, errors.New("Bootstrap Token 已过期")
-		case "exhausted":
-			return TokenRecord{}, errors.New("Bootstrap Token 使用次数已耗尽")
+		if rec.Status(now) != "active" {
+			return TokenRecord{}, errors.New(genericTokenErr)
 		}
 		req := strings.ToLower(strings.TrimSpace(requestedRole))
 		if req != "" && req != RoleAuto {
@@ -707,7 +896,7 @@ func (s *TokenStore) ValidateAndConsume(plainToken, requestedRole string, now ti
 		rec.UsedCount++
 		return *rec, nil
 	}
-	return TokenRecord{}, errors.New("Bootstrap Token 不存在或已失效")
+	return TokenRecord{}, errors.New(genericTokenErr)
 }
 
 // RevokeToken marks a token revoked by ID.
@@ -735,7 +924,7 @@ type RevokedStore struct {
 }
 
 func LoadRevokedStore(path string) (RevokedStore, error) {
-	data, err := os.ReadFile(path)
+	data, err := ReadFileSafe(path, MaxMeshStateFileSize)
 	if os.IsNotExist(err) {
 		return RevokedStore{}, nil
 	}
@@ -751,6 +940,23 @@ func LoadRevokedStore(path string) (RevokedStore, error) {
 
 func SaveRevokedStore(path string, store RevokedStore) error {
 	return WriteFileAtomic(path, MarshalPrettyJSON(store), 0640)
+}
+
+// UpdateRevokedStore executes fn under an exclusive cross-process file lock on revoked.json.lock.
+func UpdateRevokedStore(path string, fn func(*RevokedStore) error) error {
+	unlock, err := LockFile(path+".lock", 0600)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	store, err := LoadRevokedStore(path)
+	if err != nil {
+		return err
+	}
+	if err := fn(&store); err != nil {
+		return err
+	}
+	return SaveRevokedStore(path, store)
 }
 
 func (s RevokedStore) IsRevoked(nodeID string) bool {

@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"xrayctl/internal/core"
 	"xrayctl/internal/mesh"
 )
 
@@ -46,8 +47,16 @@ StandardError=journal
 UMask=0077
 NoNewPrivileges=yes
 PrivateTmp=yes
+PrivateDevices=yes
 ProtectSystem=strict
 ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 ReadWritePaths=/var/lib/xrayctl/mesh/agent /var/lib/xrayctl/mesh/events.jsonl
 Restart=on-failure
 RestartSec=5
@@ -65,7 +74,7 @@ ListenStream=/run/xrayctl-mesh/issuer.sock
 SocketMode=0660
 SocketUser=root
 SocketGroup=` + meshUserName + `
-DirectoryMode=0755
+DirectoryMode=0750
 
 [Install]
 WantedBy=sockets.target
@@ -83,8 +92,17 @@ StandardError=journal
 UMask=0077
 NoNewPrivileges=yes
 PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
 ProtectSystem=strict
 ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
 ReadWritePaths=/var/lib/xrayctl/mesh /run/xrayctl-mesh
 TimeoutStopSec=10
 `
@@ -98,6 +116,12 @@ Type=oneshot
 ExecStart=` + xrayctlBinPath + ` upstream sync --apply --internal
 StandardOutput=journal
 StandardError=journal
+UMask=0077
+PrivateTmp=yes
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
 TimeoutStartSec=300
 `
 
@@ -240,14 +264,6 @@ func (m meshSystemd) installUnits(isControlPlane bool) error {
 	return nil
 }
 
-func (m meshSystemd) restartAgent() error {
-	if m.ctl == nil {
-		return nil
-	}
-	_, err := m.ctl("restart", meshAgentUnit)
-	return err
-}
-
 func (m meshSystemd) stopAgent() error {
 	if m.ctl == nil {
 		return nil
@@ -270,9 +286,13 @@ func (m meshSystemd) removeUnits() ([]string, error) {
 	reloaded := false
 	for _, name := range allMeshUnits {
 		p := m.unitPath(name)
-		_, statErr := os.Lstat(p)
+		info, statErr := os.Lstat(p)
 		st := m.inspectUnit(name)
 		if os.IsNotExist(statErr) && !st.Loaded && !st.Active {
+			continue
+		}
+		if statErr == nil && (info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular()) {
+			errs = errors.Join(errs, fmt.Errorf("拒绝删除非普通单元文件 %s", p))
 			continue
 		}
 		if m.ctl != nil && st.Loaded {
@@ -334,64 +354,42 @@ func fixMeshOwnership(meshDir string) error {
 	}
 
 	// Allow _xrayctl-mesh traverse-only (--x) on /var/lib/xrayctl (0710).
+	// All chown/chmod operations use openat(O_NOFOLLOW) + fchown/fchmod to
+	// prevent symlink or hardlink privilege escalation by _xrayctl-mesh.
 	stateDir := filepath.Dir(meshDir)
-	if info, err := os.Lstat(stateDir); err == nil && info.IsDir() {
-		_ = os.Chown(stateDir, 0, gid)
-		_ = os.Chmod(stateDir, 0710)
-	}
-
-	_ = os.Chown(meshDir, 0, gid)
-	_ = os.Chmod(meshDir, 0750)
+	_ = safeChownChmodDir(stateDir, 0, gid, 0710)
+	_ = safeChownChmodDir(meshDir, 0, gid, 0750)
 
 	// Shared group-readable metadata.
 	for _, name := range []string{"cluster.yaml", "revoked.json"} {
-		p := filepath.Join(meshDir, name)
-		if info, err := os.Lstat(p); err == nil && info.Mode().IsRegular() {
-			_ = os.Chown(p, 0, gid)
-			_ = os.Chmod(p, 0640)
-		}
+		_ = safeChownChmodRegular(filepath.Join(meshDir, name), 0, gid, 0640)
 	}
 
 	// Ring event log writable by both root and _xrayctl-mesh (in-place under ProtectSystem=strict).
 	evPath := filepath.Join(meshDir, "events.jsonl")
-	if _, err := os.Lstat(evPath); os.IsNotExist(err) {
-		_ = os.WriteFile(evPath, nil, 0660)
-	}
-	_ = os.Chown(evPath, 0, gid)
-	_ = os.Chmod(evPath, 0660)
+	_ = safeCreateRegularIfMissing(evPath, 0660)
+	_ = safeChownChmodRegular(evPath, 0, gid, 0660)
 
 	// Strictly root-only secret files & directories.
-	for _, name := range []string{"ca.key.json", "tokens.json", "substore.secret.yaml", "local_policy.json", "tombstones.json", "sync_meta.json"} {
-		p := filepath.Join(meshDir, name)
-		if info, err := os.Lstat(p); err == nil && info.Mode().IsRegular() {
-			_ = os.Chown(p, 0, 0)
-			_ = os.Chmod(p, 0600)
-		}
+	for _, name := range []string{
+		"ca.key.json", "tokens.json", "tokens.json.lock", "revoked.json.lock",
+		"substore.secret.yaml", "local_policy.json", "tombstones.json", "sync_meta.json", "root_trust.json",
+	} {
+		_ = safeChownChmodRegular(filepath.Join(meshDir, name), 0, 0, 0600)
 	}
 	subDir := filepath.Join(meshDir, "subscriptions")
-	if info, err := os.Lstat(subDir); err == nil && info.IsDir() {
-		_ = os.Chown(subDir, 0, 0)
-		_ = os.Chmod(subDir, 0700)
-	}
+	_ = safeChownChmodDir(subDir, 0, 0, 0700)
 
-	// Agent-owned directory and all files inside it.
+	// Agent-owned directory and STRICT ALLOWLIST of expected files inside it
+	// (never iterate arbitrary filenames in an unprivileged-writable directory as root).
 	agentDir := filepath.Join(meshDir, "agent")
 	if err := os.MkdirAll(agentDir, 0700); err == nil {
-		_ = os.Chown(agentDir, uid, gid)
-		_ = os.Chmod(agentDir, 0700)
-		if entries, err := os.ReadDir(agentDir); err == nil {
-			for _, e := range entries {
-				if e.IsDir() {
-					continue
-				}
-				p := filepath.Join(agentDir, e.Name())
-				mode := os.FileMode(0640)
-				if e.Name() == "identity.json" {
-					mode = 0600
-				}
-				_ = os.Chown(p, uid, gid)
-				_ = os.Chmod(p, mode)
-			}
+		_ = safeChownChmodDir(agentDir, uid, gid, 0700)
+		for _, name := range []string{
+			"identity.json", "spec.json", "status.json",
+			"cluster_state.json", "cluster_state.json.lock", "sync.trigger",
+		} {
+			_ = safeChownChmodRegular(filepath.Join(agentDir, name), uid, gid, 0600)
 		}
 	}
 	return nil
@@ -403,11 +401,7 @@ func restoreStandaloneStateDirMode(statePath string) {
 	if runtime.GOOS != "linux" || os.Geteuid() != 0 {
 		return
 	}
-	dir := filepath.Dir(statePath)
-	if info, err := os.Lstat(dir); err == nil && info.IsDir() {
-		_ = os.Chown(dir, 0, 0)
-		_ = os.Chmod(dir, 0700)
-	}
+	_ = safeChownChmodDir(filepath.Dir(statePath), 0, 0, 0700)
 }
 
 func verifyControlPlaneListening(port int, timeout time.Duration) error {
@@ -491,6 +485,15 @@ func startRealityTunnel(ctx context.Context, exe string, ep mesh.ControlPlaneEnd
 	if exe == "" {
 		exe = corePath
 	}
+	if asset, ok := core.ForArch(runtime.GOARCH); ok {
+		info, err := core.VerifyExecutable(exe, asset.ExeHash)
+		if err != nil {
+			return nil, fmt.Errorf("拒绝启动未通过摘要校验的核心 %s，%w", exe, err)
+		}
+		if info.Mode().Perm()&0111 == 0 {
+			return nil, fmt.Errorf("核心文件缺少可执行权限 %s", exe)
+		}
+	}
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
@@ -524,7 +527,7 @@ func startRealityTunnel(ctx context.Context, exe string, ep mesh.ControlPlaneEnd
 	cmd := exec.CommandContext(tctx, exe, "run", "-format", "json", "-c", "stdin:")
 	cmd.Dir = filepath.Dir(exe)
 	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
-	cmd.SysProcAttr = clientProcess
+	cmd.SysProcAttr = unprivilegedClientProcess(exe, true)
 	cmd.Stdin = bytes.NewReader(asJSON(cfg))
 	stderrBuf := &limitedBuffer{max: 4 << 10}
 	cmd.Stderr = stderrBuf
@@ -550,7 +553,11 @@ func startRealityTunnel(ctx context.Context, exe string, ep mesh.ControlPlaneEnd
 			return nil, errors.New("Control-over-REALITY 本地隧道提前退出")
 		default:
 		}
-		if c, err := net.DialTimeout("tcp4", addr, 100*time.Millisecond); err == nil {
+		if runtime.GOOS == "linux" {
+			if ownsSocket(cmd.Process.Pid, localPort) {
+				return &realityTunnel{addr: addr, cancel: cancel, done: done}, nil
+			}
+		} else if c, err := net.DialTimeout("tcp4", addr, 100*time.Millisecond); err == nil {
 			_ = c.Close()
 			return &realityTunnel{addr: addr, cancel: cancel, done: done}, nil
 		}

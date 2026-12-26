@@ -369,6 +369,33 @@ func filterDesiredUpstreams(snap LocalNodeSnapshot, spec NodeSpec, policy LocalP
 		if policy.ExcludeSelfRegion != nil && *policy.ExcludeSelfRegion && snap.Region != "" && snap.Region == peerRegion {
 			continue
 		}
+		if len(policy.MatchRoles) > 0 && (du.PeerRole == "" || !slices.Contains(policy.MatchRoles, du.PeerRole)) {
+			continue
+		}
+		if len(policy.MatchTags) > 0 {
+			matched := false
+			for _, t := range policy.MatchTags {
+				if slices.Contains(du.PeerTags, t) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
+		if len(policy.ExcludeTags) > 0 {
+			excluded := false
+			for _, t := range policy.ExcludeTags {
+				if slices.Contains(du.PeerTags, t) {
+					excluded = true
+					break
+				}
+			}
+			if excluded {
+				continue
+			}
+		}
 		out = append(out, du)
 	}
 	return out
@@ -390,7 +417,7 @@ func sameUpstreamEndpoint(prev LocalUpstreamSnapshot, du DesiredUpstream, finalN
 // --- TombstoneStore persistence ---
 
 func LoadTombstoneStore(path string) (TombstoneStore, error) {
-	data, err := os.ReadFile(path)
+	data, err := ReadFileSafe(path, MaxMeshStateFileSize)
 	if os.IsNotExist(err) {
 		return TombstoneStore{}, nil
 	}
@@ -438,7 +465,7 @@ func (s *TombstoneStore) Take(peerID, protocol string, now time.Time) (Tombstone
 // --- LocalPolicy persistence ---
 
 func LoadLocalPolicy(path string) (LocalPolicy, error) {
-	data, err := os.ReadFile(path)
+	data, err := ReadFileSafe(path, MaxMeshStateFileSize)
 	if os.IsNotExist(err) {
 		return LocalPolicy{}, nil
 	}

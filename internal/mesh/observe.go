@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/url"
 	"os"
 	"regexp"
 	"slices"
@@ -19,21 +21,40 @@ var (
 	secretPEMPattern   = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]+-----.*?-----END [A-Z0-9 ]+-----`)
 )
 
-// SanitizeMessage removes any credential-bearing URIs, PEM blocks, join tokens,
-// UUIDs, and explicitly provided secrets from diagnostic messages and events.
+// SanitizeMessage removes any credential-bearing URIs, HTTP(S) secret paths,
+// PEM blocks, join tokens, UUIDs, control/ANSI sequences, and explicitly
+// provided secrets from diagnostic messages and events.
 func SanitizeMessage(msg string, extraSecrets ...string) string {
-	out := msg
+	out := StripControlChars(msg)
 	for _, s := range extraSecrets {
 		if len(s) >= 6 {
 			out = strings.ReplaceAll(out, s, "[REDACTED]")
+			// Also redact normalized base URL if caller passed a full endpoint URL.
+			if strings.HasPrefix(strings.ToLower(s), "http://") || strings.HasPrefix(strings.ToLower(s), "https://") {
+				if norm := normalizeSubStoreBaseURL(s); len(norm) >= 6 && norm != s {
+					out = strings.ReplaceAll(out, norm, "[REDACTED]")
+				}
+			}
 		}
 	}
 	out = secretPEMPattern.ReplaceAllString(out, "[REDACTED_PEM]")
 	out = secretTokenPattern.ReplaceAllString(out, "[REDACTED_JOIN_TOKEN]")
 	out = secretURIPattern.ReplaceAllStringFunc(out, func(match string) string {
-		// Keep scheme and host-only summary if it has userinfo or secret path.
+		scheme, _, _ := strings.Cut(match, "://")
+		lowerScheme := strings.ToLower(scheme)
+		if lowerScheme == "http" || lowerScheme == "https" {
+			if u, err := url.Parse(match); err == nil && u.Host != "" {
+				if u.User != nil {
+					return lowerScheme + "://[REDACTED]@" + u.Host + "/[REDACTED]"
+				}
+				if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+					return lowerScheme + "://" + u.Host + "/[REDACTED]"
+				}
+				return lowerScheme + "://" + u.Host
+			}
+			return lowerScheme + "://[REDACTED]"
+		}
 		if strings.Contains(match, "@") || strings.Contains(match, "pbk=") || strings.Contains(match, "auth=") {
-			scheme, _, _ := strings.Cut(match, "://")
 			return scheme + "://[REDACTED]"
 		}
 		return match
@@ -70,14 +91,49 @@ func (l *EventLog) Append(ev Event, extraSecrets ...string) error {
 		ev.Level = "info"
 	}
 	ev.Message = SanitizeMessage(ev.Message, extraSecrets...)
-	events, err := l.readLocked()
-	if err != nil {
-		events = nil
+	ev.Reason = StripControlChars(ev.Reason)
+
+	if info, statErr := os.Lstat(l.path); statErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return fmt.Errorf("事件日志路径 %s 必须为普通文件", l.path)
+		}
+		// Lock and update existing events.jsonl in place under flock(LOCK_EX)
+		// so root, xrayctl-sync, and _xrayctl-mesh synchronize without replacing
+		// the inode (preserving ProtectSystem=strict ReadWritePaths bind mounts).
+		f, openErr := OpenRegularNoFollow(l.path, os.O_RDWR, 0660)
+		if openErr != nil {
+			return openErr
+		}
+		defer f.Close()
+		unlockFD, lockErr := FlockFD(f)
+		if lockErr != nil {
+			return lockErr
+		}
+		defer unlockFD()
+
+		events, _ := readEventsFromReader(f)
+		events = append(events, ev)
+		if len(events) > l.max {
+			events = events[len(events)-l.max:]
+		}
+		data := encodeEventsJSONL(events)
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		if err := f.Truncate(0); err != nil {
+			return err
+		}
+		if _, err := f.Write(data); err != nil {
+			return err
+		}
+		return f.Sync()
 	}
-	events = append(events, ev)
-	if len(events) > l.max {
-		events = events[len(events)-l.max:]
-	}
+
+	data := encodeEventsJSONL([]Event{ev})
+	return WriteFileAtomic(l.path, data, 0660)
+}
+
+func encodeEventsJSONL(events []Event) []byte {
 	var b strings.Builder
 	for _, item := range events {
 		line, err := json.Marshal(item)
@@ -87,28 +143,7 @@ func (l *EventLog) Append(ev Event, extraSecrets ...string) error {
 		b.Write(line)
 		b.WriteByte('\n')
 	}
-	data := []byte(b.String())
-	if info, statErr := os.Lstat(l.path); statErr == nil {
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			return fmt.Errorf("事件日志路径 %s 必须为普通文件", l.path)
-		}
-		// Update existing events.jsonl in place so root writes never replace
-		// the inode (preserving group ownership and systemd ProtectSystem=strict
-		// ReadWritePaths bind mounts).
-		f, openErr := os.OpenFile(l.path, os.O_WRONLY|os.O_TRUNC, 0660)
-		if openErr != nil {
-			return openErr
-		}
-		_, wErr := f.Write(data)
-		if wErr == nil {
-			wErr = f.Sync()
-		}
-		if cErr := f.Close(); wErr == nil {
-			wErr = cErr
-		}
-		return wErr
-	}
-	return WriteFileAtomic(l.path, data, 0660)
+	return []byte(b.String())
 }
 
 func (l *EventLog) Query(filter EventFilter) ([]Event, error) {
@@ -135,7 +170,7 @@ func (l *EventLog) Query(filter EventFilter) ([]Event, error) {
 }
 
 func (l *EventLog) readLocked() ([]Event, error) {
-	f, err := os.Open(l.path)
+	f, err := OpenRegularNoFollow(l.path, os.O_RDONLY, 0)
 	if os.IsNotExist(err) {
 		return nil, nil
 	}
@@ -143,8 +178,16 @@ func (l *EventLog) readLocked() ([]Event, error) {
 		return nil, err
 	}
 	defer f.Close()
+	unlockFD, lockErr := FlockFD(f)
+	if lockErr == nil {
+		defer unlockFD()
+	}
+	return readEventsFromReader(f)
+}
+
+func readEventsFromReader(r io.Reader) ([]Event, error) {
 	var events []Event
-	scanner := bufio.NewScanner(f)
+	scanner := bufio.NewScanner(io.LimitReader(r, MaxMeshStateFileSize))
 	scanner.Buffer(make([]byte, 0, 16*1024), 256*1024)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -458,8 +501,11 @@ func BuildRolloutSummary(compiled CompiledCluster, records []ClusterNodeRecord, 
 	publishedKeys := make(map[SemanticRouteKey]bool)
 	publishedStatic := make(map[string]bool) // entryNodeID|entryProto|staticName
 	for _, rec := range sorted {
-		if rec.LeaseState == LeaseReady || rec.LeaseState == LeaseSuspect {
+		if rec.Role != RoleNone && (rec.LeaseState == LeaseReady || rec.LeaseState == LeaseSuspect) {
 			for _, pr := range rec.Status.PublishedRoutes {
+				if pr.EntryNodeID != rec.NodeID {
+					continue
+				}
 				publishedKeys[pr.SemanticKey()] = true
 				if pr.ExitKind == "static" {
 					publishedStatic[pr.EntryNodeID+"|"+pr.EntryProtocol+"|"+pr.ExitKey] = true

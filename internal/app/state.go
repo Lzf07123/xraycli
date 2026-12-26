@@ -3,7 +3,6 @@ package app
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -11,6 +10,7 @@ import (
 	"strings"
 
 	"xrayctl/internal/core"
+	"xrayctl/internal/mesh"
 	"xrayctl/internal/probe"
 )
 
@@ -74,7 +74,7 @@ func decodeStrictJSON(data string, dst any) error {
 
 func load(path string) (selection, error) {
 	var s selection
-	data, err := readSmall(path)
+	data, err := privateManagedFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return s, nil
 	}
@@ -154,26 +154,19 @@ func writeAtomic(path string, data []byte, mode os.FileMode, replace bool) error
 }
 
 func managedFile(path string) (string, error) {
-	info, err := os.Lstat(path)
+	data, err := mesh.ReadFileSafe(path, maxStateFileSize)
 	if err != nil {
 		return "", err
 	}
-	if !info.Mode().IsRegular() {
-		return "", fmt.Errorf("拒绝操作非普通文件 %s", path)
-	}
-	f, err := os.Open(path)
+	return string(data), nil
+}
+
+func privateManagedFile(path string) (string, error) {
+	data, err := mesh.ReadPrivateFileSafe(path, maxStateFileSize)
 	if err != nil {
 		return "", err
 	}
-	defer f.Close()
-	opened, err := f.Stat()
-	if err != nil {
-		return "", err
-	}
-	if !os.SameFile(info, opened) || !opened.Mode().IsRegular() {
-		return "", fmt.Errorf("受管文件在读取时发生变化 %s", path)
-	}
-	return readSmallFile(f)
+	return string(data), nil
 }
 
 func removeFile(path string) error {

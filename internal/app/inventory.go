@@ -178,7 +178,7 @@ func enrichPeerStatus(statePath string, upstreams publicRoutes) {
 			for i := range upstreams {
 				if upstreams[i].Source == "mesh" && upstreams[i].PeerID != "" {
 					if rec, ok := st.Nodes[upstreams[i].PeerID]; ok {
-						upstreams[i].PeerStatus = string(rec.LeaseState)
+						upstreams[i].PeerStatus = mesh.StripControlChars(string(rec.LeaseState))
 					} else {
 						upstreams[i].PeerStatus = string(mesh.LeaseRemoved)
 					}

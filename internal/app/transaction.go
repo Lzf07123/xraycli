@@ -217,14 +217,7 @@ func (d deployment) verifyUninstallBeforeCommit(dir string, old selection, prior
 func readTransaction(path string) (transaction, error) {
 	var t transaction
 	journal := path + ".pending"
-	info, err := os.Lstat(journal)
-	if err != nil {
-		return t, err
-	}
-	if !info.Mode().IsRegular() {
-		return t, errors.New("恢复记录必须为普通文件")
-	}
-	data, err := readSmall(journal)
+	data, err := privateManagedFile(journal)
 	if err != nil {
 		return t, err
 	}

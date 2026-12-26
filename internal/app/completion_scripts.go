@@ -5,6 +5,9 @@ const bashCompletionScript = `# bash completion for xrayctl
 
 __xrayctl_find_bin() {
     local candidate="$1"
+    if [[ -n "$candidate" ]] && (( EUID == 0 )) && [[ "$candidate" == */* && "$candidate" != /* ]]; then
+        candidate=""
+    fi
     if [[ -n "$candidate" ]] && command -v -- "$candidate" >/dev/null 2>&1; then
         printf '%s' "$candidate"
         return 0
@@ -59,7 +62,23 @@ __xrayctl_escape_bash() {
     for (( i = 0; i < len; i++ )); do
         ch="${s:i:1}"
         case "$ch" in
-            ' '|$'\t'|\\|\'|\"|\&|\||\;|'<'|'>'|'('|')'|'$'|$'\x60'|'*'|'?'|'['|']'|'#'|'~')
+            ' '|$'\t'|\\|\'|\"|\&|\||\;|'<'|'>'|'('|')'|'$'|$'\x60'|'*'|'?'|'['|']'|'#'|'~'|'!'|'{'|'}')
+                quoted+="\\$ch"
+                ;;
+            *)
+                quoted+="$ch"
+                ;;
+        esac
+    done
+}
+
+__xrayctl_escape_bash_dquote() {
+    local s="$1" ch i len=${#1}
+    quoted=""
+    for (( i = 0; i < len; i++ )); do
+        ch="${s:i:1}"
+        case "$ch" in
+            \\|\"|'$'|$'\x60'|'!')
                 quoted+="\\$ch"
                 ;;
             *)
@@ -172,7 +191,12 @@ __start_xrayctl() {
         if [[ -n "$eq_prefix" && "$val" == "$eq_prefix"* ]]; then
             val="${val#"$eq_prefix"}"
         fi
-        if [[ ( "$val" == *[[:space:]\'\"\\\&\|\;\<\>\(\)\$\*?\[\]#~]* || "$val" == *$'\x60'* ) && "$cur" != \"* && "$cur" != \'* ]]; then
+        if [[ "$cur" == \"* ]]; then
+            __xrayctl_escape_bash_dquote "$val"
+            COMPREPLY+=("$quoted")
+        elif [[ "$cur" == \'* ]]; then
+            COMPREPLY+=("${val//\'/\'\\\'\'}")
+        elif [[ "$val" == *[[:space:]\'\"\\\&\|\;\<\>\(\)\$\*?\[\]#~\!\{\}]* || "$val" == *$'\x60'* ]]; then
             __xrayctl_escape_bash "$val"
             COMPREPLY+=("$quoted")
         else
@@ -199,6 +223,9 @@ const zshCompletionScript = `#compdef xrayctl
 
 _xrayctl() {
     local bin="${words[1]}"
+    if (( EUID == 0 )) && [[ "$bin" == */* && "$bin" != /* ]]; then
+        bin=""
+    fi
     if [[ -z "$bin" ]] || ! command -v -- "$bin" >/dev/null 2>&1; then
         if [[ -x /usr/local/bin/xrayctl ]]; then
             bin="/usr/local/bin/xrayctl"
@@ -249,10 +276,12 @@ _xrayctl() {
         if [[ "$line" == *$'\t'* ]]; then
             val="${line%%$'\t'*}"
             desc="${line#*$'\t'}"
-            escaped="${val//:/\\:}"
+            escaped="${val//\\/\\\\}"
+            escaped="${escaped//:/\\:}"
             comps+=("${escaped}:${desc}")
         else
-            escaped="${line//:/\\:}"
+            escaped="${line//\\/\\\\}"
+            escaped="${escaped//:/\\:}"
             comps+=("${escaped}")
         fi
     done
@@ -304,6 +333,9 @@ function __xrayctl_complete
             end
             set bin $tokens[1]
         end
+    end
+    if test (id -u) -eq 0; and string match -q '*/*' -- "$bin"; and not string match -q '/*' -- "$bin"
+        set bin ""
     end
     if test -z "$bin"; or not command -q -- "$bin"
         if test -x /usr/local/bin/xrayctl

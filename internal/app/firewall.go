@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -182,12 +183,76 @@ func (fw firewallCmd) inspectPort(zone string, port int, udp, zoneActive bool) (
 	return s, err
 }
 
-func (fw firewallCmd) inspect(zone string, port int, udp bool) (firewallState, error) {
-	zones, err := fw.activeZones()
-	if err != nil {
-		return firewallState{}, err
+// parseSSHConnectionPort extracts the server-side SSH TCP port from SSH_CONNECTION
+// ("<client_ip> <client_port> <server_ip> <server_port>").
+func parseSSHConnectionPort(envVal string) int {
+	fields := strings.Fields(envVal)
+	if len(fields) != 4 {
+		return 0
 	}
-	return fw.inspectPort(zone, port, udp, slices.Contains(zones, zone))
+	p, err := strconv.Atoi(fields[3])
+	if err != nil || p < 1 || p > 65535 {
+		return 0
+	}
+	return p
+}
+
+// offlineAllowsTCPPort inspects the offline firewalld configuration of the
+// default zone to verify whether a management TCP port (such as the active SSH
+// session port) will remain reachable before starting a stopped firewalld.
+func offlineAllowsTCPPort(offline firewallCmd, port int) (bool, string, error) {
+	if offline == nil || port < 1 || port > 65535 {
+		return false, "", errors.New("无法调用 firewall-offline-cmd")
+	}
+	zoneOut, rc, err := offline("--get-default-zone")
+	if err != nil {
+		return false, "", err
+	}
+	if rc != 0 {
+		return false, "", fmt.Errorf("firewall-offline-cmd --get-default-zone 退出码 %d，%s", rc, zoneOut)
+	}
+	zone := strings.TrimSpace(zoneOut)
+	if !zoneName.MatchString(zone) {
+		return false, "", fmt.Errorf("无法识别默认区域 %q", zone)
+	}
+	if targetOut, trc, terr := offline("--zone="+zone, "--get-target"); terr == nil && trc == 0 && strings.EqualFold(strings.TrimSpace(targetOut), "ACCEPT") {
+		return true, zone, nil
+	}
+	portsOut, rc, err := offline("--zone="+zone, "--list-ports")
+	if err != nil {
+		return false, zone, err
+	}
+	if rc != 0 {
+		return false, zone, fmt.Errorf("firewall-offline-cmd --list-ports 退出码 %d，%s", rc, portsOut)
+	}
+	for _, tok := range strings.Fields(portsOut) {
+		pStr, proto, ok := strings.Cut(tok, "/")
+		if !ok || !strings.EqualFold(proto, "tcp") {
+			continue
+		}
+		if loStr, hiStr, isRange := strings.Cut(pStr, "-"); isRange {
+			lo, e1 := strconv.Atoi(loStr)
+			hi, e2 := strconv.Atoi(hiStr)
+			if e1 == nil && e2 == nil && port >= lo && port <= hi {
+				return true, zone, nil
+			}
+		} else if p, e := strconv.Atoi(pStr); e == nil && p == port {
+			return true, zone, nil
+		}
+	}
+	if port == 22 {
+		svcOut, rc, err := offline("--zone="+zone, "--list-services")
+		if err != nil {
+			return false, zone, err
+		}
+		if rc != 0 {
+			return false, zone, fmt.Errorf("firewall-offline-cmd --list-services 退出码 %d，%s", rc, svcOut)
+		}
+		if slices.Contains(strings.Fields(svcOut), "ssh") {
+			return true, zone, nil
+		}
+	}
+	return false, zone, nil
 }
 
 func (s firewallState) check(zone string) error {

@@ -126,6 +126,13 @@ func runUpstreamPolicyCommand(args []string, statePath string, out io.Writer) er
 		}
 	}
 	if len(opts.matchRoles) > 0 {
+		for i, r := range opts.matchRoles {
+			norm := strings.ToLower(strings.TrimSpace(r))
+			if !mesh.ValidMemberRole(norm) {
+				return fmt.Errorf("无效的角色过滤 %q（支持 entry|exit|relay）", r)
+			}
+			opts.matchRoles[i] = norm
+		}
 		pol.MatchRoles = opts.matchRoles
 	}
 	if len(opts.matchRegions) > 0 {

@@ -26,7 +26,7 @@ func candidates(o options) ([]string, error) {
 		if o.sniDir != "" {
 			return nil, errors.New("--sni-dir 与 --sni-file 互斥")
 		}
-		data, err := readSmall(o.pool)
+		data, err := managedFile(o.pool)
 		if err != nil {
 			return nil, err
 		}

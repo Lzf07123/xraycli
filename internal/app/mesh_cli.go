@@ -278,13 +278,16 @@ func runMeshCommand(args []string, rt meshRuntime) error {
 		return writeAtomic(opts.out, []byte(content), mode, false)
 	}
 
+	if rt.statePath == "" {
+		rt.statePath = defaultState
+	}
 	if !rt.skipPlatform && subAction != "_agent" {
 		if err := checkPlatform(); err != nil {
 			return err
 		}
-	}
-	if rt.statePath == "" {
-		rt.statePath = defaultState
+		if err := preparePath(rt.statePath, true); err != nil {
+			return err
+		}
 	}
 
 	switch subAction {
@@ -361,7 +364,9 @@ func (rt meshRuntime) withControlPlaneDaemonPaused(ctrlPort int, fn func() error
 	if rt.systemd.ctl == nil {
 		return fn()
 	}
-	_ = rt.systemd.stopAgent()
+	if err := rt.systemd.stopAgent(); err != nil {
+		return fmt.Errorf("暂停 %s 失败，为避免并发写回状态已中止操作：%w", meshAgentUnit, err)
+	}
 	var fnErr error
 	defer func() {
 		_ = fixMeshOwnership(rt.meshDir())
@@ -556,6 +561,16 @@ func (rt meshRuntime) cmdInit(opts meshCLIOptions) error {
 	if err := mesh.SaveAgentIdentity(meshDir, agentID); err != nil {
 		return err
 	}
+	if err := mesh.SaveRootTrust(meshDir, mesh.RootTrust{
+		ClusterID:      ca.ClusterID,
+		NodeID:         nodeID,
+		NodeName:       nodeName,
+		IsControlPlane: true,
+		CACertPEM:      ca.CertPEM,
+		SavedAt:        now,
+	}); err != nil {
+		return err
+	}
 
 	defaultSpec := mesh.NodeSpec{
 		ClusterID:     ca.ClusterID,
@@ -651,10 +666,18 @@ func (rt meshRuntime) cmdInit(opts meshCLIOptions) error {
 func (rt meshRuntime) requireControlPlane() (mesh.AgentIdentity, mesh.ClusterCA, error) {
 	meshDir := rt.meshDir()
 	id, err := mesh.LoadAgentIdentity(meshDir)
-	if err != nil || !id.IsControlPlane {
+	if err != nil {
 		return mesh.AgentIdentity{}, mesh.ClusterCA{}, errors.New("该命令仅可在集群控制机上执行（请先运行 mesh init）")
 	}
-	raw, err := os.ReadFile(filepath.Join(meshDir, "ca.key.json"))
+	if trust, tErr := mesh.LoadRootTrust(meshDir); tErr == nil {
+		id.IsControlPlane = trust.IsControlPlane
+		id.ClusterID = trust.ClusterID
+		id.NodeID = trust.NodeID
+	}
+	if !id.IsControlPlane {
+		return mesh.AgentIdentity{}, mesh.ClusterCA{}, errors.New("该命令仅可在集群控制机上执行（请先运行 mesh init）")
+	}
+	raw, err := mesh.ReadPrivateFileSafe(filepath.Join(meshDir, "ca.key.json"), mesh.MaxMeshStateFileSize)
 	if err != nil {
 		return mesh.AgentIdentity{}, mesh.ClusterCA{}, fmt.Errorf("无法读取 Cluster CA，%w", err)
 	}
@@ -685,16 +708,14 @@ func (rt meshRuntime) cmdTokenCreate(opts meshCLIOptions) error {
 		}
 	}
 	tokensPath := filepath.Join(rt.meshDir(), "tokens.json")
-	store, err := mesh.LoadTokenStore(tokensPath)
-	if err != nil {
-		return err
-	}
 	now := time.Now().UTC()
-	plainTok, rec, err := store.CreateToken(roles, opts.name, ttl, opts.uses, now)
-	if err != nil {
-		return err
-	}
-	if err := mesh.SaveTokenStore(tokensPath, store); err != nil {
+	var plainTok string
+	var rec mesh.TokenRecord
+	if err := mesh.UpdateTokenStore(tokensPath, func(store *mesh.TokenStore) error {
+		var cErr error
+		plainTok, rec, cErr = store.CreateToken(roles, opts.name, ttl, opts.uses, now)
+		return cErr
+	}); err != nil {
 		return err
 	}
 
@@ -819,21 +840,16 @@ func (rt meshRuntime) cmdTokenRevoke(opts meshCLIOptions) error {
 		return errors.New("请用 --id 指定要作废的令牌 ID")
 	}
 	tokensPath := filepath.Join(rt.meshDir(), "tokens.json")
-	store, err := mesh.LoadTokenStore(tokensPath)
-	if err != nil {
-		return err
-	}
-	if err := store.RevokeToken(opts.id); err != nil {
-		return err
-	}
-	if err := mesh.SaveTokenStore(tokensPath, store); err != nil {
+	if err := mesh.UpdateTokenStore(tokensPath, func(store *mesh.TokenStore) error {
+		return store.RevokeToken(opts.id)
+	}); err != nil {
 		return err
 	}
 	if opts.jsonOutput {
-		_, err = rt.stdout.Write(asJSON(object{"revoked": true, "id": opts.id}))
+		_, err := rt.stdout.Write(asJSON(object{"revoked": true, "id": opts.id}))
 		return err
 	}
-	_, err = fmt.Fprintf(rt.stdout, "已作废令牌 %s\n", opts.id)
+	_, err := fmt.Fprintf(rt.stdout, "已作废令牌 %s\n", opts.id)
 	return err
 }
 
@@ -908,7 +924,10 @@ func (rt meshRuntime) cmdJoin(opts meshCLIOptions) error {
 	if err != nil {
 		return err
 	}
-	cpPort, _ := strconv.Atoi(cpPortStr)
+	cpPort, err := strconv.Atoi(cpPortStr)
+	if err != nil || cpPort < 1 || cpPort > 65535 {
+		return errors.New("加入口令中的控制机端口无效")
+	}
 	cpEP := mesh.ControlPlaneEndpoint{
 		Host:        cpHost,
 		Port:        cpPort,
@@ -981,6 +1000,16 @@ func (rt meshRuntime) cmdJoin(opts meshCLIOptions) error {
 		JoinedAt:      now,
 	}
 	if err := mesh.SaveAgentIdentity(meshDir, agentID); err != nil {
+		return err
+	}
+	if err := mesh.SaveRootTrust(meshDir, mesh.RootTrust{
+		ClusterID:      resp.ClusterID,
+		NodeID:         resp.NodeID,
+		NodeName:       resp.NodeName,
+		IsControlPlane: false,
+		CACertPEM:      resp.CACertPEM,
+		SavedAt:        now,
+	}); err != nil {
 		return err
 	}
 	if err := mesh.SaveAgentSpec(meshDir, resp.Spec); err != nil {
@@ -1142,7 +1171,7 @@ func (rt meshRuntime) cmdApply(opts meshCLIOptions) error {
 	if opts.file == "" {
 		return errors.New("请用 -f 指定 ClusterSpec YAML 文件路径")
 	}
-	specData, err := os.ReadFile(opts.file)
+	specData, err := mesh.ReadFileSafe(opts.file, mesh.MaxClusterYAMLSize)
 	if err != nil {
 		return err
 	}
@@ -1167,7 +1196,7 @@ func (rt meshRuntime) cmdApply(opts meshCLIOptions) error {
 			return err
 		}
 		if opts.jsonOutput {
-			_, err = rt.stdout.Write(asJSON(compiled))
+			_, err = rt.stdout.Write(asJSON(compiled.Redacted()))
 			return err
 		}
 		return writeCompiledPreview(rt.stdout, compiled, nodeHostMap(records))
@@ -1368,7 +1397,7 @@ func (rt meshRuntime) cmdSpecShow(opts meshCLIOptions) error {
 		if cpSrv, err := mesh.NewControlPlaneServer(meshDir, nil); err == nil && len(cpSrv.CompiledSnapshot().NodeSpecs) > 0 {
 			c := cpSrv.CompiledSnapshot()
 			if opts.jsonOutput {
-				_, err = rt.stdout.Write(asJSON(c))
+				_, err = rt.stdout.Write(asJSON(c.Redacted()))
 				return err
 			}
 			st := cpSrv.StateSnapshot()
@@ -1382,17 +1411,17 @@ func (rt meshRuntime) cmdSpecShow(opts meshCLIOptions) error {
 		if err != nil {
 			return err
 		}
-		_, err = rt.stdout.Write(asJSON(ns))
+		_, err = rt.stdout.Write(asJSON(ns.Redacted()))
 		return err
 	}
-	raw, err := os.ReadFile(filepath.Join(meshDir, "cluster.yaml"))
+	raw, err := mesh.ReadFileSafe(filepath.Join(meshDir, "cluster.yaml"), mesh.MaxClusterYAMLSize)
 	if err != nil {
 		if os.IsNotExist(err) {
 			ns, nErr := mesh.LoadAgentSpec(meshDir)
 			if nErr != nil || ns.NodeID == "" {
 				return errors.New("当前未应用 cluster.yaml")
 			}
-			_, err = rt.stdout.Write(asJSON(ns))
+			_, err = rt.stdout.Write(asJSON(ns.Redacted()))
 			return err
 		}
 		return err
@@ -1530,27 +1559,35 @@ func (rt meshRuntime) cmdNodeDescribe(opts meshCLIOptions) error {
 		events = events[len(events)-20:]
 	}
 	phase := mesh.EvaluateNodePhase(rec)
-	// Build sanitized projection (never emit exit credentials or client secrets!).
+	safeConds := make([]mesh.Condition, 0, len(rec.Status.Conditions))
+	for _, c := range rec.Status.Conditions {
+		c.Type = mesh.StripControlChars(c.Type)
+		c.Status = mesh.StripControlChars(c.Status)
+		c.Reason = mesh.StripControlChars(c.Reason)
+		c.Message = mesh.SanitizeMessage(c.Message)
+		safeConds = append(safeConds, c)
+	}
+	// Build sanitized projection (never emit exit credentials, secrets, or raw ANSI escapes!).
 	view := object{
 		"node_id":          rec.NodeID,
-		"node_name":        rec.NodeName,
-		"region":           rec.Region,
+		"node_name":        mesh.StripControlChars(rec.NodeName),
+		"region":           mesh.StripControlChars(rec.Region),
 		"tags":             rec.Tags,
-		"role":             rec.Role,
+		"role":             mesh.StripControlChars(rec.Role),
 		"is_control_plane": rec.IsControlPlane,
-		"lease_state":      rec.LeaseState,
+		"lease_state":      mesh.StripControlChars(string(rec.LeaseState)),
 		"phase":            phase,
-		"host":             rec.Status.Host,
+		"host":             mesh.StripControlChars(rec.Status.Host),
 		"port":             rec.Status.Port,
-		"sni":              rec.Status.SNI,
+		"sni":              mesh.StripControlChars(rec.Status.SNI),
 		"hy2_enabled":      rec.Status.Hy2Enabled,
 		"hy2_port":         rec.Status.Hy2Port,
 		"desired_gen":      rec.DesiredSpec.DesiredGen,
 		"seen_gen":         rec.Status.SeenGen,
 		"applied_gen":      rec.Status.AppliedGen,
-		"active_revision":  rec.Status.ActiveRevision,
+		"active_revision":  mesh.StripControlChars(rec.Status.ActiveRevision),
 		"published_routes": len(rec.Status.PublishedRoutes),
-		"conditions":       rec.Status.Conditions,
+		"conditions":       safeConds,
 		"events":           events,
 	}
 	if opts.jsonOutput {
@@ -1559,10 +1596,11 @@ func (rt meshRuntime) cmdNodeDescribe(opts meshCLIOptions) error {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "节点 %s (%s) · 公网 IP %s:%d · 地区 %s · 角色 %s · 租约 %s · 收敛 %s\n",
-		rec.NodeName, rec.NodeID, formatHostOrDash(rec.Status.Host), rec.Status.Port, rec.Region, rec.Role, rec.LeaseState, phase)
-	fmt.Fprintf(&b, "版本 · desired=%d seen=%d applied=%d · 修订 %s · 上报线路 %d 条\n", rec.DesiredSpec.DesiredGen, rec.Status.SeenGen, rec.Status.AppliedGen, rec.Status.ActiveRevision, len(rec.Status.PublishedRoutes))
+		mesh.StripControlChars(rec.NodeName), rec.NodeID, mesh.StripControlChars(formatHostOrDash(rec.Status.Host)), rec.Status.Port,
+		mesh.StripControlChars(rec.Region), mesh.StripControlChars(rec.Role), mesh.StripControlChars(string(rec.LeaseState)), phase)
+	fmt.Fprintf(&b, "版本 · desired=%d seen=%d applied=%d · 修订 %s · 上报线路 %d 条\n", rec.DesiredSpec.DesiredGen, rec.Status.SeenGen, rec.Status.AppliedGen, mesh.StripControlChars(rec.Status.ActiveRevision), len(rec.Status.PublishedRoutes))
 	b.WriteString("健康条件 (Conditions):\n")
-	for _, c := range rec.Status.Conditions {
+	for _, c := range safeConds {
 		fmt.Fprintf(&b, "  [%s] %-22s (%s) %s\n", c.Status, c.Type, c.Reason, c.Message)
 	}
 	if len(events) > 0 {
@@ -1950,12 +1988,21 @@ func (rt meshRuntime) cmdSubSet(opts meshCLIOptions) error {
 }
 
 func (rt meshRuntime) loadSubStoreCreds() (mesh.SubStoreCredentials, error) {
-	path := filepath.Join(rt.meshDir(), "substore.secret.yaml")
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return mesh.SubStoreCredentials{}, fmt.Errorf("未配置外部 Sub-Store 凭据，请先运行 xrayctl mesh sub set --file substore.secret.yaml")
+	meshDir := rt.meshDir()
+	path := filepath.Join(meshDir, "substore.secret.yaml")
+	if spec, err := mesh.LoadClusterSpecFile(filepath.Join(meshDir, "cluster.yaml")); err == nil {
+		if spec.SubStore.CredentialsFile != "" && spec.SubStore.CredentialsFile != mesh.DefaultCredsFile {
+			path = spec.SubStore.CredentialsFile
+		}
 	}
-	if rt.subClient != nil && rt.subClient.HTTPClient != nil {
+	raw, err := mesh.ReadPrivateFileSafe(path, mesh.MaxClusterYAMLSize)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return mesh.SubStoreCredentials{}, fmt.Errorf("未配置外部 Sub-Store 凭据，请先运行 xrayctl mesh sub set --file substore.secret.yaml")
+		}
+		return mesh.SubStoreCredentials{}, fmt.Errorf("读取外部 Sub-Store 凭据失败（须为 0600 root 普通文件），%w", err)
+	}
+	if rt.subClient != nil && (rt.subClient.AllowInsecureForTest || rt.subClient.HTTPClient != nil) {
 		return mesh.ParseSubStoreCredentialsAllowHTTP(raw)
 	}
 	return mesh.ParseSubStoreCredentials(raw)
@@ -2009,7 +2056,7 @@ func (rt meshRuntime) cmdSubTest(opts meshCLIOptions) error {
 		insp, err := client.Inspect(ctx, backend, sub.TargetKind, sub.Name)
 		cancel()
 		if err != nil {
-			row.Error = mesh.SanitizeMessage(err.Error(), backend.BackendURL)
+			row.Error = mesh.SanitizeSubStoreError(err, backend).Error()
 			firstErr = errors.Join(firstErr, errors.New(row.Error))
 		} else {
 			row.OK = true
@@ -2059,7 +2106,11 @@ func (rt meshRuntime) cmdSubStatus(opts meshCLIOptions) error {
 	slices.Sort(names)
 	rows := make([]mesh.SubPushMeta, 0, len(names))
 	for _, k := range names {
-		rows = append(rows, metaMap[k])
+		m := metaMap[k]
+		if m.LastError != "" {
+			m.LastError = mesh.SanitizeMessage(m.LastError)
+		}
+		rows = append(rows, m)
 	}
 	if opts.jsonOutput {
 		_, err = rt.stdout.Write(asJSON(rows))
@@ -2372,9 +2423,22 @@ func (rt meshRuntime) cmdRunAgent(opts meshCLIOptions) error {
 	if len(id.ControlPlanes) == 0 {
 		return errors.New("缺少控制机连接端点")
 	}
-	dial, cleanup, err := rt.dialControlPlane(ctx, id.ControlPlanes[0])
-	if err != nil {
-		return err
+	var dial mesh.DialFunc
+	var cleanup func()
+	var tunnelDone <-chan struct{}
+	if rt.dialOverride != nil || id.ControlPlanes[0].ControlPort > 0 {
+		dial, cleanup, err = rt.dialControlPlane(ctx, id.ControlPlanes[0])
+		if err != nil {
+			return err
+		}
+	} else {
+		tunnel, tErr := startRealityTunnel(ctx, corePath, id.ControlPlanes[0])
+		if tErr != nil {
+			return tErr
+		}
+		dial = tunnel.DialContext
+		cleanup = tunnel.Close
+		tunnelDone = tunnel.done
 	}
 	defer cleanup()
 
@@ -2397,6 +2461,8 @@ func (rt meshRuntime) cmdRunAgent(opts meshCLIOptions) error {
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-tunnelDone:
+			return errors.New("Control-over-REALITY 本地隧道异常退出，等待 systemd 重启")
 		case <-ticker.C:
 			_, _, _ = agent.Step(ctx)
 		}

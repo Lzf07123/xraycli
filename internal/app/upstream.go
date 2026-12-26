@@ -8,17 +8,16 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/netip"
 	"net/url"
-	"os"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"xrayctl/internal/mesh"
 	"xrayctl/internal/probe"
 )
 
@@ -60,22 +59,9 @@ var routeName = regexp.MustCompile(`^[\p{L}\p{N}][\p{L}\p{N}_.-]{0,63}$`)
 var uuidPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 func readUpstream(path string) (string, error) {
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || (os.Geteuid() == 0 && !rootOwned(info)) {
-		return "", errors.New("上游链接须存放在仅所有者可读写的普通文件中，请检查路径、所有者和权限")
-	}
-	f, err := os.Open(path)
+	data, err := mesh.ReadPrivateFileSafe(path, maxStateFileSize)
 	if err != nil {
-		return "", errors.New("无法打开上游链接文件")
-	}
-	defer f.Close()
-	opened, err := f.Stat()
-	if err != nil || !os.SameFile(info, opened) {
-		return "", errors.New("上游链接文件已变化")
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxStateFileSize+1))
-	if err != nil || len(data) > maxStateFileSize {
-		return "", errors.New("上游链接文件读取失败或超过 64 KiB")
+		return "", errors.New("上游链接须存放在仅所有者可读写的普通文件中，且不超过 64 KiB，请检查路径、所有者和权限")
 	}
 	return strings.TrimSpace(string(data)), nil
 }
@@ -440,8 +426,9 @@ func (n node) checkRoutes() error {
 				}
 			}
 		case socks, httpProxy:
-			if (up.Host == n.Host || isSelfAddr(up.Host)) && (up.Port == n.Port || n.Hy2 != nil && up.Port == n.Hy2.Port) {
-				return errors.New("代理上游不能指向当前入口")
+			if (up.Host == n.Host || isSelfAddr(up.Host)) &&
+				(up.Port == n.Port || (n.Hy2 != nil && up.Port == n.Hy2.Port) || (n.Mesh != nil && n.Mesh.ControlPort > 0 && up.Port == n.Mesh.ControlPort)) {
+				return errors.New("代理上游不能指向当前入口或控制面端口")
 			}
 		default:
 			if (up.Host == n.Host || isSelfAddr(up.Host)) && up.Port == n.Port || up.UUID == n.UUID {
@@ -455,13 +442,53 @@ func (n node) checkRoutes() error {
 	return nil
 }
 
+func allowedUpstreamIP(ip netip.Addr, allowLoopback bool) bool {
+	if !ip.Is4() {
+		return false
+	}
+	b := ip.As4()
+	if b[0] == 0 || b[0] >= 224 || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return false
+	}
+	if ip.IsLoopback() {
+		return allowLoopback
+	}
+	return ip.IsGlobalUnicast()
+}
+
+// dialValidatedUpstream resolves any domain host to IPv4, rejects cloud
+// metadata (169.254.0.0/16), unspecified, multicast, and (for non-proxy
+// protocols) loopback addresses, and connects directly to the validated IP
+// to prevent DNS-rebinding SSRF during preflight probing.
+func dialValidatedUpstream(ctx context.Context, host string, port int, allowLoopback bool) (net.Conn, error) {
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if !allowedUpstreamIP(ip, allowLoopback) {
+			return nil, fmt.Errorf("拒绝连接受限上游地址 %s", ip.String())
+		}
+		return (&net.Dialer{}).DialContext(ctx, "tcp4", net.JoinHostPort(ip.String(), strconv.Itoa(port)))
+	}
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", host)
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, errors.New("上游域名未解析到 IPv4 地址")
+	}
+	for _, ip := range ips {
+		if !allowedUpstreamIP(ip, allowLoopback) {
+			return nil, fmt.Errorf("上游域名解析到受限地址 %s", ip.String())
+		}
+	}
+	return (&net.Dialer{}).DialContext(ctx, "tcp4", net.JoinHostPort(ips[0].String(), strconv.Itoa(port)))
+}
+
 func probeUpstream(ctx context.Context, up upstream) error {
 	if up.isProxy() {
 		return probeProxy(ctx, up)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", net.JoinHostPort(up.Host, strconv.Itoa(up.Port)))
+	conn, err := dialValidatedUpstream(ctx, up.Host, up.Port, false)
 	if err != nil {
 		return fmt.Errorf("上游 %s TCP 连接失败，%w", up.Name, err)
 	}

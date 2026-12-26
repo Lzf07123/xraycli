@@ -187,7 +187,7 @@ func verifyTransport(ctx context.Context, exe string, n node, dst netip.AddrPort
 	cmd := exec.CommandContext(ctx, exe, "run", "-format", "json", "-c", "stdin:")
 	cmd.Dir = filepath.Dir(exe)
 	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
-	cmd.SysProcAttr = clientProcess
+	cmd.SysProcAttr = unprivilegedClientProcess(exe, true)
 	cmd.Stdin = bytes.NewReader(asJSON(client))
 	if err := cmd.Start(); err != nil {
 		cancel()

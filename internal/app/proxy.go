@@ -287,8 +287,7 @@ func verifyPinnedCert(rawCerts [][]byte, sni, pin string) error {
 func probeProxy(ctx context.Context, up upstream) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	addr := net.JoinHostPort(up.Host, strconv.Itoa(up.Port))
-	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	conn, err := dialValidatedUpstream(ctx, up.Host, up.Port, true)
 	if err != nil {
 		return fmt.Errorf("上游 %s %w", up.Name, errProxyUnreachable)
 	}

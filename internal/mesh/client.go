@@ -3,6 +3,7 @@ package mesh
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,38 +20,60 @@ import (
 type ControlClient struct {
 	HTTPClient *http.Client
 	BaseURL    string
+	caCertHash string
 }
 
 type DialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 
+func disableRedirects(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
 // NewBootstrapClient builds a client pinned to caCertHash for POST /v1/bootstrap.
 func NewBootstrapClient(caCertHash string, dial DialFunc) (*ControlClient, error) {
+	if dial == nil {
+		return nil, errors.New("缺少控制面连接拨号器")
+	}
 	tlsCfg, err := BootstrapClientTLSConfig(caCertHash)
 	if err != nil {
 		return nil, err
 	}
 	tr := &http.Transport{
-		TLSClientConfig: tlsCfg,
-		DialContext:     dial,
+		TLSClientConfig:       tlsCfg,
+		DialContext:           dial,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 15 * time.Second,
+		IdleConnTimeout:       60 * time.Second,
+		ExpectContinueTimeout: time.Second,
+		MaxIdleConns:          10,
 	}
 	return &ControlClient{
-		HTTPClient: &http.Client{Transport: tr, Timeout: 20 * time.Second},
+		HTTPClient: &http.Client{Transport: tr, Timeout: 20 * time.Second, CheckRedirect: disableRedirects},
 		BaseURL:    fmt.Sprintf("https://%s:%d", ControlDomain, ControlVirtualPort),
+		caCertHash: caCertHash,
 	}, nil
 }
 
 // NewMTLSClient builds a strict mTLS client for joined nodes.
 func NewMTLSClient(clientCertPEM, clientKeyPEM, caCertPEM string, dial DialFunc) (*ControlClient, error) {
+	if dial == nil {
+		return nil, errors.New("缺少控制面连接拨号器")
+	}
 	tlsCfg, err := MTLSClientTLSConfig(clientCertPEM, clientKeyPEM, caCertPEM)
 	if err != nil {
 		return nil, err
 	}
 	tr := &http.Transport{
-		TLSClientConfig: tlsCfg,
-		DialContext:     dial,
+		TLSClientConfig:       tlsCfg,
+		DialContext:           dial,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 15 * time.Second,
+		IdleConnTimeout:       60 * time.Second,
+		ExpectContinueTimeout: time.Second,
+		MaxIdleConns:          10,
 	}
 	return &ControlClient{
-		HTTPClient: &http.Client{Transport: tr, Timeout: 15 * time.Second},
+		HTTPClient: &http.Client{Transport: tr, Timeout: 15 * time.Second, CheckRedirect: disableRedirects},
 		BaseURL:    fmt.Sprintf("https://%s:%d", ControlDomain, ControlVirtualPort),
 	}, nil
 }
@@ -82,9 +105,12 @@ func (c *ControlClient) doJSON(ctx context.Context, method, path string, reqBody
 		return err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, MaxMeshStateFileSize))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, MaxMeshStateFileSize+1))
 	if err != nil {
 		return err
+	}
+	if int64(len(raw)) > MaxMeshStateFileSize {
+		return fmt.Errorf("控制机响应超过大小上限 (%d 字节)", MaxMeshStateFileSize)
 	}
 	if resp.StatusCode >= 300 {
 		var errObj struct {
@@ -103,8 +129,39 @@ func (c *ControlClient) doJSON(ctx context.Context, method, path string, reqBody
 
 func (c *ControlClient) Bootstrap(ctx context.Context, req BootstrapRequest) (BootstrapResponse, error) {
 	var resp BootstrapResponse
-	err := c.doJSON(ctx, http.MethodPost, "/v1/bootstrap", req, &resp)
-	return resp, err
+	if err := c.doJSON(ctx, http.MethodPost, "/v1/bootstrap", req, &resp); err != nil {
+		return BootstrapResponse{}, err
+	}
+	// Cryptographically verify returned CACertPEM matches the pinned ca_cert_hash
+	// and that ClientCertPEM chains to that pinned CA.
+	caCert, err := ParseCertPEM(resp.CACertPEM)
+	if err != nil {
+		return BootstrapResponse{}, fmt.Errorf("控制机返回的 CA 证书无效，%w", err)
+	}
+	if !caCert.IsCA {
+		return BootstrapResponse{}, errors.New("控制机返回的证书不是 CA 证书")
+	}
+	if c.caCertHash != "" {
+		if err := VerifyCACertHash(caCert, c.caCertHash); err != nil {
+			return BootstrapResponse{}, fmt.Errorf("控制机返回的 CA 证书与加入口令指纹不匹配，%w", err)
+		}
+	}
+	clientCert, err := ParseCertPEM(resp.ClientCertPEM)
+	if err != nil {
+		return BootstrapResponse{}, fmt.Errorf("控制机返回的客户端证书无效，%w", err)
+	}
+	if clientCert.IsCA {
+		return BootstrapResponse{}, errors.New("控制机返回的客户端证书不能为 CA")
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(caCert)
+	if _, err := clientCert.Verify(x509.VerifyOptions{
+		Roots:     roots,
+		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}); err != nil {
+		return BootstrapResponse{}, fmt.Errorf("控制机返回的客户端证书未通过 pinned CA 验证，%w", err)
+	}
+	return resp, nil
 }
 
 func (c *ControlClient) Heartbeat(ctx context.Context, req HeartbeatRequest) (HeartbeatResponse, error) {
@@ -129,7 +186,7 @@ func (c *ControlClient) Renew(ctx context.Context, req RenewRequest) (RenewRespo
 
 func LoadAgentIdentity(meshDir string) (AgentIdentity, error) {
 	path := filepath.Join(meshDir, "agent", "identity.json")
-	data, err := os.ReadFile(path)
+	data, err := ReadFileSafe(path, MaxMeshStateFileSize)
 	if err != nil {
 		return AgentIdentity{}, err
 	}
@@ -147,7 +204,7 @@ func SaveAgentIdentity(meshDir string, id AgentIdentity) error {
 
 func LoadAgentSpec(meshDir string) (NodeSpec, error) {
 	path := filepath.Join(meshDir, "agent", "spec.json")
-	data, err := os.ReadFile(path)
+	data, err := ReadFileSafe(path, MaxMeshStateFileSize)
 	if os.IsNotExist(err) {
 		return NodeSpec{}, nil
 	}
@@ -163,12 +220,12 @@ func LoadAgentSpec(meshDir string) (NodeSpec, error) {
 
 func SaveAgentSpec(meshDir string, spec NodeSpec) error {
 	path := filepath.Join(meshDir, "agent", "spec.json")
-	return WriteFileAtomic(path, MarshalPrettyJSON(spec), 0640)
+	return WriteFileAtomic(path, MarshalPrettyJSON(spec), 0600)
 }
 
 func LoadAgentStatus(meshDir string) (NodeStatus, error) {
 	path := filepath.Join(meshDir, "agent", "status.json")
-	data, err := os.ReadFile(path)
+	data, err := ReadFileSafe(path, MaxMeshStateFileSize)
 	if os.IsNotExist(err) {
 		return NodeStatus{}, nil
 	}
@@ -184,14 +241,14 @@ func LoadAgentStatus(meshDir string) (NodeStatus, error) {
 
 func SaveAgentStatus(meshDir string, status NodeStatus) error {
 	path := filepath.Join(meshDir, "agent", "status.json")
-	return WriteFileAtomic(path, MarshalPrettyJSON(status), 0640)
+	return WriteFileAtomic(path, MarshalPrettyJSON(status), 0600)
 }
 
 // TouchSyncTrigger updates agent/sync.trigger so xrayctl-sync.path wakes up the root reconciler.
 func TouchSyncTrigger(meshDir string, reason string) error {
 	path := filepath.Join(meshDir, "agent", "sync.trigger")
-	payload := fmt.Sprintf("%s %s\n", time.Now().UTC().Format(time.RFC3339Nano), reason)
-	return WriteFileAtomic(path, []byte(payload), 0640)
+	payload := fmt.Sprintf("%s %s\n", time.Now().UTC().Format(time.RFC3339Nano), StripControlChars(reason))
+	return WriteFileAtomic(path, []byte(payload), 0600)
 }
 
 // NodeAgent runs a single heartbeat + spec-pull + auto-cert-renewal cycle.
@@ -253,6 +310,10 @@ func (a *NodeAgent) Step(ctx context.Context) (specChanged bool, renewed bool, e
 		return false, false, err
 	}
 
+	if resp.Spec.Role != "" && ValidNodeRole(resp.Spec.Role) {
+		a.id.Role = resp.Spec.Role
+	}
+
 	if resp.Spec.DesiredGen != prevSpec.DesiredGen || resp.Spec.DesiredHash != prevSpec.DesiredHash {
 		if err := SaveAgentSpec(a.MeshDir, resp.Spec); err != nil {
 			return false, false, err
@@ -276,14 +337,41 @@ func (a *NodeAgent) Step(ctx context.Context) (specChanged bool, renewed bool, e
 		if err != nil {
 			return specChanged, false, err
 		}
-		a.id.ClientCertPEM = renewResp.ClientCertPEM
-		if err := SaveAgentIdentity(a.MeshDir, a.id); err != nil {
-			return specChanged, false, err
+		// Validate the renewed certificate (chain, CN, expiry, and keypair match)
+		// BEFORE persisting to agent/identity.json so a corrupt response never bricks the node.
+		newCert, err := ParseCertPEM(renewResp.ClientCertPEM)
+		if err != nil {
+			return specChanged, false, fmt.Errorf("续签返回的客户端证书无效，%w", err)
 		}
-		newClient, err := NewMTLSClient(a.id.ClientCertPEM, a.id.PrivateKeyPEM, a.id.CACertPEM, a.Dial)
+		if newCert.IsCA {
+			return specChanged, false, errors.New("续签返回的证书不能为 CA")
+		}
+		newID, _, _, _, err := ExtractCertIdentity(newCert)
+		if err != nil || newID != a.id.NodeID {
+			return specChanged, false, errors.New("续签返回的证书 NodeID 与本机不匹配")
+		}
+		caPool := x509.NewCertPool()
+		if !caPool.AppendCertsFromPEM([]byte(a.id.CACertPEM)) {
+			return specChanged, false, errors.New("加载本地集群 CA 失败")
+		}
+		if _, err := newCert.Verify(x509.VerifyOptions{
+			Roots:       caPool,
+			CurrentTime: a.now(),
+			KeyUsages:   []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		}); err != nil {
+			return specChanged, false, fmt.Errorf("续签证书未通过集群 CA 校验，%w", err)
+		}
+		newClient, err := NewMTLSClient(renewResp.ClientCertPEM, a.id.PrivateKeyPEM, a.id.CACertPEM, a.Dial)
 		if err != nil {
 			return specChanged, false, err
 		}
+		nextID := a.id
+		nextID.ClientCertPEM = renewResp.ClientCertPEM
+		if err := SaveAgentIdentity(a.MeshDir, nextID); err != nil {
+			newClient.Close()
+			return specChanged, false, err
+		}
+		a.id = nextID
 		a.client.Close()
 		a.client = newClient
 		renewed = true

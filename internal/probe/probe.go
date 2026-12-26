@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -81,6 +82,13 @@ func PickPortWithUDP(lo, hi, exclude int, needUDP bool) (int, error) {
 		if err = ln.Close(); err != nil {
 			return 0, err
 		}
+		// On dual-stack hosts, skip ports already occupied on IPv6 (ignore EAFNOSUPPORT on IPv4-only hosts).
+		if ln6, err6 := net.Listen("tcp6", fmt.Sprintf("[::]:%d", p)); err6 == nil {
+			_ = ln6.Close()
+		} else if errors.Is(err6, syscall.EADDRINUSE) {
+			last = err6
+			continue
+		}
 		if needUDP {
 			conn, err := net.ListenUDP("udp4", &net.UDPAddr{Port: p})
 			if err != nil {
@@ -89,6 +97,12 @@ func PickPortWithUDP(lo, hi, exclude int, needUDP bool) (int, error) {
 			}
 			if err = conn.Close(); err != nil {
 				return 0, err
+			}
+			if conn6, err6 := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6unspecified, Port: p}); err6 == nil {
+				_ = conn6.Close()
+			} else if errors.Is(err6, syscall.EADDRINUSE) {
+				last = err6
+				continue
 			}
 		}
 		return p, nil

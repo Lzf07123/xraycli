@@ -319,9 +319,40 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 	if err != nil {
 		return meshSyncResult{}, fmt.Errorf("本机尚未加入集群（未找到 %s）", filepath.Join(meshDir, "agent", "identity.json"))
 	}
+	now := time.Now().UTC()
+	// Load immutable root-only trust anchor when present so a compromised
+	// _xrayctl-mesh process cannot flip IsControlPlane or forge unsigned specs.
+	trust, trustErr := mesh.LoadRootTrust(meshDir)
+	if trustErr == nil {
+		id.ClusterID = trust.ClusterID
+		id.NodeID = trust.NodeID
+		if trust.NodeName != "" {
+			id.NodeName = trust.NodeName
+		}
+		id.IsControlPlane = trust.IsControlPlane
+		if trust.CACertPEM != "" {
+			id.CACertPEM = trust.CACertPEM
+		}
+	}
 	spec, err := mesh.LoadAgentSpec(meshDir)
 	if err != nil {
 		return meshSyncResult{}, err
+	}
+	if trustErr == nil && !trust.IsControlPlane && spec.DesiredGen > 0 {
+		if err := mesh.VerifyNodeSpecSignature(spec, trust.CACertPEM, now); err != nil {
+			return meshSyncResult{}, fmt.Errorf("拒绝应用未通过控制面签名的 NodeSpec：%w", err)
+		}
+		if spec.ClusterID != "" && trust.ClusterID != "" && spec.ClusterID != trust.ClusterID {
+			return meshSyncResult{}, errors.New("NodeSpec 集群 ID 与根信任锚不匹配")
+		}
+		if spec.NodeID != "" && trust.NodeID != "" && spec.NodeID != trust.NodeID {
+			return meshSyncResult{}, errors.New("NodeSpec 节点 ID 与根信任锚不匹配")
+		}
+	}
+	if spec.Hy2.FallbackRange != "" {
+		if _, _, err := mesh.ParsePortRange(spec.Hy2.FallbackRange); err != nil {
+			return meshSyncResult{}, fmt.Errorf("NodeSpec 中的 Hy2 端口范围无效：%w", err)
+		}
 	}
 	policy, err := mesh.LoadLocalPolicy(filepath.Join(meshDir, "local_policy.json"))
 	if err != nil {
@@ -346,7 +377,6 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 	if err != nil {
 		return meshSyncResult{}, err
 	}
-	now := time.Now().UTC()
 	snap := buildLocalNodeSnapshot(current, id, syncMeta.LastRestartAt)
 	plan := mesh.PlanLocalReconcile(snap, spec, policy, &tombstones, now)
 
@@ -383,6 +413,7 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 		res.Warnings = append(res.Warnings, "处于常规重启冷却期 (restartCooldown)，稍后重试")
 		st := buildNodeStatus(current, id, spec, prevStatus.AppliedGen, prevStatus.AppliedHash, mesh.PhasePending, "cooldown", "处于常规重启冷却期", nil, 0, plan.Hy2Action == mesh.Hy2Frozen, true, "", now)
 		_ = mesh.SaveAgentStatus(meshDir, st)
+		_ = fixMeshOwnership(meshDir)
 		return res, nil
 	}
 
@@ -456,6 +487,17 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 		upstreamIssues = append(upstreamIssues, plan.Warnings...)
 	}
 	for _, pu := range plan.ManagedUpstreams {
+		if valErr := mesh.ValidateExitEndpoint(pu.Endpoint, false); valErr != nil {
+			issue := fmt.Sprintf("%s (invalid_endpoint): %s", pu.FinalName, valErr.Error())
+			upstreamIssues = append(upstreamIssues, issue)
+			res.IsolatedPeers = append(res.IsolatedPeers, pu.FinalName)
+			_ = evLog.Append(mesh.Event{
+				Timestamp: now, Level: "warn", Type: "UpstreamPreflightFailed",
+				NodeID: id.NodeID, NodeName: id.NodeName, Reason: "invalid_endpoint",
+				Message: issue,
+			})
+			continue
+		}
 		up := desiredToAppUpstream(pu)
 		if pu.Changed {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -573,6 +615,7 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 		st := buildNodeStatus(current, id, spec, prevStatus.AppliedGen, prevStatus.AppliedHash, mesh.PhaseFailed, reason, upErr.Error(), upstreamIssues, hy2FallbackPort, plan.Hy2Action == mesh.Hy2Frozen, true, "", now)
 		st.RetryAfter = now.Add(2 * time.Minute)
 		_ = mesh.SaveAgentStatus(meshDir, st)
+		_ = fixMeshOwnership(meshDir)
 		res.Phase = mesh.PhaseFailed
 		res.ActiveRevision = current.id()
 		return res, upErr
@@ -723,18 +766,17 @@ func publishControlPlaneSubscriptions(
 	if err != nil {
 		return nil, map[string]string{"_cluster": err.Error()}
 	}
-	st := cpSrv.StateSnapshot()
+	var st mesh.ClusterState
 	if selfNodeID != "" && selfStatus != nil {
-		if rec, ok := st.Nodes[selfNodeID]; ok {
-			rec.LastHeartbeat = time.Now().UTC()
-			rec.LeaseState = mesh.LeaseReady
-			rec.Region = selfStatus.Region
-			rec.Tags = slices.Clone(selfStatus.Tags)
-			rec.Status = *selfStatus
-			st.Nodes[selfNodeID] = rec
-			_ = cpSrv.InitState(st)
+		updatedSt, _, uErr := cpSrv.UpdateControlPlaneSelfStatus(selfNodeID, *selfStatus)
+		if uErr == nil {
+			st = updatedSt
 			_ = fixMeshOwnership(meshDir)
+		} else {
+			st = cpSrv.StateSnapshot()
 		}
+	} else {
+		st = cpSrv.StateSnapshot()
 	}
 	spec, err := mesh.LoadClusterSpecFile(filepath.Join(meshDir, "cluster.yaml"))
 	if err != nil {
@@ -749,7 +791,8 @@ func publishControlPlaneSubscriptions(
 		return nil, map[string]string{"_compile": err.Error()}
 	}
 
-	// Load optional external Sub-Store credentials.
+	// Load optional external Sub-Store credentials strictly enforcing regular non-symlink,
+	// size cap, root ownership, and 0600 permissions.
 	credsPath := spec.SubStore.CredentialsFile
 	explicitCreds := credsPath != "" && credsPath != mesh.DefaultCredsFile
 	if credsPath == "" || credsPath == mesh.DefaultCredsFile {
@@ -757,10 +800,9 @@ func publishControlPlaneSubscriptions(
 	}
 	var creds *mesh.SubStoreCredentials
 	var credsErr string
-	if rawCreds, err := os.ReadFile(credsPath); err == nil {
-		// Allow HTTP only if subClient was explicitly injected with custom transport in tests.
+	if rawCreds, err := mesh.ReadPrivateFileSafe(credsPath, mesh.MaxClusterYAMLSize); err == nil {
 		var parsed mesh.SubStoreCredentials
-		if subClient != nil && subClient.HTTPClient != nil {
+		if subClient != nil && (subClient.AllowInsecureForTest || subClient.HTTPClient != nil) {
 			parsed, err = mesh.ParseSubStoreCredentialsAllowHTTP(rawCreds)
 		} else {
 			parsed, err = mesh.ParseSubStoreCredentials(rawCreds)
@@ -768,72 +810,75 @@ func publishControlPlaneSubscriptions(
 		if err == nil {
 			creds = &parsed
 		} else {
-			credsErr = fmt.Sprintf("解析 Sub-Store 凭据 %s 失败：%v", credsPath, err)
+			credsErr = mesh.SanitizeMessage(fmt.Sprintf("解析 Sub-Store 凭据 %s 失败：%v", credsPath, err))
 		}
 	} else if explicitCreds || !os.IsNotExist(err) {
-		credsErr = fmt.Sprintf("读取 Sub-Store 凭据 %s 失败：%v", credsPath, err)
+		credsErr = mesh.SanitizeMessage(fmt.Sprintf("读取 Sub-Store 凭据 %s 失败：%v", credsPath, err))
 	}
 
-	metaMap, _ := mesh.LoadSubPushMetaMap(meshDir)
 	evLog := mesh.NewEventLog(filepath.Join(meshDir, "events.jsonl"))
 	if subClient == nil {
 		subClient = &mesh.SubStoreClient{}
 	}
 	pushErrors = map[string]string{}
 
-	for _, name := range compiled.SubOrder {
-		if onlySub != "" && name != onlySub {
-			continue
-		}
-		csub := compiled.Subscriptions[name]
-		if !csub.Spec.IsEnabled() {
-			continue
-		}
-		agg, err := mesh.AggregateSubscription(csub, records)
-		if err != nil {
-			pushErrors[name] = err.Error()
-			continue
-		}
-		_, _ = mesh.SaveSubscriptionSnapshot(meshDir, agg)
-		meta := metaMap[name]
-		meta.Subscription = agg.Name
-		meta.Format = agg.Format
-		meta.SubRevision = agg.SubRevision
-		meta.RouteCount = len(agg.Routes)
-		meta.DesiredCount = agg.DesiredCount
-		meta.MissingRoutes = slices.Clone(agg.MissingRoutes)
+	_ = mesh.UpdateSubPushMetaMap(meshDir, func(metaMap map[string]mesh.SubPushMeta) error {
+		for _, name := range compiled.SubOrder {
+			if onlySub != "" && name != onlySub {
+				continue
+			}
+			csub := compiled.Subscriptions[name]
+			if !csub.Spec.IsEnabled() {
+				continue
+			}
+			agg, err := mesh.AggregateSubscription(csub, records)
+			if err != nil {
+				pushErrors[name] = mesh.SanitizeMessage(err.Error())
+				continue
+			}
+			_, _ = mesh.SaveSubscriptionSnapshot(meshDir, agg)
+			meta := metaMap[name]
+			meta.Subscription = agg.Name
+			meta.Format = agg.Format
+			meta.SubRevision = agg.SubRevision
+			meta.RouteCount = len(agg.Routes)
+			meta.DesiredCount = agg.DesiredCount
+			meta.MissingRoutes = slices.Clone(agg.MissingRoutes)
 
-		if credsErr != "" {
-			meta.LastError = credsErr
-			pushErrors[name] = credsErr
-		} else if creds != nil {
-			backend, ok := creds.Backends[agg.Backend]
-			if !ok {
-				errMsg := fmt.Sprintf("未在凭据文件中找到后端 %q", agg.Backend)
-				meta.LastError = errMsg
-				pushErrors[name] = errMsg
-			} else {
-				ctx, cancel := context.WithTimeout(context.Background(), backend.Timeout.Duration+5*time.Second)
-				didPush, pErr := subClient.Push(ctx, backend, agg, &meta, forcePush)
-				cancel()
-				if pErr != nil {
-					pushErrors[name] = pErr.Error()
-					_ = evLog.Append(mesh.Event{
-						Level: "error", Type: "SubStorePushFailed", Subscription: name,
-						Message: pErr.Error(),
-					}, backend.BackendURL)
-				} else if didPush {
-					pushed = append(pushed, name)
-					_ = evLog.Append(mesh.Event{
-						Level: "info", Type: "SubStorePushed", Subscription: name,
-						Message: fmt.Sprintf("订阅 %s 已无损推送至外部 Sub-Store（%d 条有效线路，rev=%s）", name, len(agg.Routes), agg.SubRevision[:12]),
-					})
+			if credsErr != "" {
+				meta.LastError = credsErr
+				pushErrors[name] = credsErr
+			} else if creds != nil {
+				backend, ok := creds.Backends[agg.Backend]
+				if !ok {
+					errMsg := fmt.Sprintf("未在凭据文件中找到后端 %q", agg.Backend)
+					meta.LastError = errMsg
+					pushErrors[name] = errMsg
+				} else {
+					ctx, cancel := context.WithTimeout(context.Background(), backend.Timeout.Duration+5*time.Second)
+					didPush, pErr := subClient.Push(ctx, backend, agg, &meta, forcePush)
+					cancel()
+					if pErr != nil {
+						safeErr := mesh.SanitizeSubStoreError(pErr, backend).Error()
+						meta.LastError = safeErr
+						pushErrors[name] = safeErr
+						_ = evLog.Append(mesh.Event{
+							Level: "error", Type: "SubStorePushFailed", Subscription: name,
+							Message: safeErr,
+						}, backend.BackendURL)
+					} else if didPush {
+						pushed = append(pushed, name)
+						_ = evLog.Append(mesh.Event{
+							Level: "info", Type: "SubStorePushed", Subscription: name,
+							Message: fmt.Sprintf("订阅 %s 已无损推送至外部 Sub-Store（%d 条有效线路，rev=%s）", name, len(agg.Routes), agg.SubRevision[:12]),
+						})
+					}
 				}
 			}
+			metaMap[name] = meta
 		}
-		metaMap[name] = meta
-	}
-	_ = mesh.SaveSubPushMetaMap(meshDir, metaMap)
+		return nil
+	})
 	if len(pushErrors) == 0 {
 		return pushed, nil
 	}

@@ -144,7 +144,7 @@ func (n *node) appendTags(values []string) {
 }
 
 func address(s string) (string, error) {
-	if ip, e := netip.ParseAddr(s); e == nil && ip.Is4() && ip.IsGlobalUnicast() && !ip.IsLoopback() {
+	if ip, e := netip.ParseAddr(s); e == nil && ip.Is4() && ip.As4()[0] != 0 && ip.As4()[0] < 224 && ip.IsGlobalUnicast() && !ip.IsLoopback() {
 		return ip.String(), nil
 	}
 	names, e := probe.Domains(s)
@@ -440,7 +440,7 @@ func readNode(dir, id string) (node, error) {
 
 func readNodeFile(path, id string) (node, error) {
 	var n node
-	data, e := managedFile(filepath.Join(path, "node.json"))
+	data, e := privateManagedFile(filepath.Join(path, "node.json"))
 	if e != nil {
 		return n, e
 	}
@@ -467,7 +467,7 @@ func revisionDir(dir, id string, create bool) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+		if !info.IsDir() || info.Mode().Perm()&0077 != 0 || (os.Geteuid() == 0 && !rootOwned(info)) {
 			return "", fmt.Errorf("修订路径必须是仅所有者可访问的目录 %s", path)
 		}
 	}
@@ -490,7 +490,7 @@ func storeNode(dir string, n node, b bundle) error {
 		name := pruneOrder[i]
 		content := files[name]
 		file := filepath.Join(path, name)
-		existing, e := managedFile(file)
+		existing, e := privateManagedFile(file)
 		if e == nil {
 			if existing != string(content) {
 				return fmt.Errorf("修订文件已被改动 %s", name)

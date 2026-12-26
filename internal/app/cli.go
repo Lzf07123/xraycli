@@ -84,12 +84,13 @@ func revisionFlag(target *string) func(string) error {
 	}
 }
 
-func prompt(r *request) error {
+func prompt(r *request, fw firewallCmd) error {
 	old, e := load(r.path)
 	if e != nil {
 		return e
 	}
-	if old.Revision != "" {
+	fwStopped := fw != nil && errors.Is(fw.checkRunning(), errFirewalldStopped)
+	if old.Revision != "" && !fwStopped {
 		return nil
 	}
 	in := bufio.NewScanner(os.Stdin)
@@ -101,24 +102,32 @@ func prompt(r *request) error {
 		return ""
 	}
 	asked := false
-	if r.host == "" {
-		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-		ip, detErr := probe.DetectPublicIPv4(ctx)
-		cancel()
-		if detErr == nil && ip != "" {
-			r.host = ip
-			fmt.Fprintf(os.Stderr, "已自动探测节点外部公网 IPv4: %s\n", ip)
-		} else {
-			r.host = ask("请输入客户端连接的服务器 IPv4 或域名 > ")
+	if old.Revision == "" {
+		if r.host == "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+			ip, detErr := probe.DetectPublicIPv4(ctx)
+			cancel()
+			if detErr == nil && ip != "" {
+				r.host = ip
+				fmt.Fprintf(os.Stderr, "已自动探测节点外部公网 IPv4: %s\n", ip)
+			} else {
+				r.host = ask("请输入客户端连接的服务器 IPv4 或域名 > ")
+				asked = true
+			}
+		}
+		if old.SNI == "" && r.pool == "" && r.target == "" && !r.autoSNI {
+			r.pool = ask("请输入授权域名列表文件路径，每行一个域名 > ")
 			asked = true
+			if r.pool == "" {
+				return errors.New("缺少域名列表")
+			}
 		}
 	}
-	if old.SNI == "" && r.pool == "" && r.target == "" && !r.autoSNI {
-		r.pool = ask("请输入授权域名列表文件路径，每行一个域名 > ")
-		asked = true
-		if r.pool == "" {
-			return errors.New("缺少域名列表")
+	if fwStopped {
+		if !strings.EqualFold(ask("检测到 firewalld 当前未运行，继续操作将自动启动 firewalld 并使现有防火墙策略生效，请确认已放行当前 SSH 等管理端口。继续吗 [y/N] "), "y") {
+			return errors.New("未确认启动 firewalld，已退出")
 		}
+		return nil
 	}
 	if asked && !strings.EqualFold(ask("将按需启动 firewalld、安装并启动 Xray、放行所选 TCP 和可选 UDP 端口。请先确认防火墙允许 SSH 等管理连接。继续吗 [y/N] "), "y") {
 		return errors.New("未确认安装，已退出")
@@ -420,7 +429,7 @@ func Run(args []string, source core.Source) error {
 	if r.sniDir != "" && (!r.autoSNI || r.pool != "") {
 		return errors.New("--sni-dir 需配合 --auto-sni 使用，且与 --sni-file 互斥")
 	}
-	if action == "plan" || (!apply && (action == "prune" || action == "upstream prune" || action == "recover" || action == "uninstall")) {
+	if action == "plan" || (!apply && (action == "prune" || action == "upstream prune" || action == "upstream sync" || action == "recover" || action == "uninstall")) {
 		r.dry = true
 	}
 	if r.jsonPlan && !r.dry {
@@ -470,7 +479,7 @@ func Run(args []string, source core.Source) error {
 	}
 	if action == "up" && !nonInteractive && !r.dry {
 		if info, err := os.Stdin.Stat(); err == nil && info.Mode()&os.ModeCharDevice != 0 {
-			if e := prompt(&r); e != nil {
+			if e := prompt(&r, firewallCLI); e != nil {
 				return e
 			}
 		}

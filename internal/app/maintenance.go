@@ -384,7 +384,7 @@ func (d deployment) uninstallWithOptions(opts uninstallOptions) error {
 			return err
 		}
 		if meshExists {
-			report.Directories = append(report.Directories, cleanupDirItem{Path: meshDir, Action: "remove_if_empty"})
+			report.Directories = append(report.Directories, cleanupDirItem{Path: meshDir, Action: "remove_recursive"})
 		}
 	}
 
@@ -410,6 +410,23 @@ func (d deployment) uninstallWithOptions(opts uninstallOptions) error {
 
 	if !opts.apply {
 		return writeCleanupReport(opts.out, opts.jsonOutput, report)
+	}
+
+	// Best-effort draining notification BEFORE Phase 1/removeCore removes xrayctl-core,
+	// while the REALITY tunnel binary is still installed and verified.
+	if opts.purge && d.service.unit != "" && meshExists && filepath.Dir(d.service.unit) == "/etc/systemd/system" {
+		if id, idErr := mesh.LoadAgentIdentity(meshDir); idErr == nil && !id.IsControlPlane && len(id.ControlPlanes) > 0 {
+			rt := defaultMeshRuntime(d, opts.path)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if dial, cleanup, dErr := rt.dialControlPlane(ctx, id.ControlPlanes[0]); dErr == nil {
+				if ag, agErr := mesh.NewNodeAgent(meshDir, dial); agErr == nil {
+					_ = ag.SendDraining(ctx)
+					ag.Close()
+				}
+				cleanup()
+			}
+			cancel()
+		}
 	}
 
 	// Phase 1: Transactional teardown of active service, managed ports, and state.
@@ -497,21 +514,6 @@ func (d deployment) uninstallWithOptions(opts uninstallOptions) error {
 	if opts.purge && d.service.unit != "" && dirExists && phase2Err == nil {
 		// Clean up cluster state & mesh systemd units if joined.
 		if meshExists {
-			// Best-effort draining notification when purging a live member node.
-			if filepath.Dir(d.service.unit) == "/etc/systemd/system" {
-				if id, idErr := mesh.LoadAgentIdentity(meshDir); idErr == nil && !id.IsControlPlane && len(id.ControlPlanes) > 0 {
-					rt := defaultMeshRuntime(d, opts.path)
-					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-					if dial, cleanup, dErr := rt.dialControlPlane(ctx, id.ControlPlanes[0]); dErr == nil {
-						if ag, agErr := mesh.NewNodeAgent(meshDir, dial); agErr == nil {
-							_ = ag.SendDraining(ctx)
-							ag.Close()
-						}
-						cleanup()
-					}
-					cancel()
-				}
-			}
 			ms := meshSystemd{unitDir: filepath.Dir(d.service.unit), ctl: d.service.ctl, label: d.service.label}
 			if _, rmErr := ms.removeUnits(); rmErr != nil {
 				report.Warnings = append(report.Warnings, fmt.Sprintf("部分集群托管单元移除告警（%v）", rmErr))
@@ -528,6 +530,13 @@ func (d deployment) uninstallWithOptions(opts uninstallOptions) error {
 		}
 		if phase2Err == nil {
 			cleanupStateDirectories(opts.path, dir, &unlock, revReport, unknownDirEntries, &report)
+			if meshExists {
+				// If state dir was retained (e.g. unknown files/skipped revisions),
+				// restore 0700 root:root so _xrayctl-mesh traversal bit is not left behind.
+				if _, statErr := os.Lstat(dir); statErr == nil {
+					restoreStandaloneStateDirMode(opts.path)
+				}
+			}
 		}
 	}
 
@@ -910,6 +919,8 @@ func writeCleanupReport(out io.Writer, jsonOutput bool, report cleanupReport) er
 		switch d.Action {
 		case "remove_if_empty":
 			fmt.Fprintf(&b, "目录 · 清理后将移除 %s\n", d.Path)
+		case "remove_recursive":
+			fmt.Fprintf(&b, "目录 · 将递归移除集群目录 %s\n", d.Path)
 		case "removed":
 			fmt.Fprintf(&b, "目录 · 已移除 %s\n", d.Path)
 		case "retained":
@@ -966,10 +977,8 @@ func (d deployment) pruneWithOptions(opts pruneOptions) error {
 		return fmt.Errorf("状态目录不是普通目录 %s", dir)
 	}
 
-	unlock := func() {}
 	if dirExists {
-		var err error
-		unlock, err = begin(opts.path, !opts.apply)
+		unlock, err := begin(opts.path, !opts.apply)
 		if err != nil {
 			return err
 		}
@@ -1160,7 +1169,7 @@ func verifyRevisionFiles(rev, id string, partial bool) error {
 	files := n.files(b)
 	// Only a prefix of pruneOrder may already have been removed.
 	for _, name := range pruneOrder[len(pruneOrder)-remaining:] {
-		got, err := managedFile(filepath.Join(rev, name))
+		got, err := privateManagedFile(filepath.Join(rev, name))
 		if err != nil {
 			return err
 		}

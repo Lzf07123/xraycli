@@ -318,12 +318,19 @@ func TestControlPlaneEndToEndWithUnixIssuerAndLease(t *testing.T) {
 		t.Fatalf("expected US01 Removed immediately on draining, got %s", st.Nodes[us.id].LeaseState)
 	}
 
-	// 7. Revoke JP01 -> CRL rejects subsequent heartbeats with 403!
+	// 7. Revoke JP01 -> CRL rejects subsequent heartbeats (either at TLS handshake or HTTP 403)!
 	if _, err := cpSrv.RevokeNode("JP01", "compromised"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := jp.agent.Step(ctx); err == nil || !strings.Contains(err.Error(), "吊销") {
-		t.Fatalf("revoked node JP01 heartbeat must fail with revocation error, got: %v", err)
+	if _, _, err := jp.agent.Step(ctx); err == nil || (!strings.Contains(err.Error(), "吊销") && !strings.Contains(err.Error(), "bad certificate")) {
+		t.Fatalf("revoked node JP01 heartbeat must fail with revocation/TLS error, got: %v", err)
+	}
+	// Also revoke TW01 (existing keep-alive connection) -> authenticateMTLS rejects with HTTP 403!
+	if _, err := cpSrv.RevokeNode("TW01", "compromised-keepalive"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := tw.agent.Step(ctx); err == nil || (!strings.Contains(err.Error(), "吊销") && !strings.Contains(err.Error(), "bad certificate")) {
+		t.Fatalf("revoked node TW01 heartbeat must fail with revocation/TLS error, got: %v", err)
 	}
 }
 
@@ -467,7 +474,7 @@ subscriptions:
 	}))
 	defer mockSubStore.Close()
 
-	client := &SubStoreClient{}
+	client := &SubStoreClient{AllowInsecureForTest: true}
 	backend := SubStoreBackend{
 		BackendURL: mockSubStore.URL + "/secret-api",
 		Timeout:    Duration{5 * time.Second},
@@ -767,7 +774,7 @@ func TestSubStoreRecognitionTextPlainJSONWholeFileAndFallback(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client := &SubStoreClient{}
+	client := &SubStoreClient{AllowInsecureForTest: true}
 	// Also test backendUrl normalization when user appends /api or /api/subs.
 	backend := SubStoreBackend{
 		BackendURL: srv.URL + "/sec/api/subs",

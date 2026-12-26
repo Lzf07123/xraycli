@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -87,17 +90,28 @@ func AggregateSubscription(csub CompiledSubscription, records []ClusterNodeRecor
 		return agg, nil
 	}
 
-	// Collect ONLY verified published routes from active (Ready/Suspect) nodes.
+	// Collect ONLY verified published routes from active (Ready/Suspect) nodes,
+	// sorted deterministically by NodeID and strictly bound to rec.NodeID.
+	sortedRecs := slices.Clone(records)
+	slices.SortFunc(sortedRecs, func(a, b ClusterNodeRecord) int {
+		return strings.Compare(a.NodeID, b.NodeID)
+	})
 	bySemantic := make(map[SemanticRouteKey]PublishedRoute)
 	byStatic := make(map[string]PublishedRoute) // entryNodeID|entryProto|staticName
-	for _, rec := range records {
-		if rec.LeaseState != LeaseReady && rec.LeaseState != LeaseSuspect {
+	for _, rec := range sortedRecs {
+		if rec.Role == RoleNone || (rec.LeaseState != LeaseReady && rec.LeaseState != LeaseSuspect) {
 			continue
 		}
 		for _, pr := range rec.Status.PublishedRoutes {
-			if pr.Host == "" || pr.Port <= 0 {
+			if pr.Host == "" || pr.Port <= 0 || pr.Port > 65535 {
 				continue
 			}
+			// Never allow one node to publish or overwrite another node's routes.
+			if pr.EntryNodeID != rec.NodeID {
+				continue
+			}
+			pr.EntryNodeName = rec.NodeName
+			pr.EntryRole = rec.Role
 			bySemantic[pr.SemanticKey()] = pr
 			if pr.ExitKind == "static" {
 				byStatic[pr.EntryNodeID+"|"+pr.EntryProtocol+"|"+pr.ExitKey] = pr
@@ -331,8 +345,9 @@ func formatVLESSURI(r PublishedRoute, mlkem bool) string {
 func formatHy2URI(r PublishedRoute) string {
 	q := url.Values{"sni": {r.SNI}}
 	if r.Pin != "" {
+		// Emit pinSHA256 WITHOUT insecure=1 so non-pinning clients/converters
+		// cannot silently downgrade TLS verification to skip-cert-verify.
 		q.Set("pinSHA256", r.Pin)
-		q.Set("insecure", "1")
 	}
 	u := url.URL{
 		Scheme:   "hysteria2",
@@ -372,7 +387,7 @@ func SaveSubscriptionSnapshot(meshDir string, agg AggregatedSubscription) (strin
 
 func LoadSubPushMetaMap(meshDir string) (map[string]SubPushMeta, error) {
 	path := filepath.Join(meshDir, "subscriptions", "meta.json")
-	data, err := os.ReadFile(path)
+	data, err := ReadFileSafe(path, MaxMeshStateFileSize)
 	if os.IsNotExist(err) {
 		return map[string]SubPushMeta{}, nil
 	}
@@ -397,6 +412,27 @@ func SaveSubPushMetaMap(meshDir string, m map[string]SubPushMeta) error {
 	return WriteFileAtomic(filepath.Join(subDir, "meta.json"), MarshalPrettyJSON(m), 0600)
 }
 
+// UpdateSubPushMetaMap executes fn under an exclusive cross-process lock on subscriptions/meta.json.lock.
+func UpdateSubPushMetaMap(meshDir string, fn func(map[string]SubPushMeta) error) error {
+	subDir := filepath.Join(meshDir, "subscriptions")
+	if err := os.MkdirAll(subDir, 0700); err != nil {
+		return err
+	}
+	unlock, err := LockFile(filepath.Join(subDir, "meta.json.lock"), 0600)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	m, err := LoadSubPushMetaMap(meshDir)
+	if err != nil {
+		return err
+	}
+	if err := fn(m); err != nil {
+		return err
+	}
+	return SaveSubPushMetaMap(meshDir, m)
+}
+
 // --- External Sub-Store Lossless GET -> Merge -> PATCH Client ---
 
 type SubStoreInspectResult struct {
@@ -413,7 +449,52 @@ type SubStoreInspectResult struct {
 }
 
 type SubStoreClient struct {
-	HTTPClient *http.Client
+	HTTPClient           *http.Client
+	AllowInsecureForTest bool // Only for loopback httptest servers in unit tests.
+}
+
+func isAllowedSubStoreIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return false
+	}
+	if ip.Is4() {
+		return IsPublicMeshIPv4(ip)
+	}
+	return ip.IsGlobalUnicast()
+}
+
+func subStoreSecretList(backend SubStoreBackend) []string {
+	secrets := make([]string, 0, len(backend.Headers)+2)
+	if backend.BackendURL != "" {
+		secrets = append(secrets, backend.BackendURL)
+		if norm := normalizeSubStoreBaseURL(backend.BackendURL); norm != "" && norm != backend.BackendURL {
+			secrets = append(secrets, norm)
+		}
+	}
+	for _, v := range backend.Headers {
+		if len(v) >= 6 {
+			secrets = append(secrets, v)
+		}
+	}
+	return secrets
+}
+
+// SanitizeSubStoreError strips secret URLs (including Go *url.Error.URL) and
+// custom backend auth headers before returning or persisting any Sub-Store error.
+func SanitizeSubStoreError(err error, backend SubStoreBackend) error {
+	if err == nil {
+		return nil
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) && ue.Err != nil {
+		msg := SanitizeMessage(ue.Err.Error(), subStoreSecretList(backend)...)
+		if ue.Op != "" {
+			return fmt.Errorf("%s 请求失败: %s", ue.Op, msg)
+		}
+		return errors.New(msg)
+	}
+	return errors.New(SanitizeMessage(err.Error(), subStoreSecretList(backend)...))
 }
 
 func (c *SubStoreClient) httpClient(timeout time.Duration) *http.Client {
@@ -423,19 +504,83 @@ func (c *SubStoreClient) httpClient(timeout time.Duration) *http.Client {
 	if timeout <= 0 {
 		timeout = 15 * time.Second
 	}
-	return &http.Client{
-		Timeout: timeout,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 10 {
-				return fmt.Errorf("重定向次数过多")
+	dialer := &net.Dialer{Timeout: min(timeout, 10*time.Second), KeepAlive: 30 * time.Second}
+	allowInsecure := c != nil && c.AllowInsecureForTest
+	tr := &http.Transport{
+		Proxy: nil,
+		TLSClientConfig: &tls.Config{
+			MinVersion: tls.VersionTLS12,
+		},
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: timeout,
+		IdleConnTimeout:       30 * time.Second,
+		MaxIdleConns:          4,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if allowInsecure {
+				return dialer.DialContext(ctx, network, addr)
 			}
-			// Never silently downgrade PATCH to GET on HTTP 301/302/303 redirects!
-			if len(via) > 0 && via[0].Method == http.MethodPatch && req.Method != http.MethodPatch {
-				return fmt.Errorf("PATCH 请求被重定向并降级为 %s（请检查 backendUrl 是否存在路径或协议重定向）", req.Method)
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
 			}
-			return nil
+			ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+			if err != nil {
+				return nil, err
+			}
+			if len(ips) == 0 {
+				return nil, errors.New("DNS 未返回有效地址")
+			}
+			var allowed []netip.Addr
+			for _, ip := range ips {
+				if !isAllowedSubStoreIP(ip) {
+					return nil, fmt.Errorf("拒绝连接非公网/内网地址 %s", ip.String())
+				}
+				allowed = append(allowed, ip)
+			}
+			var lastErr error
+			for _, ip := range allowed {
+				conn, dErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+				if dErr == nil {
+					return conn, nil
+				}
+				lastErr = dErr
+			}
+			return nil, lastErr
 		},
 	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return errors.New("外部 Sub-Store 拒绝跟随重定向（请检查 backendUrl 路径与协议配置）")
+		},
+	}
+}
+
+func (c *SubStoreClient) validateEndpointScheme(endpoint string) error {
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Host == "" {
+		return errors.New("外部 Sub-Store 地址无效")
+	}
+	if u.Scheme != "https" && !(c != nil && c.AllowInsecureForTest && u.Scheme == "http") {
+		return errors.New("外部 Sub-Store 地址必须使用 https://")
+	}
+	return nil
+}
+
+func applySubStoreHeaders(req *http.Request, headers map[string]string, isPatch bool) {
+	// Apply validated custom headers first so protocol headers cannot be clobbered.
+	for k, v := range headers {
+		if !headerNamePat.MatchString(k) || reservedSubStore[strings.ToLower(k)] {
+			continue
+		}
+		req.Header.Set(k, v)
+	}
+	if isPatch {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "xrayctl")
 }
 
 func normalizeSubStoreBaseURL(raw string) string {
@@ -498,18 +643,27 @@ type subStoreEnvelope struct {
 }
 
 func (e subStoreEnvelope) errorDetail() string {
+	var raw string
 	if e.Error != nil {
 		if msg := strings.TrimSpace(e.Error.Message); msg != "" {
 			if code := strings.TrimSpace(e.Error.Code); code != "" {
-				return code + ": " + msg
+				raw = code + ": " + msg
+			} else {
+				raw = msg
 			}
-			return msg
-		}
-		if code := strings.TrimSpace(e.Error.Code); code != "" {
-			return code
+		} else if code := strings.TrimSpace(e.Error.Code); code != "" {
+			raw = code
 		}
 	}
-	return strings.TrimSpace(e.Message)
+	if raw == "" {
+		raw = strings.TrimSpace(e.Message)
+	}
+	clean := StripControlChars(raw)
+	runes := []rune(clean)
+	if len(runes) > 256 {
+		clean = string(runes[:256]) + "..."
+	}
+	return clean
 }
 
 func looksLikeHTML(trimmed []byte) bool {
@@ -578,23 +732,29 @@ func decodeSubStoreResponse(resp *http.Response, body []byte, op string) (subSto
 }
 
 func (c *SubStoreClient) doGetRaw(ctx context.Context, backend SubStoreBackend, endpoint string) (*http.Response, []byte, error) {
+	if err := c.validateEndpointScheme(endpoint); err != nil {
+		return nil, nil, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, SanitizeSubStoreError(err, backend)
 	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "xrayctl")
-	for k, v := range backend.Headers {
-		req.Header.Set(k, v)
+	applySubStoreHeaders(req, backend.Headers, false)
+	client := c.httpClient(backend.Timeout.Duration)
+	if tr, ok := client.Transport.(*http.Transport); ok && (c == nil || c.HTTPClient == nil) {
+		defer tr.CloseIdleConnections()
 	}
-	resp, err := c.httpClient(backend.Timeout.Duration).Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
-		return nil, nil, fmt.Errorf("连接外部 Sub-Store 失败（请检查网络与地址配置），%w", err)
+		return nil, nil, fmt.Errorf("连接外部 Sub-Store 失败（请检查网络与地址配置），%w", SanitizeSubStoreError(err, backend))
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxMeshStateFileSize))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxMeshStateFileSize+1))
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, SanitizeSubStoreError(err, backend)
+	}
+	if int64(len(body)) > MaxMeshStateFileSize {
+		return nil, nil, fmt.Errorf("外部 Sub-Store 响应超过大小上限 (%d 字节)", MaxMeshStateFileSize)
 	}
 	return resp, body, nil
 }
@@ -768,6 +928,7 @@ func (c *SubStoreClient) Push(ctx context.Context, backend SubStoreBackend, agg 
 
 	inspected, err := c.Inspect(ctx, backend, agg.TargetKind, agg.Name)
 	if err != nil {
+		err = SanitizeSubStoreError(err, backend)
 		if meta != nil {
 			meta.LastError = err.Error()
 		}
@@ -787,19 +948,28 @@ func (c *SubStoreClient) Push(ctx context.Context, backend SubStoreBackend, agg 
 	}
 
 	endpoint := subStorePatchEndpoint(backend, agg.TargetKind, agg.Name)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, endpoint, bytes.NewReader(patchBody))
-	if err != nil {
+	if err := c.validateEndpointScheme(endpoint); err != nil {
+		if meta != nil {
+			meta.LastError = err.Error()
+		}
 		return false, err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "xrayctl")
-	for k, v := range backend.Headers {
-		req.Header.Set(k, v)
-	}
-	resp, err := c.httpClient(backend.Timeout.Duration).Do(req)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, endpoint, bytes.NewReader(patchBody))
 	if err != nil {
-		err = fmt.Errorf("推送外部 Sub-Store PATCH 失败，%w", err)
+		err = SanitizeSubStoreError(err, backend)
+		if meta != nil {
+			meta.LastError = err.Error()
+		}
+		return false, err
+	}
+	applySubStoreHeaders(req, backend.Headers, true)
+	client := c.httpClient(backend.Timeout.Duration)
+	if tr, ok := client.Transport.(*http.Transport); ok && (c == nil || c.HTTPClient == nil) {
+		defer tr.CloseIdleConnections()
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		err = fmt.Errorf("推送外部 Sub-Store PATCH 失败，%w", SanitizeSubStoreError(err, backend))
 		if meta != nil {
 			meta.LastError = err.Error()
 		}
@@ -814,12 +984,24 @@ func (c *SubStoreClient) Push(ctx context.Context, backend SubStoreBackend, agg 
 		}
 		return false, err
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxMeshStateFileSize))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxMeshStateFileSize+1))
 	if err != nil {
+		err = SanitizeSubStoreError(err, backend)
+		if meta != nil {
+			meta.LastError = err.Error()
+		}
+		return false, err
+	}
+	if int64(len(body)) > MaxMeshStateFileSize {
+		err = fmt.Errorf("外部 Sub-Store PATCH 响应超过大小上限 (%d 字节)", MaxMeshStateFileSize)
+		if meta != nil {
+			meta.LastError = err.Error()
+		}
 		return false, err
 	}
 	env, err := decodeSubStoreResponse(resp, body, "PATCH")
 	if err != nil {
+		err = SanitizeSubStoreError(err, backend)
 		if meta != nil {
 			meta.LastError = err.Error()
 		}

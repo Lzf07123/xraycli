@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"xrayctl/internal/mesh"
 )
@@ -81,10 +82,11 @@ func runComplete(args []string, out io.Writer) error {
 
 func writeCompletionOutput(out io.Writer, items []compItem, directive compDirective) {
 	for _, item := range items {
-		if item.Value == "" || strings.ContainsAny(item.Value, "\r\n\t") {
+		if item.Value == "" || strings.IndexFunc(item.Value, unicode.IsControl) >= 0 {
 			continue
 		}
 		desc := strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(item.Desc)
+		desc = mesh.StripControlChars(desc)
 		if desc != "" {
 			fmt.Fprintf(out, "%s\t%s\n", item.Value, desc)
 		} else {
@@ -641,8 +643,24 @@ func completionActiveZones(ctx context.Context) ([]string, error) {
 	return parseActiveZones(string(out), false)
 }
 
-func (env completionEnv) meshNodeItems() []compItem {
+func (env completionEnv) canReadMeshState() bool {
 	if env.statePath == "" {
+		return false
+	}
+	if env.checkRoot {
+		if os.Geteuid() != 0 {
+			return false
+		}
+		if err := preparePath(env.statePath, true); err != nil {
+			return false
+		}
+	}
+	info, err := os.Lstat(meshDirForState(env.statePath))
+	return err == nil && info.IsDir()
+}
+
+func (env completionEnv) meshNodeItems() []compItem {
+	if !env.canReadMeshState() {
 		return nil
 	}
 	cpSrv, err := mesh.NewControlPlaneServer(meshDirForState(env.statePath), nil)
@@ -652,9 +670,16 @@ func (env completionEnv) meshNodeItems() []compItem {
 	st := cpSrv.StateSnapshot()
 	var items []compItem
 	for _, rec := range st.Nodes {
+		if !mesh.NodeNamePattern.MatchString(rec.NodeName) {
+			continue
+		}
 		items = append(items, compItem{
 			Value: rec.NodeName,
-			Desc:  fmt.Sprintf("%s · %s · %s · %s", formatHostOrDash(rec.Status.Host), rec.Role, rec.Region, rec.LeaseState),
+			Desc: fmt.Sprintf("%s · %s · %s · %s",
+				mesh.StripControlChars(formatHostOrDash(rec.Status.Host)),
+				mesh.StripControlChars(string(rec.Role)),
+				mesh.StripControlChars(rec.Region),
+				mesh.StripControlChars(string(rec.LeaseState))),
 		})
 	}
 	slices.SortFunc(items, func(a, b compItem) int { return strings.Compare(a.Value, b.Value) })
@@ -662,7 +687,7 @@ func (env completionEnv) meshNodeItems() []compItem {
 }
 
 func (env completionEnv) meshSubItems() []compItem {
-	if env.statePath == "" {
+	if !env.canReadMeshState() {
 		return nil
 	}
 	spec, err := mesh.LoadClusterSpecFile(filepath.Join(meshDirForState(env.statePath), "cluster.yaml"))
@@ -671,16 +696,20 @@ func (env completionEnv) meshSubItems() []compItem {
 	}
 	items := make([]compItem, 0, len(spec.Subscriptions))
 	for _, sub := range spec.Subscriptions {
+		name := mesh.StripControlChars(sub.Name)
+		if name == "" {
+			continue
+		}
 		items = append(items, compItem{
-			Value: sub.Name,
-			Desc:  fmt.Sprintf("%s · %s", sub.TargetKind, sub.Format),
+			Value: name,
+			Desc:  fmt.Sprintf("%s · %s", mesh.StripControlChars(sub.TargetKind), mesh.StripControlChars(sub.Format)),
 		})
 	}
 	return items
 }
 
 func (env completionEnv) meshTokenItems() []compItem {
-	if env.statePath == "" {
+	if !env.canReadMeshState() {
 		return nil
 	}
 	store, err := mesh.LoadTokenStore(filepath.Join(meshDirForState(env.statePath), "tokens.json"))
@@ -691,9 +720,13 @@ func (env completionEnv) meshTokenItems() []compItem {
 	var items []compItem
 	for _, rec := range store.Tokens {
 		if rec.Status(now) == "active" {
+			id := mesh.StripControlChars(rec.ID)
+			if id == "" {
+				continue
+			}
 			items = append(items, compItem{
-				Value: rec.ID,
-				Desc:  fmt.Sprintf("角色 %s · 已用 %d/%d", strings.Join(rec.AllowedRoles, ","), rec.UsedCount, rec.MaxUses),
+				Value: id,
+				Desc:  fmt.Sprintf("角色 %s · 已用 %d/%d", mesh.StripControlChars(strings.Join(rec.AllowedRoles, ",")), rec.UsedCount, rec.MaxUses),
 			})
 		}
 	}

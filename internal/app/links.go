@@ -166,6 +166,7 @@ func (n *node) prepareLinks(r request) error {
 	old := n.Links
 	n.Links = make(map[string]linkIdentity, len(paths))
 	taken := make(map[string]bool)
+	isNew := make(map[string]bool, len(paths))
 	rotate := r.rotateHy2Password
 	if rotate != "" && rotate != directRoute && !n.hasUpstream(rotate) || rotate == directRoute && n.directMode() == directOff {
 		return errors.New("--rotate-hy2-password 请指定已启用的上游名称或 @direct")
@@ -179,13 +180,16 @@ func (n *node) prepareLinks(r request) error {
 				link = restored
 			}
 		}
+		if link.Suffix == "" {
+			isNew[key] = true
+		}
 		full := n.linkBase(p.protocol, p.name) + "-" + link.Suffix
 		if link.Suffix != "" && !taken[full] {
 			taken[full] = true
 		} else {
 			link.Suffix = ""
 		}
-		if p.protocol == hy2 && rotate == p.name || !p.emergency() {
+		if p.protocol == hy2 && rotate == p.name {
 			link.Auth = ""
 		}
 		n.Links[key] = link
@@ -206,7 +210,10 @@ func (n *node) prepareLinks(r request) error {
 				link.Suffix, taken[full] = suffix, true
 			}
 		}
-		if link.Auth == "" && p.emergency() {
+		// Generate independent CSPRNG credentials for all Hy2/emergency links
+		// and for every newly created non-default VLESS route so removing and
+		// re-adding an upstream name never resurrects a revoked client UUID.
+		if link.Auth == "" && (p.emergency() || (p.protocol == vless && n.routeKey(p.name) != defaultRoute && isNew[key])) {
 			var secret [32]byte
 			if _, err := rand.Read(secret[:]); err != nil {
 				return err
@@ -214,8 +221,6 @@ func (n *node) prepareLinks(r request) error {
 			if p.protocol == hy2 {
 				link.Auth = base64.RawURLEncoding.EncodeToString(secret[:])
 			} else {
-				// A VLESS link to an emergency exit must not silently repurpose
-				// a previously distributed daily or direct credential.
 				link.Auth = formatUUID(secret[:])
 			}
 		}
