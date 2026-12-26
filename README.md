@@ -3,13 +3,13 @@
 [![主分支构建与发布](https://img.shields.io/github/actions/workflow/status/Lzf07123/xrayctl/ci.yml?branch=main&label=CI%2FCD&logo=githubactions&logoColor=white)](https://github.com/Lzf07123/xrayctl/actions/workflows/ci.yml)
 [![最新发布版本](https://img.shields.io/github/v/release/Lzf07123/xrayctl?sort=date&logo=github&color=2563eb)](https://github.com/Lzf07123/xrayctl/releases/latest)
 [![Go 版本](https://img.shields.io/github/go-mod/go-version/Lzf07123/xrayctl?logo=go&logoColor=white&color=007d9c)](go.mod)
-[![内置 Xray-core v26.11.9](https://img.shields.io/badge/Xray--core-v26.11.9-6254bc)](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9)
+[![内置 Xray-core v26.12.22](https://img.shields.io/badge/Xray--core-v26.12.22-6254bc)](https://github.com/XTLS/Xray-core/releases/tag/v26.12.22)
 [![Linux amd64 和 arm64](https://img.shields.io/badge/Linux-amd64%20%7C%20arm64-374151?logo=linux&logoColor=white)](docs/installation.md#检查服务器)
 [![开源协议 MIT](https://img.shields.io/badge/License-MIT-16a34a)](LICENSE)
 
-面向 RHEL 系 Linux 服务器的 **Xray-core 单机部署与多机集群声明式编排 CLI**。单文件静态分发（内置 Xray-core v26.11.9），负责端口与 SNI 优选、systemd 与 firewalld 事务化管理、服务端中转（VLESS / Hysteria2 / SOCKS5 / HTTP(S)）、故障诊断与一键完整清理；并支持 Kubernetes 风格的多机集群自动发现、YAML 订阅驱动协议编排、可观测收敛闭环与外部 Sub-Store 无损推送。
+面向 RHEL 系 Linux 服务器的 **Xray-core 单机部署与多机集群声明式编排 CLI**。单文件静态分发（内置 Xray-core v26.12.22），负责端口与 SNI 优选、systemd 与 firewalld 事务化管理、服务端中转（VLESS / Hysteria2 / SOCKS5 / HTTP(S)）、故障诊断与一键完整清理；并支持 Kubernetes 风格的多机集群自动发现、YAML 订阅驱动协议编排、可观测收敛闭环与外部 Sub-Store 无损推送。
 
-[下载发布版](https://github.com/Lzf07123/xrayctl/releases) · [安装与升级](docs/installation.md) · [命令与故障处理](docs/operations.md) · [集群编排设计](docs/集群自动发现与声明式编排设计方案.md) · [架构与恢复](docs/Xray-CLI-设计方案.md) · [开发与发布](docs/development.md)
+[下载发布版](https://github.com/Lzf07123/xrayctl/releases) · [安装与升级](docs/installation.md) · [命令与故障处理](docs/operations.md) · [集群编排设计](docs/集群自动发现与声明式编排设计方案.md) · [架构与恢复](docs/Xray-CLI-设计方案.md) · [安全公告与 SBOM](docs/security-advisories.md) · [开发与发布](docs/development.md)
 
 ---
 
@@ -30,7 +30,7 @@
 
 支持 **RHEL、Rocky Linux、AlmaLinux、CentOS / Stream、Oracle Linux**（需要 root、systemd ≥ 239、firewalld、系统 CA 证书与可用 DNS；启用 SELinux 时需要 `restorecon`）。在服务器上运行 `uname -m` 选择对应架构：
 
-| 服务器架构 | 单文件程序（内置 Xray-core v26.11.9） | SHA-256 |
+| 服务器架构 | 单文件程序（内置 Xray-core v26.12.22） | SHA-256 |
 | --- | --- | --- |
 | `x86_64` | [xrayctl-linux-amd64](https://github.com/Lzf07123/xrayctl/releases/latest/download/xrayctl-linux-amd64) | [校验文件](https://github.com/Lzf07123/xrayctl/releases/latest/download/xrayctl-linux-amd64.sha256) |
 | `aarch64` | [xrayctl-linux-arm64](https://github.com/Lzf07123/xrayctl/releases/latest/download/xrayctl-linux-arm64) | [校验文件](https://github.com/Lzf07123/xrayctl/releases/latest/download/xrayctl-linux-arm64.sha256) |
@@ -120,6 +120,7 @@ sudo /usr/local/bin/xrayctl status --json=false
 - [命令详解与故障处理](docs/operations.md)
 - [集群自动发现、协议编排与声明式上游维护设计方案](docs/集群自动发现与声明式编排设计方案.md)
 - [现有架构、事务提交与恢复机制](docs/Xray-CLI-设计方案.md)
+- [核心依赖、安全公告与 SBOM 说明](docs/security-advisories.md)
 - [源码开发、测试与发布流程](docs/development.md)
 
 ---

@@ -32,11 +32,13 @@ type meshNodeConfig struct {
 	ClusterID   string `json:"cluster_id"`
 	NodeID      string `json:"node_id"`
 	NodeName    string `json:"node_name"`
+	Role        string `json:"role,omitempty"`
 	ControlPort int    `json:"control_port,omitempty"`
 	ControlUUID string `json:"control_uuid,omitempty"`
 	ExitUUID    string `json:"exit_uuid,omitempty"`
 	ExitHy2Auth string `json:"exit_hy2_auth,omitempty"`
 	NoProxy     bool   `json:"no_proxy,omitempty"`
+	DenyDirect  bool   `json:"deny_direct,omitempty"`
 }
 
 type node struct {
@@ -195,7 +197,7 @@ func (up upstream) outbound() object {
 		return up.proxyOutbound()
 	}
 	return object{
-		"protocol": "vless", "settings": object{"address": up.Host, "port": up.Port, "id": up.UUID, "flow": flow, "encryption": "none"},
+		"protocol": "vless", "settings": object{"address": up.dialAddress(), "port": up.Port, "id": up.UUID, "flow": flow, "encryption": "none"},
 		"streamSettings": stream(object{"serverName": up.SNI, "password": up.Public, "shortId": up.ShortID, "fingerprint": "chrome"}),
 	}
 }
@@ -294,7 +296,10 @@ func (n node) render() (bundle, error) {
 	}
 	log := object{"loglevel": "warning", "access": "none"}
 	server := object{"log": log}
-	var users, hyUsers, outbounds, rules []object
+	users := []object{}
+	hyUsers := []object{}
+	var outbounds []object
+	rules := []object{}
 	if err := n.checkRoutes(); err != nil {
 		return bundle{}, err
 	}
@@ -350,7 +355,9 @@ func (n node) render() (bundle, error) {
 				})
 			}
 			// Cluster-dedicated forced-direct exit credential (loop-free by design, excluded from client exports).
-			if !n.Mesh.NoProxy && n.Mesh.ExitUUID != "" {
+			// Double-check authoritative role so downgraded nodes can never render mesh-exit users.
+			canExit := n.Mesh.Role == "" || mesh.CanProvideExit(n.Mesh.Role)
+			if !n.Mesh.NoProxy && canExit && n.Mesh.ExitUUID != "" {
 				users = append(users, object{"id": n.Mesh.ExitUUID, "flow": flow, "email": mesh.ExitUserEmail})
 				exitEmails := []string{mesh.ExitUserEmail}
 				if n.Hy2 != nil && n.Mesh.ExitHy2Auth != "" {

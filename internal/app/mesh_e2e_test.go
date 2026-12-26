@@ -597,6 +597,9 @@ func TestMeshEdgeCasesPreflightIsolationUDPFallbackClearAndRollback(t *testing.T
 		Maintenance: mesh.DefaultMaintenanceConfig(),
 	}
 	spec.DesiredHash = spec.ComputeHash()
+	if err := mesh.SignNodeSpec(&spec, id.ServerCertPEM, id.ServerKeyPEM); err != nil {
+		t.Fatal(err)
+	}
 	_ = mesh.SaveAgentSpec(cpRT.meshDir(), spec)
 
 	syncRes, err := cpRT.dep.reconcileMeshNode(cpRT.statePath, true, true, cpRT.subClient)
@@ -643,6 +646,9 @@ func TestMeshEdgeCasesPreflightIsolationUDPFallbackClearAndRollback(t *testing.T
 	badSpec.DesiredGen = 9
 	badSpec.AllowDirect = false
 	badSpec.DesiredHash = badSpec.ComputeHash()
+	if err := mesh.SignNodeSpec(&badSpec, id.ServerCertPEM, id.ServerKeyPEM); err != nil {
+		t.Fatal(err)
+	}
 	_ = mesh.SaveAgentSpec(cpRT.meshDir(), badSpec)
 	failRes, err := cpRT.dep.reconcileMeshNode(cpRT.statePath, true, true, cpRT.subClient)
 	if err == nil || failRes.Phase != mesh.PhaseFailed {
@@ -685,6 +691,9 @@ func TestRealXrayControlOverRealityFullBootstrapAndHeartbeat(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = mesh.WriteFileAtomic(filepath.Join(cpMeshDir, "ca.key.json"), mesh.MarshalPrettyJSON(ca), 0600)
+	if err := mesh.InitRevokedStore(filepath.Join(cpMeshDir, "revoked.json")); err != nil {
+		t.Fatal(err)
+	}
 	srvCert, srvKey, err := mesh.IssueServerCertificate(ca)
 	if err != nil {
 		t.Fatal(err)

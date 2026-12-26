@@ -140,10 +140,17 @@ func verifyConfigs(path string, b bundle) error {
 		out := &limitedBuffer{max: 8 << 10}
 		cmd.Stdout = io.Discard
 		cmd.Stderr = out
-		cmd.Dir = filepath.Dir(path)
-		cmd.SysProcAttr = unprivilegedClientProcess(path, false)
+		attr, attrErr := unprivilegedClientProcess(path, false)
+		if attrErr != nil {
+			cancel()
+			return fmt.Errorf("%s配置校验中止，%w", c.name, attrErr)
+		}
+		cmd.SysProcAttr = attr
 		if runtime.GOOS == "linux" {
-			cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
+			cmd.Dir = "/"
+			cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/nonexistent"}
+		} else {
+			cmd.Dir = filepath.Dir(path)
 		}
 		err := cmd.Run()
 		cancel()

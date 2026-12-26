@@ -28,19 +28,23 @@ type LocalUpstreamSnapshot struct {
 
 // LocalNodeSnapshot describes the node's current active state for planning.
 type LocalNodeSnapshot struct {
-	NodeID        string
-	NodeName      string
-	Region        string
-	Role          string
-	Port          int
-	Hy2Enabled    bool
-	Hy2Port       int
-	Hy2SelfSigned bool
-	Hy2ExpiresAt  time.Time
-	AllowDirect   bool
-	Upstreams     []LocalUpstreamSnapshot
-	Links         map[string]TombstoneLink // key: "vless/<name>" or "hy2/<name>"
-	LastRestartAt time.Time
+	NodeID         string
+	NodeName       string
+	Region         string
+	Role           string
+	Port           int
+	Hy2Enabled     bool
+	Hy2Port        int
+	Hy2SelfSigned  bool
+	Hy2ExpiresAt   time.Time
+	AllowDirect    bool
+	DenyDirect     bool
+	NoProxy        bool
+	HasExitUUID    bool
+	HasExitHy2Auth bool
+	Upstreams      []LocalUpstreamSnapshot
+	Links          map[string]TombstoneLink // key: "vless/<name>" or "hy2/<name>"
+	LastRestartAt  time.Time
 }
 
 type ReconcileHy2Action string
@@ -65,8 +69,11 @@ type ReconcilePlan struct {
 	Hy2PortMode       string
 	Hy2FallbackRange  string
 	TargetAllowDirect bool
+	DenyDirect        bool
 	ExposeExit        bool
 	ExposeHy2Exit     bool
+	ExitRevoked       bool
+	RevokedRemoved    bool
 	NoProxy           bool
 	KeptStatic        []LocalUpstreamSnapshot
 	ManagedUpstreams  []PlannedUpstream
@@ -99,6 +106,27 @@ func PlanLocalReconcile(
 		ExposeHy2Exit:     spec.ExposeHy2Exit,
 		NoProxy:           spec.NoProxy,
 		RestoredLinks:     make(map[string]TombstoneLink),
+	}
+	// Enforce authoritative role boundaries regardless of stale spec flags.
+	if spec.Role != "" && ValidNodeRole(spec.Role) {
+		if spec.Role == RoleNone {
+			plan.NoProxy = true
+		}
+		if !CanProvideExit(spec.Role) {
+			plan.ExposeExit = false
+			plan.ExposeHy2Exit = false
+		}
+	}
+	if plan.NoProxy {
+		plan.ExposeExit = false
+		plan.ExposeHy2Exit = false
+		plan.TargetAllowDirect = false
+	}
+	revokedSet := make(map[string]bool, len(spec.RevokedPeerIDs))
+	for _, rid := range spec.RevokedPeerIDs {
+		if rid != "" {
+			revokedSet[rid] = true
+		}
 	}
 	if plan.Hy2PortMode == "" {
 		plan.Hy2PortMode = "same"
@@ -152,37 +180,57 @@ func PlanLocalReconcile(
 		}
 	}
 
-	// 3. Reconcile managed upstreams (respecting LocalPolicy).
-	if !policy.AutoEnabled() {
-		// Keep existing managed upstreams as-is when local auto sync is off.
+	// 3. Reconcile managed upstreams (respecting LocalPolicy and role boundaries).
+	roleAllowsUpstreams := !plan.NoProxy && (spec.Role == "" || CanConsumeUpstreams(spec.Role))
+	if !roleAllowsUpstreams {
+		// Role no longer consumes cluster upstreams (e.g. relay -> exit or role=none):
+		// strip all mesh-managed upstreams cleanly without triggering LastUpstreamGuard.
 		for _, up := range snap.Upstreams {
 			if up.Source == "mesh" {
-				plan.ManagedUpstreams = append(plan.ManagedUpstreams, PlannedUpstream{
-					DesiredUpstream: DesiredUpstream{
-						Name:     up.Name,
-						PeerID:   up.PeerID,
-						PeerName: up.PeerName,
-						PeerGen:  up.PeerGen,
-						Protocol: up.Protocol,
-						Endpoint: ExitEndpoint{
-							Protocol:  up.Protocol,
-							Host:      up.Host,
-							Port:      up.Port,
-							SNI:       up.SNI,
-							UUID:      up.UUID,
-							PublicKey: up.Public,
-							ShortID:   up.ShortID,
-							Auth:      up.Auth,
-							Pin:       up.Pin,
-						},
-					},
-					FinalName: up.Name,
-					Changed:   false,
-				})
+				plan.RemovedManaged = append(plan.RemovedManaged, up)
+				if revokedSet[up.PeerID] {
+					plan.RevokedRemoved = true
+				}
+				plan.HasChanges = true
 			}
 		}
+	} else if !policy.AutoEnabled() {
+		// Keep existing non-revoked managed upstreams as-is when local auto sync is off.
+		for _, up := range snap.Upstreams {
+			if up.Source != "mesh" {
+				continue
+			}
+			if revokedSet[up.PeerID] {
+				plan.RemovedManaged = append(plan.RemovedManaged, up)
+				plan.RevokedRemoved = true
+				plan.HasChanges = true
+				continue
+			}
+			plan.ManagedUpstreams = append(plan.ManagedUpstreams, PlannedUpstream{
+				DesiredUpstream: DesiredUpstream{
+					Name:     up.Name,
+					PeerID:   up.PeerID,
+					PeerName: up.PeerName,
+					PeerGen:  up.PeerGen,
+					Protocol: up.Protocol,
+					Endpoint: ExitEndpoint{
+						Protocol:  up.Protocol,
+						Host:      up.Host,
+						Port:      up.Port,
+						SNI:       up.SNI,
+						UUID:      up.UUID,
+						PublicKey: up.Public,
+						ShortID:   up.ShortID,
+						Auth:      up.Auth,
+						Pin:       up.Pin,
+					},
+				},
+				FinalName: up.Name,
+				Changed:   false,
+			})
+		}
 	} else {
-		filtered := filterDesiredUpstreams(snap, spec, policy)
+		filtered := filterDesiredUpstreams(snap, spec, policy, revokedSet)
 		maxCap := spec.Maintenance.MaxUpstreamsPerNode
 		if maxCap <= 0 {
 			maxCap = 16
@@ -259,25 +307,41 @@ func PlanLocalReconcile(
 			key := up.PeerID + "|" + up.Protocol
 			if !desiredKeys[key] {
 				plan.RemovedManaged = append(plan.RemovedManaged, up)
+				if revokedSet[up.PeerID] {
+					plan.RevokedRemoved = true
+				}
 				plan.HasChanges = true
 			}
 		}
 
 		// Last-upstream guard: never silently drop the last upstream and accidentally
 		// expose direct egress when AllowDirect was false and spec didn't ask for AllowDirect.
+		// Never resurrect a revoked peer through last-upstream fallback.
 		wantDirect := spec.AllowDirect
 		if policy.AllowDirect != nil {
 			wantDirect = *policy.AllowDirect
 		}
 		totalAfter := len(plan.KeptStatic) + len(plan.ManagedUpstreams)
-		if len(snap.Upstreams) > 0 && totalAfter == 0 && !wantDirect && !spec.NoProxy {
-			// Retain existing managed upstreams to prevent exposing direct exit unintentionally.
-			plan.LastUpstreamGuard = true
-			plan.RemovedManaged = nil
-			plan.ManagedUpstreams = nil
-			plan.AddedOrChanged = nil
+		if len(snap.Upstreams) > 0 && totalAfter == 0 && !wantDirect && !plan.NoProxy {
+			var retainable []LocalUpstreamSnapshot
+			var revokedRemoved []LocalUpstreamSnapshot
 			for _, up := range snap.Upstreams {
-				if up.Source == "mesh" {
+				if up.Source != "mesh" {
+					continue
+				}
+				if revokedSet[up.PeerID] {
+					revokedRemoved = append(revokedRemoved, up)
+					continue
+				}
+				retainable = append(retainable, up)
+			}
+			if len(retainable) > 0 {
+				// Retain non-revoked existing managed upstreams to prevent exposing direct exit unintentionally.
+				plan.LastUpstreamGuard = true
+				plan.RemovedManaged = revokedRemoved
+				plan.ManagedUpstreams = nil
+				plan.AddedOrChanged = nil
+				for _, up := range retainable {
 					plan.ManagedUpstreams = append(plan.ManagedUpstreams, PlannedUpstream{
 						DesiredUpstream: DesiredUpstream{
 							Name:     up.Name,
@@ -300,11 +364,20 @@ func PlanLocalReconcile(
 						FinalName: up.Name,
 					})
 				}
+				plan.Warnings = append(plan.Warnings, "触发最后一条上游保护：拒绝自动清空全部上游以免意外放开本机直出")
+				plan.WarningReasons = append(plan.WarningReasons, "last_upstream_guard")
+			} else {
+				// Every previous upstream was revoked; never resurrect revoked peers and deny direct egress.
+				plan.DenyDirect = true
+				plan.RevokedRemoved = plan.RevokedRemoved || len(revokedRemoved) > 0
+				plan.Warnings = append(plan.Warnings, "原有上游已被吊销且策略禁止直出：已清除吊销上游并拒绝本机直出转发")
+				plan.WarningReasons = append(plan.WarningReasons, "revoked_upstream_removed", "direct_egress_denied")
 			}
-			plan.Warnings = append(plan.Warnings, "触发最后一条上游保护：拒绝自动清空全部上游以免意外放开本机直出")
-			plan.WarningReasons = append(plan.WarningReasons, "last_upstream_guard")
 		} else if tombstones != nil && len(plan.RemovedManaged) > 0 {
 			for _, rm := range plan.RemovedManaged {
+				if revokedSet[rm.PeerID] {
+					continue // Never save link tombstones for revoked peers.
+				}
 				links := make(map[string]TombstoneLink)
 				for _, p := range []string{ProtoVLESS, ProtoHy2} {
 					if l, ok := snap.Links[p+"/"+rm.Name]; ok && (l.Suffix != "" || l.Auth != "") {
@@ -326,15 +399,40 @@ func PlanLocalReconcile(
 		}
 	}
 
-	if policy.AllowDirect != nil {
+	if policy.AllowDirect != nil && !plan.NoProxy {
 		plan.TargetAllowDirect = *policy.AllowDirect
+	}
+	if !plan.NoProxy && !plan.TargetAllowDirect && len(plan.KeptStatic)+len(plan.ManagedUpstreams) == 0 {
+		plan.DenyDirect = true
 	}
 	if plan.TargetAllowDirect != snap.AllowDirect && (len(plan.KeptStatic)+len(plan.ManagedUpstreams) > 0) {
 		plan.HasChanges = true
 	}
 
-	// Check restart cooldown for routine updates (non-urgent).
-	if plan.HasChanges && !snap.LastRestartAt.IsZero() && spec.Maintenance.RestartCooldown.Duration > 0 {
+	// Enforce credential lifecycle & security-posture changes in change detection.
+	wantHy2After := snap.Hy2Enabled
+	switch plan.Hy2Action {
+	case Hy2Enable:
+		wantHy2After = true
+	case Hy2Disable:
+		wantHy2After = false
+	}
+	if !wantHy2After {
+		plan.ExposeHy2Exit = false
+	}
+	plan.ExitRevoked = (snap.HasExitUUID && !plan.ExposeExit) || (snap.HasExitHy2Auth && !plan.ExposeHy2Exit)
+	if snap.HasExitUUID != plan.ExposeExit || snap.HasExitHy2Auth != plan.ExposeHy2Exit ||
+		snap.NoProxy != plan.NoProxy || snap.DenyDirect != plan.DenyDirect {
+		plan.HasChanges = true
+	}
+
+	// Security tightenings (exit revocation, entry/upstream revocation on role downgrade,
+	// revoked peer removal, direct denial, no_proxy) take effect immediately without
+	// waiting for routine restart cooldown.
+	entryRevoked := snap.Role != "" && spec.Role != "" && CanConsumeUpstreams(snap.Role) && !CanConsumeUpstreams(spec.Role)
+	securityUrgent := plan.ExitRevoked || entryRevoked || plan.RevokedRemoved ||
+		(plan.DenyDirect && !snap.DenyDirect) || (plan.NoProxy && !snap.NoProxy)
+	if plan.HasChanges && !securityUrgent && !snap.LastRestartAt.IsZero() && spec.Maintenance.RestartCooldown.Duration > 0 {
 		if now.Sub(snap.LastRestartAt) < spec.Maintenance.RestartCooldown.Duration {
 			plan.DeferRestart = true
 		}
@@ -343,11 +441,11 @@ func PlanLocalReconcile(
 	return plan
 }
 
-func filterDesiredUpstreams(snap LocalNodeSnapshot, spec NodeSpec, policy LocalPolicy) []DesiredUpstream {
+func filterDesiredUpstreams(snap LocalNodeSnapshot, spec NodeSpec, policy LocalPolicy, revokedSet map[string]bool) []DesiredUpstream {
 	out := make([]DesiredUpstream, 0, len(spec.Upstreams))
 	for _, du := range spec.Upstreams {
-		// Prevent self-loop.
-		if du.PeerID == snap.NodeID {
+		// Prevent self-loop and never attach revoked peers.
+		if du.PeerID == snap.NodeID || revokedSet[du.PeerID] {
 			continue
 		}
 		if len(policy.Protocols) > 0 && !slices.Contains(policy.Protocols, du.Protocol) {

@@ -185,8 +185,9 @@ func StripControlChars(s string) string {
 
 // IsPublicMeshIPv4 reports whether ip is a routable public IPv4 address
 // (excluding loopback, RFC1918, CGNAT 100.64/10, link-local/IMDS 169.254/16,
-// 0.0.0.0/8, multicast, and reserved >= 224.0.0.0).
+// benchmark 198.18/15, IETF protocol 192.0.0/24, 0.0.0.0/8, multicast, and reserved >= 224.0.0.0).
 func IsPublicMeshIPv4(ip netip.Addr) bool {
+	ip = ip.Unmap()
 	if !ip.Is4() || !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
 		return false
 	}
@@ -196,6 +197,39 @@ func IsPublicMeshIPv4(ip netip.Addr) bool {
 	}
 	if b[0] == 100 && b[1] >= 64 && b[1] <= 127 {
 		return false // CGNAT RFC 6598
+	}
+	if b[0] == 198 && (b[1] == 18 || b[1] == 19) {
+		return false // Benchmark RFC 2544
+	}
+	if b[0] == 192 && b[1] == 0 && b[2] == 0 {
+		return false // IETF Protocol Assignments RFC 6890
+	}
+	return true
+}
+
+var (
+	ipv6NAT64Prefix = netip.MustParsePrefix("64:ff9b::/96")
+	ipv6DocPrefix   = netip.MustParsePrefix("2001:db8::/32")
+)
+
+// IsPublicMeshIP reports whether ip (IPv4 or IPv6) is a globally routable public
+// unicast address, rejecting IPv4-mapped private addresses, ULA fc00::/7,
+// link-local fe80::/10, loopback, multicast, and NAT64-embedded private IPv4.
+func IsPublicMeshIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	if !ip.IsValid() || ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return false
+	}
+	if ip.Is4() {
+		return IsPublicMeshIPv4(ip)
+	}
+	if !ip.IsGlobalUnicast() || ipv6DocPrefix.Contains(ip) {
+		return false
+	}
+	if ipv6NAT64Prefix.Contains(ip) {
+		b := ip.As16()
+		embedded := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
+		return IsPublicMeshIPv4(embedded)
 	}
 	return true
 }
@@ -637,6 +671,14 @@ type DesiredHy2 struct {
 	AutoRenewDays int    `json:"auto_renew_days,omitempty"`
 }
 
+const (
+	EgressNoProxy        = "no_proxy"
+	EgressBlocked        = "blocked"
+	EgressDirect         = "direct"
+	EgressRelay          = "relay"
+	EgressRelayAndDirect = "relay_and_direct"
+)
+
 type NodeSpec struct {
 	ClusterID      string                 `json:"cluster_id"`
 	NodeID         string                 `json:"node_id"`
@@ -648,10 +690,12 @@ type NodeSpec struct {
 	Maintenance    MaintenanceConfig      `json:"maintenance"`
 	Hy2            DesiredHy2             `json:"hy2"`
 	AllowDirect    bool                   `json:"allow_direct"`
+	DirectPolicy   string                 `json:"direct_policy,omitempty"`
 	NoProxy        bool                   `json:"no_proxy,omitempty"`
 	ExposeExit     bool                   `json:"expose_exit,omitempty"`
 	ExposeHy2Exit  bool                   `json:"expose_hy2_exit,omitempty"`
 	Upstreams      []DesiredUpstream      `json:"upstreams,omitempty"`
+	RevokedPeerIDs []string               `json:"revoked_peer_ids,omitempty"`
 	SubMemberships []string               `json:"sub_memberships,omitempty"`
 	Signature      string                 `json:"signature,omitempty"`
 	SigningCertPEM string                 `json:"signing_cert_pem,omitempty"`
@@ -707,6 +751,7 @@ func (s NodeSpec) Redacted() NodeSpec {
 			out.Upstreams[i] = u
 		}
 	}
+	out.RevokedPeerIDs = slices.Clone(s.RevokedPeerIDs)
 	out.SubMemberships = slices.Clone(s.SubMemberships)
 	out.Signature = ""
 	out.SigningCertPEM = ""
@@ -727,6 +772,13 @@ func (c CompiledCluster) Redacted() CompiledCluster {
 	return out
 }
 
+var (
+	ErrRootTrustMissing   = errors.New("集群根信任记录缺失")
+	ErrRootTrustInvalid   = errors.New("集群根信任记录无效或权限异常")
+	ErrSpecNotInitialized = errors.New("集群节点期望配置尚未初始化")
+	ErrRevokedListMissing = errors.New("集群节点吊销列表缺失")
+)
+
 // RootTrust stores immutable cluster trust anchor metadata in a root-only file
 // (mesh/root_trust.json, 0600 root:root) outside _xrayctl-mesh's write boundary.
 type RootTrust struct {
@@ -738,20 +790,48 @@ type RootTrust struct {
 	SavedAt        time.Time `json:"saved_at"`
 }
 
+// ValidateRootTrust checks that a RootTrust record has valid cluster/node IDs
+// and a parseable CA certificate.
+func ValidateRootTrust(trust RootTrust) error {
+	if strings.TrimSpace(trust.ClusterID) == "" {
+		return fmt.Errorf("%w: 缺少 cluster_id", ErrRootTrustInvalid)
+	}
+	if strings.TrimSpace(trust.NodeID) == "" {
+		return fmt.Errorf("%w: 缺少 node_id", ErrRootTrustInvalid)
+	}
+	if strings.TrimSpace(trust.CACertPEM) == "" {
+		return fmt.Errorf("%w: 缺少 ca_cert_pem", ErrRootTrustInvalid)
+	}
+	caCert, err := ParseCertPEM(trust.CACertPEM)
+	if err != nil || !caCert.IsCA {
+		return fmt.Errorf("%w: 集群根 CA 证书无效", ErrRootTrustInvalid)
+	}
+	return nil
+}
+
 func LoadRootTrust(meshDir string) (RootTrust, error) {
 	path := filepath.Join(meshDir, "root_trust.json")
 	data, err := ReadPrivateFileSafe(path, MaxMeshStateFileSize)
 	if err != nil {
-		return RootTrust{}, err
+		if os.IsNotExist(err) {
+			return RootTrust{}, fmt.Errorf("%w (%s)", ErrRootTrustMissing, path)
+		}
+		return RootTrust{}, fmt.Errorf("%w (%s): %s", ErrRootTrustInvalid, path, SanitizeMessage(err.Error()))
 	}
 	var trust RootTrust
 	if err := json.Unmarshal(data, &trust); err != nil {
-		return RootTrust{}, fmt.Errorf("解析 root_trust.json 失败，%w", err)
+		return RootTrust{}, fmt.Errorf("%w: 解析 root_trust.json 失败", ErrRootTrustInvalid)
+	}
+	if err := ValidateRootTrust(trust); err != nil {
+		return RootTrust{}, err
 	}
 	return trust, nil
 }
 
 func SaveRootTrust(meshDir string, trust RootTrust) error {
+	if err := ValidateRootTrust(trust); err != nil {
+		return err
+	}
 	if trust.SavedAt.IsZero() {
 		trust.SavedAt = time.Now().UTC()
 	}
@@ -853,6 +933,7 @@ type NodeStatus struct {
 	ActiveRevision  string           `json:"active_revision,omitempty"`
 	SyncPhase       SyncPhase        `json:"sync_phase"`
 	SyncError       string           `json:"sync_error,omitempty"`
+	EgressMode      string           `json:"egress_mode,omitempty"`
 	RetryAfter      time.Time        `json:"retry_after,omitempty"`
 	CertExpiresAt   time.Time        `json:"cert_expires_at,omitempty"`
 	Conditions      []Condition      `json:"conditions,omitempty"`

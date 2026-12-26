@@ -534,7 +534,9 @@ func (d deployment) uninstallWithOptions(opts uninstallOptions) error {
 				// If state dir was retained (e.g. unknown files/skipped revisions),
 				// restore 0700 root:root so _xrayctl-mesh traversal bit is not left behind.
 				if _, statErr := os.Lstat(dir); statErr == nil {
-					restoreStandaloneStateDirMode(opts.path)
+					if modeErr := restoreStandaloneStateDirMode(opts.path); modeErr != nil {
+						report.Warnings = append(report.Warnings, fmt.Sprintf("恢复状态目录权限 0700 失败（%v）", modeErr))
+					}
 				}
 			}
 		}

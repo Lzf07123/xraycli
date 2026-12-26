@@ -217,7 +217,7 @@ sudo /usr/local/bin/xrayctl export --format json --output ./client.json
 
 提前单独保存并测试应急链接。客户端手动切换后，已有连接可能要重建。直出会改变出口，不能作为中转的自动后备。使用 Hy2 的每一段都需要 UDP 可达。`up --no-hy2` 停用本机 UDP，保留 VLESS 经 Hy2 上游的线路。重新启用会签发新的入口凭据，恢复旧凭据请回滚到对应修订。
 
-默认自签证书有效期一年，`status` 显示指纹和到期时间，并在到期前 30 天内给出续期提醒（`doctor` 也会同步提示）。通过可信渠道核对指纹。自签 [Hy2 URI](https://v2.hysteria.network/docs/developers/URI-Scheme/) 同时携带 `insecure=1` 和 `pinSHA256`，**仅可交给强制检查该指纹的客户端**。Xray 客户端优先使用 `--format json`，直接固定证书。无法确认第三方格式保留指纹时禁止导出。受信任证书可用 `--hy2-certificate` 提供 PEM 链、`--hy2-key` 提供私钥文件（权限 0600，均须为普通文件而非符号链接；使用 Certbot 时请指向实际归档文件或复制为独立文件），`--hy2-sni` 指定证书匹配的域名，默认使用入口地址。证书和私钥保存到受保护的修订中，更新文件后需重新导入。
+默认自签证书有效期一年，`status` 显示指纹和到期时间，并在到期前 30 天内给出续期提醒（`doctor` 也会同步提示）。通过可信渠道核对指纹。自签 [Hy2 URI](https://v2.hysteria.network/docs/developers/URI-Scheme/) **仅输出 `pinSHA256` 证书指纹，不携带 `insecure=1`**，请勿手工添加 `insecure=1` 降低证书校验强度，且仅可交给强制校验该指纹的客户端。Xray 客户端优先使用 `--format json`，直接固定证书。无法确认第三方格式保留指纹时禁止导出。受信任证书可用 `--hy2-certificate` 提供 PEM 链、`--hy2-key` 提供私钥文件（权限 0600，均须为普通文件而非符号链接；使用 Certbot 时请指向实际归档文件或复制为独立文件），`--hy2-sni` 指定证书匹配的域名，默认使用入口地址。证书和私钥保存到受保护的修订中，更新文件后需重新导入。
 
 用 `plan --rotate-hy2-certificate` 查看换发自签证书的影响，执行前通知所有引用该入口的客户端与中转服务器，换发后更新指纹并复测。仅换一条 Hy2 密码可用 `up --rotate-hy2-password TW-V`，直出用 `@direct`。修改服务端配置会重启共享进程。
 
@@ -377,12 +377,16 @@ sudo /usr/local/bin/xrayctl uninstall --purge --apply
 /usr/local/bin/xrayctl doctor --cluster
 ```
 
-**托管上游与本机覆盖**：
+**托管上游、安全约束与本机覆盖**：
 - 集群托管上游在 `upstream list [--json]` 中标记 `source: "mesh"`、`peer_id` 与 `peer_status`，禁止直接 `upstream update` / `remove`；可通过 `upstream policy set --exclude-peer TW01` 排除、`upstream detach --name TW01` 转为静态接管，或 `mesh policy local --freeze-protocols` 冻结单机协议变更。
+- **直出保护与出口权限回收**：当节点被配置为禁止本机直出且所有上游预检不可用或已被吊销时，协调器默认拒绝回退直出（进入 `blocked` 模式或保持原无直出配置并上报 `Degraded`）；节点通过 `mesh node set-role` 降级丧失出口角色后，协调器与历史版本 `rollback` 都会强制回收旧 `exit_uuid`/`exit_hy2_auth` 凭据。
+- **入群口令防泄露**：自动化场景推荐 `mesh token create --output /root/join.token --json`，指定 `--output` 时标准输出与 JSON 默认脱敏省略明文口令（`secret_redacted: true`），仅在显式追加 `--show-secret` 时回显明文并输出告警。
+- **Sub-Store 发布状态与全网收敛**：每份订阅独立追踪 `LocalOnly` / `Pending` / `Publishing` / `Verified` / `Failed` / `Disabled` 状态并绑定远端目标指纹 `target_id`；只有已启用的远端订阅均处于 `Verified` 且版本与目标一致时，整体 `rollout status` 与 `mesh apply --wait` 才判定收敛。
+- **集群网络出口加固建议**：集群自动分配的上游强制要求公网 IPv4/IPv6 并固定解析地址以防运行期 DNS 重绑定；建议同时在宿主机防火墙或云安全组禁止代理进程访问云元数据地址（`169.254.169.254`）与非预期内网网段。
 - `upstream clear` 默认仅清理静态上游、保留托管上游；如需连同托管上游一并清除请显式加 `--include-managed`。
 - `list --cluster [--subscription 订阅名] [--node 编号] [--role 角色]` 与 `export --cluster [--subscription 订阅名] [--format 格式]` 在控制机按订阅查看或导出已验证生效的集群线路。
-- 踢出/清理节点：控制机执行 `/usr/local/bin/xrayctl mesh node kick <节点编号> --apply`（或简写 `mesh kick <节点编号> --apply`）立即吊销其 mTLS 证书、移除节点记录并同步更新全网入口与 Sub-Store；执行 `/usr/local/bin/xrayctl mesh node prune --apply` 一键清理已离线/已移除的僵尸节点记录（超过 `tombstoneTTL` 默认 168h 的记录也会自动清理）。
-- 退群恢复单机独立模式：`/usr/local/bin/xrayctl mesh leave --apply`；彻底卸载时 `uninstall --purge --apply` 会自动清理集群守护单元与 `/var/lib/xrayctl/mesh/` 目录。
+- 踢出/清理节点：控制机执行 `/usr/local/bin/xrayctl mesh node kick <节点编号> --apply`（或简写 `mesh kick <节点编号> --apply`）立即吊销其 mTLS 证书、移除节点记录并同步更新全网入口与 Sub-Store（`--json` 输出含 `local_committed`、`service_healthy`、`permissions_verified`、`cluster_converged`、`subscription_synced`、`partial_failure` 字段）；执行 `/usr/local/bin/xrayctl mesh node prune --apply` 一键清理已离线/已移除的僵尸节点记录（超过 `tombstoneTTL` 默认 168h 的记录也会自动清理）。
+- 事务化退群恢复单机模式：`/usr/local/bin/xrayctl mesh leave --apply` 会先创建受控加密域备份（`0700`）与退群事务记录，恢复单机配置并验证单机服务正常监听，再停用清理集群服务单元并最后清理集群状态；任一步失败均保留完整可恢复状态以便重试，控制机退群后自动保留 `0700` 备份目录供事后核查。`doctor --cluster` 同步校验 `root_trust.json`、`revoked.json`（及 `0600` 备份 `revoked.json.bak`）与 Sub-Store 发布元数据完整性。彻底卸载时 `uninstall --purge --apply` 会自动清理集群守护单元与 `/var/lib/xrayctl/mesh/` 目录。
 
 ## 独立选参
 

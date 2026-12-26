@@ -28,6 +28,9 @@ func TestControlPlaneEndToEndWithUnixIssuerAndLease(t *testing.T) {
 	if err := WriteFileAtomic(filepath.Join(meshDir, "ca.key.json"), MarshalPrettyJSON(ca), 0600); err != nil {
 		t.Fatal(err)
 	}
+	if err := InitRevokedStore(filepath.Join(meshDir, "revoked.json")); err != nil {
+		t.Fatal(err)
+	}
 	srvCert, srvKey, err := IssueServerCertificate(ca)
 	if err != nil {
 		t.Fatal(err)
@@ -607,6 +610,9 @@ func TestBootstrapSyncsFreshClusterYAMLRoleByRegionWithoutRestart(t *testing.T) 
 	if err := WriteFileAtomic(filepath.Join(dir, "ca.key.json"), MarshalPrettyJSON(ca), 0600); err != nil {
 		t.Fatal(err)
 	}
+	if err := InitRevokedStore(filepath.Join(dir, "revoked.json")); err != nil {
+		t.Fatal(err)
+	}
 	var tokStore TokenStore
 	plainTok, _, err := tokStore.CreateToken([]string{RoleAuto}, "", time.Hour, 2, time.Now().UTC())
 	if err != nil {
@@ -877,6 +883,9 @@ func TestKickPruneAutoGCAndDiskDeletionSync(t *testing.T) {
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	ca, err := GenerateClusterCA()
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := InitRevokedStore(filepath.Join(dir, "revoked.json")); err != nil {
 		t.Fatal(err)
 	}
 	cpSrv, err := NewControlPlaneServer(dir, &RootIssuer{MeshDir: dir})

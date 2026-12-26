@@ -23,7 +23,7 @@ import (
 
 const meshHelp = `xrayctl mesh · 集群自动发现、协议编排与声明式上游维护
   mesh init [--role entry|exit|relay|none] [--name 编号] [--control-host 公网IPv4] [--dry-run] [--json]
-  mesh token create [--role auto|exit|entry|relay] [--name 编号] [--ttl 30m] [--uses 1] [--print-join-command] [--output 文件] [--json]
+  mesh token create [--role auto|exit|entry|relay] [--name 编号] [--ttl 30m] [--uses 1] [--print-join-command] [--output 文件] [--show-secret] [--json]
   mesh token list [--json]
   mesh token revoke --id 令牌编号 [--json]
   mesh join [--token-stdin | --file 文件] [--role 角色] [--name 编号] [--dry-run] [--json]
@@ -84,6 +84,7 @@ type meshCLIOptions struct {
 	ttl              string
 	uses             int
 	printJoinCommand bool
+	showSecret       bool
 	out              string
 	file             string
 	tokenStdin       bool
@@ -122,6 +123,7 @@ func buildMeshFlagSet(subAction string, opts *meshCLIOptions) (*flag.FlagSet, bo
 		fs.IntVar(&opts.uses, "uses", 1, "口令最大使用次数")
 		fs.BoolVar(&opts.printJoinCommand, "print-join-command", false, "输出可直接复制粘贴的 heredoc 加入口令")
 		fs.StringVar(&opts.out, "output", "", "将加入口令保存至 0600 新文件")
+		fs.BoolVar(&opts.showSecret, "show-secret", false, "配合 --output 时显式允许标准输出回显明文口令（慎用）")
 		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出口令元数据")
 	case "token list":
 		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 列出令牌元数据（绝不回显 secret）")
@@ -358,31 +360,65 @@ func (rt meshRuntime) meshDir() string {
 	return meshDirForState(rt.statePath)
 }
 
+// meshOpOutcome is the structured reliability/security status included in
+// mutating control-plane and lifecycle operations (SEC-04 / SEC-08).
+type meshOpOutcome struct {
+	LocalCommitted      bool     `json:"local_committed"`
+	ServiceHealthy      bool     `json:"service_healthy"`
+	PermissionsVerified bool     `json:"permissions_verified"`
+	ClusterConverged    bool     `json:"cluster_converged"`
+	SubscriptionSynced  bool     `json:"subscription_synced"`
+	PartialFailure      bool     `json:"partial_failure"`
+	Errors              []string `json:"errors,omitempty"`
+}
+
+func rolloutSubscriptionsSynced(r mesh.RolloutSummary) bool {
+	for _, sub := range r.Subscriptions {
+		if sub.Enabled && !sub.Synced {
+			return false
+		}
+	}
+	return true
+}
+
 // withControlPlaneDaemonPaused stops xrayctl-mesh.service before mutating
 // control-plane cluster_state.json from CLI and restarts it right afterward.
-// This guarantees two critical properties on real hosts (zero impact on
-// xrayctl.service data-plane traffic):
-//  1. An older running daemon (e.g. after RPM upgrade without %post scripts)
-//     can never overwrite disk changes or resurrect pruned/kicked nodes.
-//  2. The freshly started daemon immediately runs the latest xrayctl binary
-//     with the exact post-mutation state on disk.
-func (rt meshRuntime) withControlPlaneDaemonPaused(ctrlPort int, fn func() error) error {
+// Unlike earlier fire-and-forget cleanup, every ownership, restart, and
+// loopback listener verification failure is explicitly propagated to the caller.
+func (rt meshRuntime) withControlPlaneDaemonPaused(ctrlPort int, fn func() error) (retErr error) {
+	_, _, fnErr, postErr := rt.runWithControlPlaneDaemonPaused(ctrlPort, fn)
+	return errors.Join(fnErr, postErr)
+}
+
+func (rt meshRuntime) runWithControlPlaneDaemonPaused(ctrlPort int, fn func() error) (serviceHealthy bool, permsVerified bool, fnErr error, postErr error) {
 	if rt.systemd.ctl == nil {
-		return fn()
+		fnErr = fn()
+		if pErr := fixMeshOwnership(rt.meshDir()); pErr != nil {
+			postErr = errors.Join(postErr, fmt.Errorf("校验集群目录权限失败：%w", pErr))
+			return true, false, fnErr, postErr
+		}
+		return true, true, fnErr, nil
 	}
 	if err := rt.systemd.stopAgent(); err != nil {
-		return fmt.Errorf("暂停 %s 失败，为避免并发写回状态已中止操作：%w", meshAgentUnit, err)
+		return false, false, fmt.Errorf("暂停 %s 失败，为避免并发写回状态已中止操作：%w", meshAgentUnit, err), nil
 	}
-	var fnErr error
-	defer func() {
-		_ = fixMeshOwnership(rt.meshDir())
-		_ = rt.systemd.startAgent()
-		if ctrlPort > 0 && fnErr == nil {
-			_ = verifyControlPlaneListening(ctrlPort, 5*time.Second)
-		}
-	}()
 	fnErr = fn()
-	return fnErr
+	permsVerified = true
+	if pErr := fixMeshOwnership(rt.meshDir()); pErr != nil {
+		permsVerified = false
+		postErr = errors.Join(postErr, fmt.Errorf("修复集群目录属主与权限失败：%w", pErr))
+	}
+	serviceHealthy = true
+	if startErr := rt.systemd.startAgent(); startErr != nil {
+		serviceHealthy = false
+		postErr = errors.Join(postErr, fmt.Errorf("重新启动 %s 失败：%w", meshAgentUnit, startErr))
+	} else if ctrlPort > 0 {
+		if listenErr := verifyControlPlaneListening(ctrlPort, 5*time.Second); listenErr != nil {
+			serviceHealthy = false
+			postErr = errors.Join(postErr, fmt.Errorf("控制面监听复核失败：%w", listenErr))
+		}
+	}
+	return serviceHealthy, permsVerified, fnErr, postErr
 }
 
 // --- mesh init ---
@@ -511,6 +547,7 @@ func (rt meshRuntime) cmdInit(opts meshCLIOptions) error {
 		ClusterID:   ca.ClusterID,
 		NodeID:      nodeID,
 		NodeName:    nodeName,
+		Role:        role,
 		ControlPort: ctrlPort,
 		ControlUUID: ctrlUUID,
 		ExitUUID:    exitUUID,
@@ -547,7 +584,7 @@ func (rt meshRuntime) cmdInit(opts meshCLIOptions) error {
 	if err := mesh.SaveTokenStore(filepath.Join(meshDir, "tokens.json"), mesh.TokenStore{}); err != nil {
 		return err
 	}
-	if err := mesh.SaveRevokedStore(filepath.Join(meshDir, "revoked.json"), mesh.RevokedStore{}); err != nil {
+	if err := mesh.InitRevokedStore(filepath.Join(meshDir, "revoked.json")); err != nil {
 		return err
 	}
 	agentID := mesh.AgentIdentity{
@@ -578,6 +615,10 @@ func (rt meshRuntime) cmdInit(opts meshCLIOptions) error {
 		return err
 	}
 
+	directPolicy := ""
+	if role != mesh.RoleNone {
+		directPolicy = "allow"
+	}
 	defaultSpec := mesh.NodeSpec{
 		ClusterID:     ca.ClusterID,
 		NodeID:        nodeID,
@@ -587,14 +628,22 @@ func (rt meshRuntime) cmdInit(opts meshCLIOptions) error {
 		ControlPlanes: []mesh.ControlPlaneEndpoint{cpEndpoint},
 		Maintenance:   mesh.DefaultMaintenanceConfig(),
 		AllowDirect:   role != mesh.RoleNone,
+		DirectPolicy:  directPolicy,
 		NoProxy:       role == mesh.RoleNone,
 		ExposeExit:    mesh.CanProvideExit(role),
 	}
 	defaultSpec.DesiredHash = defaultSpec.ComputeHash()
-	_ = mesh.SaveAgentSpec(meshDir, defaultSpec)
+	if err := mesh.SignNodeSpec(&defaultSpec, srvCert, srvKey); err != nil {
+		return fmt.Errorf("签名初始控制机 NodeSpec 失败，%w", err)
+	}
+	if err := mesh.SaveAgentSpec(meshDir, defaultSpec); err != nil {
+		return err
+	}
 
 	selfStatus := buildNodeStatus(updated, agentID, defaultSpec, 0, defaultSpec.DesiredHash, mesh.PhaseConverged, "converged", "", nil, 0, false, true, "", now)
-	_ = mesh.SaveAgentStatus(meshDir, selfStatus)
+	if err := mesh.SaveAgentStatus(meshDir, selfStatus); err != nil {
+		return err
+	}
 
 	usedNames[nodeName] = true
 	cpSrv, err := mesh.NewControlPlaneServer(meshDir, &mesh.RootIssuer{MeshDir: meshDir})
@@ -671,18 +720,29 @@ func (rt meshRuntime) cmdInit(opts meshCLIOptions) error {
 
 func (rt meshRuntime) requireControlPlane() (mesh.AgentIdentity, mesh.ClusterCA, error) {
 	meshDir := rt.meshDir()
+	// SEC-03: Fail closed on missing/corrupt/untrusted root_trust.json — never
+	// fall back to _xrayctl-mesh-writable agent/identity.json for control-plane authorization.
+	trust, err := mesh.LoadRootTrust(meshDir)
+	if err != nil {
+		if errors.Is(err, mesh.ErrRootTrustMissing) {
+			return mesh.AgentIdentity{}, mesh.ClusterCA{}, fmt.Errorf("该命令仅可在集群控制机上执行（%w）", err)
+		}
+		return mesh.AgentIdentity{}, mesh.ClusterCA{}, fmt.Errorf("控制机根信任校验失败，拒绝执行管理命令：%w", err)
+	}
+	if !trust.IsControlPlane {
+		return mesh.AgentIdentity{}, mesh.ClusterCA{}, errors.New("该命令仅可在集群控制机上执行（请先运行 mesh init）")
+	}
 	id, err := mesh.LoadAgentIdentity(meshDir)
 	if err != nil {
 		return mesh.AgentIdentity{}, mesh.ClusterCA{}, errors.New("该命令仅可在集群控制机上执行（请先运行 mesh init）")
 	}
-	if trust, tErr := mesh.LoadRootTrust(meshDir); tErr == nil {
-		id.IsControlPlane = trust.IsControlPlane
-		id.ClusterID = trust.ClusterID
-		id.NodeID = trust.NodeID
+	id.IsControlPlane = trust.IsControlPlane
+	id.ClusterID = trust.ClusterID
+	id.NodeID = trust.NodeID
+	if trust.NodeName != "" {
+		id.NodeName = trust.NodeName
 	}
-	if !id.IsControlPlane {
-		return mesh.AgentIdentity{}, mesh.ClusterCA{}, errors.New("该命令仅可在集群控制机上执行（请先运行 mesh init）")
-	}
+	id.CACertPEM = trust.CACertPEM
 	raw, err := mesh.ReadPrivateFileSafe(filepath.Join(meshDir, "ca.key.json"), mesh.MaxMeshStateFileSize)
 	if err != nil {
 		return mesh.AgentIdentity{}, mesh.ClusterCA{}, fmt.Errorf("无法读取 Cluster CA，%w", err)
@@ -743,11 +803,15 @@ func (rt meshRuntime) cmdTokenCreate(opts meshCLIOptions) error {
 	}
 	// Self-heal mesh directory permissions & ensure control-plane listener and
 	// root issuer socket are alive before issuing join tokens.
-	_ = fixMeshOwnership(rt.meshDir())
+	if err := fixMeshOwnership(rt.meshDir()); err != nil {
+		return fmt.Errorf("校验集群目录权限失败：%w", err)
+	}
 	if rt.systemd.ctl != nil && cp.ControlPort > 0 {
 		_, sockErr := os.Stat(rt.issuerSocket)
 		if err := verifyControlPlaneListening(cp.ControlPort, 600*time.Millisecond); err != nil || sockErr != nil {
-			_ = rt.systemd.installUnits(true)
+			if iErr := rt.systemd.installUnits(true); iErr != nil {
+				return fmt.Errorf("恢复控制面服务单元失败：%w", iErr)
+			}
 			if err := verifyControlPlaneListening(cp.ControlPort, 5*time.Second); err != nil {
 				return err
 			}
@@ -774,6 +838,7 @@ func (rt meshRuntime) cmdTokenCreate(opts meshCLIOptions) error {
 		return err
 	}
 	joinCmd := mesh.FormatJoinCommand(joinURI, roleHint, rec.NodeName)
+	const secretWarn = "警告：输出包含明文入群口令，切勿记录到 CI、自动化日志或公共终端；自动化场景请使用 --output 写入 0600 私有文件"
 
 	if opts.out != "" {
 		if err := writeAtomic(opts.out, []byte(joinURI+"\n"), 0600, false); err != nil {
@@ -781,29 +846,52 @@ func (rt meshRuntime) cmdTokenCreate(opts meshCLIOptions) error {
 		}
 	}
 	if opts.jsonOutput {
-		_, err = rt.stdout.Write(asJSON(object{
+		payload := object{
 			"id":            rec.ID,
 			"allowed_roles": rec.AllowedRoles,
 			"node_name":     rec.NodeName,
 			"expires_at":    rec.ExpiresAt.Format(time.RFC3339),
 			"max_uses":      rec.MaxUses,
-			"join_token":    joinURI,
-			"join_command":  joinCmd,
 			"out_file":      opts.out,
-		}))
+		}
+		// SEC-06: When writing the token to a private 0600 file via --output,
+		// NEVER echo the raw secret or token-bearing command to stdout unless
+		// --show-secret is explicitly requested.
+		if opts.out != "" && !opts.showSecret {
+			payload["secret_redacted"] = true
+		} else {
+			payload["join_token"] = joinURI
+			payload["join_command"] = joinCmd
+			payload["secret_redacted"] = false
+			payload["warning"] = secretWarn
+		}
+		_, err = rt.stdout.Write(asJSON(payload))
 		return err
 	}
-	if opts.printJoinCommand {
-		_, err = fmt.Fprintf(rt.stdout, "# 令牌 ID: %s · 角色边界: %s · 有效期至: %s · 次数: %d\n%s",
-			rec.ID, strings.Join(rec.AllowedRoles, ","), rec.ExpiresAt.Format(time.RFC3339), rec.MaxUses, joinCmd)
-		return err
-	}
-	if opts.out != "" {
+	if opts.out != "" && !opts.showSecret {
+		if opts.printJoinCommand {
+			var cmdArgs []string
+			cmdArgs = append(cmdArgs, "xrayctl", "mesh", "join", "--file", opts.out)
+			if roleHint != "" && roleHint != mesh.RoleAuto {
+				cmdArgs = append(cmdArgs, "--role", roleHint)
+			}
+			if rec.NodeName != "" {
+				cmdArgs = append(cmdArgs, "--name", rec.NodeName)
+			}
+			_, err = fmt.Fprintf(rt.stdout, "# 令牌已保存至 %s (0600) · ID: %s · 角色边界: %s · 有效期至: %s · 次数: %d\n%s\n",
+				opts.out, rec.ID, strings.Join(rec.AllowedRoles, ","), rec.ExpiresAt.Format(time.RFC3339), rec.MaxUses, strings.Join(cmdArgs, " "))
+			return err
+		}
 		_, err = fmt.Fprintf(rt.stdout, "加入口令已保存至 %s (0600) · ID %s · 有效期至 %s · 次数 %d\n", opts.out, rec.ID, rec.ExpiresAt.Format(time.RFC3339), rec.MaxUses)
 		return err
 	}
-	_, err = fmt.Fprintf(rt.stdout, "令牌 ID: %s · 角色: %s · 有效期至: %s · 次数: %d\n%s\n提示: 加 --print-join-command 可输出可直接复制粘贴的加入命令。\n",
-		rec.ID, strings.Join(rec.AllowedRoles, ","), rec.ExpiresAt.Format(time.RFC3339), rec.MaxUses, joinURI)
+	if opts.printJoinCommand {
+		_, err = fmt.Fprintf(rt.stdout, "# %s\n# 令牌 ID: %s · 角色边界: %s · 有效期至: %s · 次数: %d\n%s",
+			secretWarn, rec.ID, strings.Join(rec.AllowedRoles, ","), rec.ExpiresAt.Format(time.RFC3339), rec.MaxUses, joinCmd)
+		return err
+	}
+	_, err = fmt.Fprintf(rt.stdout, "%s\n令牌 ID: %s · 角色: %s · 有效期至: %s · 次数: %d\n%s\n提示: 加 --print-join-command 可输出可直接复制粘贴的加入命令，或用 --output 保存至 0600 文件。\n",
+		secretWarn, rec.ID, strings.Join(rec.AllowedRoles, ","), rec.ExpiresAt.Format(time.RFC3339), rec.MaxUses, joinURI)
 	return err
 }
 
@@ -990,10 +1078,18 @@ func (rt meshRuntime) cmdJoin(opts meshCLIOptions) error {
 		return fmt.Errorf("TLS Bootstrapping 加入集群失败，%w%s", err, hint)
 	}
 
+	now := time.Now().UTC()
+	// SEC-03: Cryptographically verify control-plane signature & identity binding
+	// of the initial NodeSpec before persisting local trust/state.
+	if resp.Spec.ClusterID != resp.ClusterID || resp.Spec.NodeID != resp.NodeID {
+		return errors.New("控制机返回的初始 NodeSpec 身份与入群响应不匹配，已拒绝写入")
+	}
+	if err := mesh.VerifyNodeSpecSignature(resp.Spec, resp.CACertPEM, now); err != nil {
+		return fmt.Errorf("控制机返回的初始 NodeSpec 未通过签名验证，已拒绝入群：%w", err)
+	}
 	if err := ensureMeshUserAndDirs(meshDir); err != nil {
 		return err
 	}
-	now := time.Now().UTC()
 	agentID := mesh.AgentIdentity{
 		ClusterID:     resp.ClusterID,
 		NodeID:        resp.NodeID,
@@ -1021,7 +1117,9 @@ func (rt meshRuntime) cmdJoin(opts meshCLIOptions) error {
 	if err := mesh.SaveAgentSpec(meshDir, resp.Spec); err != nil {
 		return err
 	}
-	_ = fixMeshOwnership(meshDir)
+	if err := fixMeshOwnership(meshDir); err != nil {
+		return fmt.Errorf("设置集群目录权限失败，%w", err)
+	}
 
 	// Reconcile local node immediately (assigns NodeName, ExitUUID, unified naming, and initial spec).
 	syncRes, syncErr := rt.dep.reconcileMeshNode(rt.statePath, true, true, rt.subClient)
@@ -1030,32 +1128,49 @@ func (rt meshRuntime) cmdJoin(opts meshCLIOptions) error {
 	}
 
 	// Send immediate verified heartbeat back to control plane so control plane receives ExitEndpoints & PublishedRoutes!
+	initialHeartbeatOK := false
+	var initialHeartbeatErr string
 	mClient, err := mesh.NewMTLSClient(resp.ClientCertPEM, keyPEM, resp.CACertPEM, dial)
-	if err == nil {
+	if err != nil {
+		initialHeartbeatErr = mesh.SanitizeMessage(err.Error())
+	} else {
 		defer mClient.Close()
-		if st, loadErr := mesh.LoadAgentStatus(meshDir); loadErr == nil {
-			if hbResp, hbErr := mClient.Heartbeat(ctx, mesh.HeartbeatRequest{Status: st}); hbErr == nil {
+		st, loadErr := mesh.LoadAgentStatus(meshDir)
+		if loadErr != nil {
+			initialHeartbeatErr = mesh.SanitizeMessage(loadErr.Error())
+		} else if hbResp, hbErr := mClient.Heartbeat(ctx, mesh.HeartbeatRequest{Status: st}); hbErr != nil {
+			initialHeartbeatErr = mesh.SanitizeMessage(hbErr.Error())
+		} else {
+			initialHeartbeatOK = true
+			if err := mesh.VerifyNodeSpecSignature(hbResp.Spec, resp.CACertPEM, time.Now().UTC()); err == nil {
 				_ = mesh.SaveAgentSpec(meshDir, hbResp.Spec)
 			}
 		}
 	}
 
-	_ = fixMeshOwnership(meshDir)
+	if err := fixMeshOwnership(meshDir); err != nil {
+		return fmt.Errorf("校验集群目录权限失败，%w", err)
+	}
 	if err := rt.systemd.installUnits(false); err != nil {
 		return err
 	}
 
 	outObj := object{
-		"cluster_id":      resp.ClusterID,
-		"node_id":         resp.NodeID,
-		"node_name":       resp.NodeName,
-		"host":            current.Host,
-		"name_adjusted":   resp.NameAdjusted,
-		"role":            resp.Role,
-		"region":          reg,
-		"cert_expires_at": resp.CertExpiresAt.Format(time.RFC3339),
-		"sync_phase":      syncRes.Phase,
-		"applied_gen":     syncRes.AppliedGen,
+		"cluster_id":           resp.ClusterID,
+		"node_id":              resp.NodeID,
+		"node_name":            resp.NodeName,
+		"host":                 current.Host,
+		"name_adjusted":        resp.NameAdjusted,
+		"role":                 resp.Role,
+		"region":               reg,
+		"cert_expires_at":      resp.CertExpiresAt.Format(time.RFC3339),
+		"sync_phase":           syncRes.Phase,
+		"egress_mode":          syncRes.EgressMode,
+		"applied_gen":          syncRes.AppliedGen,
+		"initial_heartbeat_ok": initialHeartbeatOK,
+	}
+	if initialHeartbeatErr != "" {
+		outObj["initial_heartbeat_warning"] = initialHeartbeatErr
 	}
 	if opts.jsonOutput {
 		_, err = rt.stdout.Write(asJSON(outObj))
@@ -1083,19 +1198,159 @@ func (rt meshRuntime) dialControlPlane(ctx context.Context, ep mesh.ControlPlane
 	return tunnel.DialContext, tunnel.Close, nil
 }
 
-// --- mesh leave ---
+// --- mesh leave (transactional, SEC-04) ---
+
+type leaveTransaction struct {
+	ClusterID          string    `json:"cluster_id"`
+	NodeID             string    `json:"node_id"`
+	NodeName           string    `json:"node_name"`
+	IsControlPlane     bool      `json:"is_control_plane"`
+	Forced             bool      `json:"forced,omitempty"`
+	StartedAt          time.Time `json:"started_at"`
+	UpdatedAt          time.Time `json:"updated_at"`
+	Stage              string    `json:"stage"` // backup_created | standalone_restored | units_removed | committed
+	BackupDir          string    `json:"backup_dir"`
+	PreLeaveRevision   string    `json:"pre_leave_revision,omitempty"`
+	StandaloneRevision string    `json:"standalone_revision,omitempty"`
+	LastError          string    `json:"last_error,omitempty"`
+}
+
+func leaveTxPath(statePath string) string {
+	return filepath.Join(filepath.Dir(statePath), "mesh-leave.pending")
+}
+
+func loadLeaveTx(statePath string) (leaveTransaction, bool, error) {
+	data, err := mesh.ReadPrivateFileSafe(leaveTxPath(statePath), mesh.MaxMeshStateFileSize)
+	if os.IsNotExist(err) {
+		return leaveTransaction{}, false, nil
+	}
+	if err != nil {
+		return leaveTransaction{}, false, err
+	}
+	var tx leaveTransaction
+	if err := json.Unmarshal(data, &tx); err != nil {
+		return leaveTransaction{}, false, fmt.Errorf("退群事务文件损坏，%w", err)
+	}
+	return tx, true, nil
+}
+
+func saveLeaveTx(statePath string, tx leaveTransaction) error {
+	tx.UpdatedAt = time.Now().UTC()
+	return mesh.WriteFileAtomic(leaveTxPath(statePath), mesh.MarshalPrettyJSON(tx), 0600)
+}
+
+// backupMeshStateForLeave copies critical cluster state files from meshDir into
+// a root-only 0700 backup directory (0600 files, strictly rejecting symlinks).
+func backupMeshStateForLeave(statePath, meshDir string, now time.Time) (string, error) {
+	backupDir := filepath.Join(filepath.Dir(statePath), fmt.Sprintf("mesh-leave-backup-%s", now.UTC().Format("20060102T150405Z")))
+	if err := os.MkdirAll(backupDir, 0700); err != nil {
+		return "", fmt.Errorf("创建退群备份目录失败，%w", err)
+	}
+	if err := os.Chmod(backupDir, 0700); err != nil {
+		return "", err
+	}
+	relFiles := []string{
+		"ca.key.json",
+		"revoked.json",
+		"revoked.json.bak",
+		"tokens.json",
+		"root_trust.json",
+		"cluster.yaml",
+		"substore.secret.yaml",
+		"local_policy.json",
+		"tombstones.json",
+		"sync_meta.json",
+		"events.jsonl",
+		filepath.Join("agent", "identity.json"),
+		filepath.Join("agent", "cluster_state.json"),
+		filepath.Join("agent", "spec.json"),
+		filepath.Join("agent", "status.json"),
+		filepath.Join("subscriptions", "meta.json"),
+	}
+	for _, rel := range relFiles {
+		src := filepath.Join(meshDir, rel)
+		data, err := mesh.ReadFileSafe(src, mesh.MaxMeshStateFileSize)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return "", fmt.Errorf("备份关键集群文件 %s 失败，%w", rel, err)
+		}
+		dst := filepath.Join(backupDir, rel)
+		if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
+			return "", err
+		}
+		if err := mesh.WriteFileAtomic(dst, data, 0600); err != nil {
+			return "", fmt.Errorf("写入备份文件 %s 失败，%w", dst, err)
+		}
+	}
+	return backupDir, nil
+}
 
 func (rt meshRuntime) cmdLeave(opts meshCLIOptions) error {
 	meshDir := rt.meshDir()
-	id, err := mesh.LoadAgentIdentity(meshDir)
-	if err != nil {
+	// Prefer root-only root_trust.json for authoritative IsControlPlane/identity;
+	// fall back to agent/identity.json only when root_trust.json is missing AND --force is set.
+	trust, trustErr := mesh.LoadRootTrust(meshDir)
+	id, idErr := mesh.LoadAgentIdentity(meshDir)
+	existingTx, hasTx, txErr := loadLeaveTx(rt.statePath)
+	if txErr != nil && !opts.force {
+		return fmt.Errorf("检测到损坏的退群事务文件：%w", txErr)
+	}
+	if trustErr != nil && idErr != nil && !hasTx {
 		return errors.New("本机当前未加入任何集群")
 	}
+	if trustErr == nil {
+		id.ClusterID = trust.ClusterID
+		id.NodeID = trust.NodeID
+		if trust.NodeName != "" {
+			id.NodeName = trust.NodeName
+		}
+		id.IsControlPlane = trust.IsControlPlane
+		id.CACertPEM = trust.CACertPEM
+	} else if hasTx {
+		id.ClusterID = existingTx.ClusterID
+		id.NodeID = existingTx.NodeID
+		id.NodeName = existingTx.NodeName
+		id.IsControlPlane = existingTx.IsControlPlane
+	} else if !opts.force {
+		return fmt.Errorf("退群预检查失败（根信任锚异常，确认风险后可加 --force 重试）：%w", trustErr)
+	}
+
 	var localHost string
 	if st, stErr := mesh.LoadAgentStatus(meshDir); stErr == nil {
 		localHost = st.Host
 	}
+	var cpImpactedData []string
+	var activeMembers int
+	if id.IsControlPlane {
+		cpImpactedData = []string{
+			"集群 CA 私钥 (ca.key.json)",
+			"节点吊销列表 (revoked.json)",
+			"节点加入口令 (tokens.json)",
+			"集群身份与根信任锚 (root_trust.json / agent/identity.json)",
+			"集群声明式配置与节点状态 (cluster.yaml / cluster_state.json)",
+			"Sub-Store 私有凭据与推送状态 (substore.secret.yaml / subscriptions/)",
+		}
+		if cpSrv, err := mesh.NewControlPlaneServer(meshDir, nil); err == nil {
+			for _, rec := range cpSrv.StateSnapshot().Nodes {
+				if !rec.IsControlPlane && (rec.LeaseState == mesh.LeaseReady || rec.LeaseState == mesh.LeaseSuspect) {
+					activeMembers++
+				}
+			}
+		}
+	}
 	if !opts.apply {
+		actions := []string{
+			"预检查并创建受保护集群状态备份 (0700/0600)",
+			"持久化退群事务记录 (mesh-leave.pending)",
+			"剥离托管上游与集群凭据，恢复并验证单机独立代理模式",
+			"停用、卸载并复核集群托管 systemd 单元",
+			"提交退群事务并清理 " + meshDir,
+		}
+		if !id.IsControlPlane {
+			actions = append([]string{"通告控制机 draining 平滑摘除"}, actions...)
+		}
 		view := object{
 			"applied":          false,
 			"cluster_id":       id.ClusterID,
@@ -1103,18 +1358,31 @@ func (rt meshRuntime) cmdLeave(opts meshCLIOptions) error {
 			"node_name":        id.NodeName,
 			"host":             localHost,
 			"is_control_plane": id.IsControlPlane,
-			"actions":          []string{"通告控制机 draining", "移除集群托管 systemd 单元", "剥离托管上游并恢复单机独立代理模式", "清理 " + meshDir},
+			"pending_retry":    hasTx,
+			"actions":          actions,
+		}
+		if id.IsControlPlane {
+			view["control_plane_warning"] = "控制机退群将停止全网控制面服务并清理本地控制面状态目录（关键凭据与状态将先自动备份至 0700 目录保留）"
+			view["impacted_data"] = cpImpactedData
+			view["active_member_nodes"] = activeMembers
 		}
 		if opts.jsonOutput {
-			_, err = rt.stdout.Write(asJSON(view))
+			_, err := rt.stdout.Write(asJSON(view))
 			return err
 		}
-		_, err = fmt.Fprintf(rt.stdout, "预览 · 退出集群 %s · 节点 %s (%s)\n将通告控制机平滑摘除，停止并移除集群守护单元，保留本机单节点独立代理可用。添加 --apply 执行。\n", id.ClusterID, id.NodeName, localHost)
+		if id.IsControlPlane {
+			_, err := fmt.Fprintf(rt.stdout, "预览 · 控制机退出集群 %s · 节点 %s (%s)\n警告：当前为集群控制机（尚有 %d 个活跃成员节点），退群将影响 CA 私钥、吊销列表、口令、cluster.yaml、Sub-Store 凭据与全网控制面；执行前会自动创建 0700 受控备份。添加 --apply 执行。\n",
+				id.ClusterID, id.NodeName, formatHostOrDash(localHost), activeMembers)
+			return err
+		}
+		_, err := fmt.Fprintf(rt.stdout, "预览 · 退出集群 %s · 节点 %s (%s)\n将通告控制机平滑摘除，创建事务与备份，恢复并验证单机独立代理，再卸载集群守护单元并清理集群状态。添加 --apply 执行。\n",
+			id.ClusterID, id.NodeName, formatHostOrDash(localHost))
 		return err
 	}
 
+	now := time.Now().UTC()
 	var drainErr error
-	if !id.IsControlPlane && len(id.ControlPlanes) > 0 {
+	if !id.IsControlPlane && len(id.ControlPlanes) > 0 && (!hasTx || existingTx.Stage == "" || existingTx.Stage == "backup_created") {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		dial, cleanup, err := rt.dialControlPlane(ctx, id.ControlPlanes[0])
 		if err == nil {
@@ -1130,40 +1398,191 @@ func (rt meshRuntime) cmdLeave(opts meshCLIOptions) error {
 		}
 		cancel()
 		if drainErr != nil && !opts.force {
-			return fmt.Errorf("无法向控制机发送 draining 下线通告（加 --force 可强制本地退群），%w", drainErr)
+			return fmt.Errorf("无法向控制机发送 draining 下线通告（加 --force 可在控制机失联时跳过通告），%w", drainErr)
 		}
 	}
 
-	_, _ = rt.systemd.removeUnits()
+	// Step 1: Initialize or resume leave transaction with controlled 0700/0600 backup.
+	var tx leaveTransaction
+	if hasTx && existingTx.BackupDir != "" {
+		tx = existingTx
+		tx.Forced = tx.Forced || opts.force
+	} else {
+		backupDir, bErr := backupMeshStateForLeave(rt.statePath, meshDir, now)
+		if bErr != nil {
+			return fmt.Errorf("退群预备备份失败，已中止并保留完整集群状态：%w", bErr)
+		}
+		curSel, _ := load(rt.statePath)
+		tx = leaveTransaction{
+			ClusterID:        id.ClusterID,
+			NodeID:           id.NodeID,
+			NodeName:         id.NodeName,
+			IsControlPlane:   id.IsControlPlane,
+			Forced:           opts.force,
+			StartedAt:        now,
+			Stage:            "backup_created",
+			BackupDir:        backupDir,
+			PreLeaveRevision: curSel.Revision,
+		}
+		if err := saveLeaveTx(rt.statePath, tx); err != nil {
+			return fmt.Errorf("持久化退群事务记录失败，已保留集群状态与备份 (%s)：%w", backupDir, err)
+		}
+	}
 
-	// Restore standalone single-node mode (keep static upstreams, strip mesh config & managed upstreams).
-	if s, err := load(rt.statePath); err == nil && s.Revision != "" {
-		if cur, err := readNode(filepath.Dir(rt.statePath), s.Revision); err == nil {
-			var staticUps []upstream
-			for _, up := range cur.Upstreams {
-				if !up.isManaged() {
-					staticUps = append(staticUps, up)
-				}
+	failLeave := func(stepErr error, standaloneRestored, unitsRemoved, serviceHealthy, permsOK bool) error {
+		tx.LastError = mesh.SanitizeMessage(stepErr.Error())
+		_ = saveLeaveTx(rt.statePath, tx)
+		if opts.jsonOutput {
+			_, _ = rt.stdout.Write(asJSON(object{
+				"applied":              false,
+				"left_cluster":         id.ClusterID,
+				"node_name":            id.NodeName,
+				"host":                 localHost,
+				"forced":               opts.force,
+				"stage":                tx.Stage,
+				"backup_dir":           tx.BackupDir,
+				"standalone_restored":  standaloneRestored,
+				"units_removed":        unitsRemoved,
+				"local_committed":      false,
+				"service_healthy":      serviceHealthy,
+				"permissions_verified": permsOK,
+				"partial_failure":      true,
+				"error":                tx.LastError,
+			}))
+		}
+		return fmt.Errorf("退群未完成（已保留集群状态与备份 %s，排查后可重新执行 mesh leave --apply 重试）：%w", tx.BackupDir, stepErr)
+	}
+
+	// Step 2: Restore standalone single-node configuration FIRST (keeping static upstreams,
+	// stripping mesh config & managed upstreams), and verify active revision & service health
+	// BEFORE removing any cluster state!
+	standaloneRestored := tx.Stage == "standalone_restored" || tx.Stage == "units_removed"
+	if !standaloneRestored {
+		s, err := load(rt.statePath)
+		if err != nil {
+			return failLeave(fmt.Errorf("读取本机部署状态失败：%w", err), false, false, false, true)
+		}
+		if s.Revision == "" {
+			return failLeave(errors.New("未找到活动部署修订，无法验证单机模式恢复"), false, false, false, true)
+		}
+		cur, err := readNode(filepath.Dir(rt.statePath), s.Revision)
+		if err != nil {
+			return failLeave(fmt.Errorf("读取当前修订 %s 失败：%w", s.Revision, err), false, false, false, true)
+		}
+		var staticUps []upstream
+		for _, up := range cur.Upstreams {
+			if !up.isManaged() {
+				staticUps = append(staticUps, up)
 			}
-			_, _ = rt.dep.up(request{
-				options:          options{path: rt.statePath},
-				clearMesh:        true,
-				meshSync:         true,
-				meshUpstreams:    staticUps,
-				meshUpstreamsSet: true,
-			})
 		}
+		restored, err := rt.dep.up(request{
+			options:          options{path: rt.statePath},
+			clearMesh:        true,
+			meshSync:         true,
+			meshUpstreams:    staticUps,
+			meshUpstreamsSet: true,
+		})
+		if err != nil {
+			return failLeave(fmt.Errorf("恢复单机独立代理配置失败：%w", err), false, false, false, true)
+		}
+		// Post-restore verification: re-read selection + revision and confirm zero mesh residue.
+		afterSel, err := load(rt.statePath)
+		if err != nil || afterSel.Revision == "" {
+			return failLeave(fmt.Errorf("验证恢复后的部署状态失败：%v", err), false, false, false, true)
+		}
+		verifiedNode, err := readNode(filepath.Dir(rt.statePath), afterSel.Revision)
+		if err != nil {
+			return failLeave(fmt.Errorf("验证恢复后的修订失败：%w", err), false, false, false, true)
+		}
+		if verifiedNode.Mesh != nil {
+			return failLeave(errors.New("单机配置恢复后仍残留集群配置，已中止删除集群目录"), false, false, false, true)
+		}
+		for _, up := range verifiedNode.Upstreams {
+			if up.isManaged() {
+				return failLeave(fmt.Errorf("单机配置恢复后仍残留托管上游 %s，已中止删除集群目录", up.Name), false, false, false, true)
+			}
+		}
+		if rt.dep.service.ctl != nil {
+			svcState, fErr := rt.dep.service.checkFiles(filepath.Dir(rt.statePath), afterSel)
+			if fErr != nil {
+				return failLeave(fmt.Errorf("恢复后校验服务配置失败：%w", fErr), false, false, false, true)
+			}
+			if rErr := rt.dep.service.checkRunning(svcState, afterSel); rErr != nil {
+				return failLeave(fmt.Errorf("恢复后校验业务服务监听失败：%w", rErr), false, false, false, true)
+			}
+		}
+		tx.StandaloneRevision = restored.id()
+		tx.Stage = "standalone_restored"
+		tx.LastError = ""
+		if err := saveLeaveTx(rt.statePath, tx); err != nil {
+			return failLeave(fmt.Errorf("更新退群事务阶段失败：%w", err), true, false, true, true)
+		}
+		standaloneRestored = true
 	}
+
+	// Step 3: Stop, disable, remove, and verify removal of all cluster systemd units.
+	unitsRemoved := tx.Stage == "units_removed"
+	if !unitsRemoved {
+		if _, rmErr := rt.systemd.removeUnits(); rmErr != nil {
+			return failLeave(fmt.Errorf("卸载集群 systemd 单元失败：%w", rmErr), true, false, true, true)
+		}
+		tx.Stage = "units_removed"
+		tx.LastError = ""
+		if err := saveLeaveTx(rt.statePath, tx); err != nil {
+			return failLeave(fmt.Errorf("更新退群事务阶段失败：%w", err), true, true, true, true)
+		}
+		unitsRemoved = true
+	}
+
+	// Step 4: Commit leave transaction — remove cluster state directory and restore 0700 permissions.
 	if err := os.RemoveAll(meshDir); err != nil {
-		return err
+		return failLeave(fmt.Errorf("清理集群状态目录 %s 失败：%w", meshDir, err), true, true, true, false)
 	}
-	restoreStandaloneStateDirMode(rt.statePath)
+	if err := restoreStandaloneStateDirMode(rt.statePath); err != nil {
+		return failLeave(fmt.Errorf("恢复单机状态目录权限 0700 失败：%w", err), true, true, true, false)
+	}
+	if err := removeFile(leaveTxPath(rt.statePath)); err != nil && !os.IsNotExist(err) {
+		return failLeave(fmt.Errorf("清理退群事务记录失败：%w", err), true, true, true, true)
+	}
+
+	// Keep the controlled 0700 backup for control-plane leave so CA/CRL/config remain recoverable;
+	// clean up temporary backup for successful worker leave.
+	retainedBackup := ""
+	if id.IsControlPlane {
+		retainedBackup = tx.BackupDir
+	} else if tx.BackupDir != "" {
+		_ = os.RemoveAll(tx.BackupDir)
+	}
 
 	if opts.jsonOutput {
-		_, err = rt.stdout.Write(asJSON(object{"applied": true, "left_cluster": id.ClusterID, "node_name": id.NodeName, "host": localHost, "forced": opts.force}))
+		out := object{
+			"applied":              true,
+			"left_cluster":         id.ClusterID,
+			"node_name":            id.NodeName,
+			"host":                 localHost,
+			"forced":               opts.force,
+			"standalone_restored":  true,
+			"units_removed":        true,
+			"local_committed":      true,
+			"service_healthy":      true,
+			"permissions_verified": true,
+			"partial_failure":      false,
+		}
+		if retainedBackup != "" {
+			out["backup_dir"] = retainedBackup
+		}
+		if drainErr != nil {
+			out["drain_warning"] = mesh.SanitizeMessage(drainErr.Error())
+		}
+		_, err := rt.stdout.Write(asJSON(out))
 		return err
 	}
-	_, err = fmt.Fprintf(rt.stdout, "已退出集群 %s · 节点 %s (%s)，本机已恢复单节点独立代理模式。\n", id.ClusterID, id.NodeName, localHost)
+	if retainedBackup != "" {
+		_, err := fmt.Fprintf(rt.stdout, "控制机已退出集群 %s · 节点 %s (%s)，本机已恢复单节点独立代理模式。\n关键集群数据已受控备份至 %s (0700)，请妥善归档或确认无须恢复后手动清理。\n",
+			id.ClusterID, id.NodeName, formatHostOrDash(localHost), retainedBackup)
+		return err
+	}
+	_, err := fmt.Fprintf(rt.stdout, "已退出集群 %s · 节点 %s (%s)，本机已恢复单节点独立代理模式。\n", id.ClusterID, id.NodeName, formatHostOrDash(localHost))
 	return err
 }
 
@@ -1214,7 +1633,8 @@ func (rt meshRuntime) cmdApply(opts meshCLIOptions) error {
 	}
 	var compiled mesh.CompiledCluster
 	var syncRes meshSyncResult
-	err = rt.withControlPlaneDaemonPaused(ctrlPort, func() error {
+	localCommitted := false
+	svcOK, permsOK, fnErr, postErr := rt.runWithControlPlaneDaemonPaused(ctrlPort, func() error {
 		// Re-read cluster state after stopping daemon so no last-millisecond heartbeat is lost.
 		freshSrv, rErr := mesh.NewControlPlaneServer(meshDir, nil)
 		if rErr != nil {
@@ -1228,13 +1648,18 @@ func (rt meshRuntime) cmdApply(opts meshCLIOptions) error {
 			return err
 		}
 		compiled = c
+		localCommitted = true
 		// Push updated NodeSpec to control plane's own local agent directory and reconcile immediately!
 		// Avoid touching sync.trigger right before running reconcileMeshNode in-process so background
 		// xrayctl-sync.service does not race on selection.json.lock.
 		if selfSpec, ok := compiled.NodeSpecs[id.NodeID]; ok {
-			_ = mesh.SaveAgentSpec(meshDir, selfSpec)
+			if err := mesh.SaveAgentSpec(meshDir, selfSpec); err != nil {
+				return fmt.Errorf("写入控制机本地 NodeSpec 失败：%w", err)
+			}
 		}
-		_ = fixMeshOwnership(meshDir)
+		if err := fixMeshOwnership(meshDir); err != nil {
+			return fmt.Errorf("校验集群目录权限失败：%w", err)
+		}
 		res, syncErr := rt.dep.reconcileMeshNode(rt.statePath, true, true, rt.subClient)
 		if syncErr != nil {
 			return fmt.Errorf("ClusterSpec gen=%d 已写入，但控制机本机协调失败：%w", compiled.DesiredGen, syncErr)
@@ -1242,7 +1667,7 @@ func (rt meshRuntime) cmdApply(opts meshCLIOptions) error {
 		syncRes = res
 		return nil
 	})
-	if err != nil {
+	if err := errors.Join(fnErr, postErr); err != nil {
 		return err
 	}
 
@@ -1254,12 +1679,19 @@ func (rt meshRuntime) cmdApply(opts meshCLIOptions) error {
 			waitDur = 2 * time.Minute
 		}
 		rollout, err = rt.waitForRollout(compiled.DesiredGen, waitDur)
+		subSynced := rolloutSubscriptionsSynced(rollout) && len(syncRes.SubStoreErrors) == 0
 		if opts.jsonOutput {
 			_, _ = rt.stdout.Write(asJSON(object{
-				"applied":     true,
-				"desired_gen": compiled.DesiredGen,
-				"local_sync":  syncRes,
-				"rollout":     rollout,
+				"applied":              true,
+				"desired_gen":          compiled.DesiredGen,
+				"local_committed":      localCommitted,
+				"service_healthy":      svcOK,
+				"permissions_verified": permsOK,
+				"cluster_converged":    rollout.Converged,
+				"subscription_synced":  subSynced,
+				"partial_failure":      err != nil || !rollout.Converged || !subSynced,
+				"local_sync":           syncRes,
+				"rollout":              rollout,
 			}))
 		} else {
 			_ = writeRolloutText(rt.stdout, rollout)
@@ -1277,13 +1709,21 @@ func (rt meshRuntime) cmdApply(opts meshCLIOptions) error {
 	}
 	metaMap, _ := mesh.LoadSubPushMetaMap(meshDir)
 	rollout = mesh.BuildRolloutSummary(compiled, recsAfter, metaMap)
+	subSynced := rolloutSubscriptionsSynced(rollout) && len(syncRes.SubStoreErrors) == 0
+	partialFail := !svcOK || !permsOK || len(syncRes.SubStoreErrors) > 0
 
 	if opts.jsonOutput {
 		_, err = rt.stdout.Write(asJSON(object{
-			"applied":     true,
-			"desired_gen": compiled.DesiredGen,
-			"local_sync":  syncRes,
-			"rollout":     rollout,
+			"applied":              true,
+			"desired_gen":          compiled.DesiredGen,
+			"local_committed":      localCommitted,
+			"service_healthy":      svcOK,
+			"permissions_verified": permsOK,
+			"cluster_converged":    rollout.Converged,
+			"subscription_synced":  subSynced,
+			"partial_failure":      partialFail,
+			"local_sync":           syncRes,
+			"rollout":              rollout,
 		}))
 		return err
 	}
@@ -1322,6 +1762,8 @@ func (rt meshRuntime) waitForRollout(targetGen uint64, timeout time.Duration) (m
 				}
 				if sub.LastError != "" {
 					reasons = append(reasons, fmt.Sprintf("订阅 %s 推送失败: %s", sub.Name, sub.LastError))
+				} else if sub.Enabled && !sub.Synced {
+					reasons = append(reasons, fmt.Sprintf("订阅 %s 远端发布尚未完成 (state=%s)", sub.Name, sub.PublishState))
 				}
 			}
 			return summary, fmt.Errorf("集群未完全收敛（请用 xrayctl mesh node describe 或 doctor --cluster 排查）：%s", strings.Join(reasons, "; "))
@@ -1484,13 +1926,26 @@ func writeRolloutText(out io.Writer, s mesh.RolloutSummary) error {
 			n.NodeName, formatHostOrDash(n.Host), n.Region, n.Role, n.LeaseState, strings.Join(n.Protocols, ","), n.AppliedGen, n.DesiredGen, n.UpstreamsReady, n.Phase, extra)
 	}
 	for _, sub := range s.Subscriptions {
-		status := "仅本地快照（未配置 Sub-Store 凭据）"
-		if !sub.Enabled {
-			status = "已停用"
-		} else if !sub.Synced {
-			status = "存在缺口或失败"
-		} else if sub.LastPushedRev != "" && sub.LastPushedRev == sub.SubRevision {
-			status = "已推送 Sub-Store"
+		status := string(sub.PublishState)
+		switch sub.PublishState {
+		case mesh.SubStateDisabled:
+			status = "已停用 (Disabled)"
+		case mesh.SubStateLocalOnly:
+			status = "仅本地快照 (LocalOnly)"
+		case mesh.SubStateVerified:
+			status = "已确认推送 Sub-Store (Verified)"
+		case mesh.SubStatePublishing:
+			status = "正在推送 (Publishing)"
+		case mesh.SubStatePending:
+			status = "等待收敛/推送 (Pending)"
+		case mesh.SubStateFailed:
+			status = "推送失败 (Failed)"
+		default:
+			if !sub.Enabled {
+				status = "已停用 (Disabled)"
+			} else if !sub.Synced {
+				status = "未同步 (Pending)"
+			}
 		}
 		fmt.Fprintf(&b, "  订阅 %-16s (%-9s) · 生效 %d/%d · %s\n", sub.Name, sub.Format, sub.Published, sub.Desired, status)
 		if len(sub.Missing) > 0 {
@@ -1627,20 +2082,24 @@ func (rt meshRuntime) cmdNodeSetRole(opts meshCLIOptions) error {
 	if opts.node == "" || opts.role == "" {
 		return errors.New("请同时指定 --node 与 --role")
 	}
+	meshDir := rt.meshDir()
 	ctrlPort := 0
 	if len(id.ControlPlanes) > 0 {
 		ctrlPort = id.ControlPlanes[0].ControlPort
 	}
 	var targetHost, targetName string
-	err = rt.withControlPlaneDaemonPaused(ctrlPort, func() error {
-		cpSrv, err := mesh.NewControlPlaneServer(rt.meshDir(), nil)
+	var localCommitted bool
+	var syncRes meshSyncResult
+	var syncErr error
+	svcOK, permsOK, fnErr, postErr := rt.runWithControlPlaneDaemonPaused(ctrlPort, func() error {
+		cpSrv, err := mesh.NewControlPlaneServer(meshDir, nil)
 		if err != nil {
 			return err
 		}
 		if err := cpSrv.SetNodeRole(opts.node, opts.role); err != nil {
 			return err
 		}
-		_ = fixMeshOwnership(rt.meshDir())
+		localCommitted = true
 		st := cpSrv.StateSnapshot()
 		for _, rec := range st.Nodes {
 			if strings.EqualFold(rec.NodeName, opts.node) || rec.NodeID == opts.node {
@@ -1649,20 +2108,62 @@ func (rt meshRuntime) cmdNodeSetRole(opts meshCLIOptions) error {
 				break
 			}
 		}
+		// Immediately propagate updated self NodeSpec & reconcile control plane
+		// (reclaims exit credentials immediately if control plane itself was downgraded,
+		// and updates routing/subscriptions if a remote peer was downgraded).
+		if selfRec, ok := st.Nodes[id.NodeID]; ok && selfRec.DesiredSpec.NodeID != "" {
+			if err := mesh.SaveAgentSpec(meshDir, selfRec.DesiredSpec); err != nil {
+				return fmt.Errorf("角色已更新，但写入控制机 NodeSpec 失败：%w", err)
+			}
+		}
+		if err := fixMeshOwnership(meshDir); err != nil {
+			return fmt.Errorf("角色已更新，但校验集群目录权限失败：%w", err)
+		}
+		syncRes, syncErr = rt.dep.reconcileMeshNode(rt.statePath, true, true, rt.subClient)
+		if syncErr != nil {
+			return fmt.Errorf("角色变更已本地提交，但控制机本机协调失败：%w", syncErr)
+		}
 		return nil
 	})
-	if err != nil {
-		return err
-	}
 	if targetName == "" {
 		targetName = opts.node
 	}
-	rollout, _ := rt.loadRolloutSummary()
+	rollout, rolloutErr := rt.loadRolloutSummary()
+	subSynced := rolloutErr == nil && rolloutSubscriptionsSynced(rollout) && len(syncRes.SubStoreErrors) == 0
+	criticalErr := errors.Join(fnErr, postErr)
+	partialFail := criticalErr != nil || !svcOK || !permsOK || rolloutErr != nil || len(syncRes.SubStoreErrors) > 0
 	if opts.jsonOutput {
-		_, err = rt.stdout.Write(asJSON(object{"updated": true, "node": targetName, "host": targetHost, "role": opts.role, "rollout": rollout}))
-		return err
+		out := object{
+			"updated":              localCommitted,
+			"node":                 targetName,
+			"host":                 targetHost,
+			"role":                 opts.role,
+			"local_committed":      localCommitted,
+			"service_healthy":      svcOK,
+			"permissions_verified": permsOK,
+			"cluster_converged":    rolloutErr == nil && rollout.Converged,
+			"subscription_synced":  subSynced,
+			"partial_failure":      partialFail,
+			"rollout":              rollout,
+		}
+		if len(syncRes.SubStoreErrors) > 0 {
+			out["substore_errors"] = syncRes.SubStoreErrors
+		}
+		if criticalErr != nil {
+			out["error"] = mesh.SanitizeMessage(criticalErr.Error())
+		}
+		if _, wErr := rt.stdout.Write(asJSON(out)); wErr != nil {
+			return wErr
+		}
+		return criticalErr
+	}
+	if criticalErr != nil {
+		return criticalErr
 	}
 	_, _ = fmt.Fprintf(rt.stdout, "已将节点 %s (%s) 的角色更新为 %s，并重新编译 ClusterSpec\n", targetName, formatHostOrDash(targetHost), opts.role)
+	if len(syncRes.SubStoreErrors) > 0 {
+		_, _ = fmt.Fprintf(rt.stdout, "告警 · 角色变更已本地提交，但外部 Sub-Store 订阅同步存在部分失败\n")
+	}
 	return writeRolloutText(rt.stdout, rollout)
 }
 
@@ -1720,36 +2221,74 @@ func (rt meshRuntime) cmdNodeKick(opts meshCLIOptions) error {
 		ctrlPort = id.ControlPlanes[0].ControlPort
 	}
 	var rec mesh.ClusterNodeRecord
-	err = rt.withControlPlaneDaemonPaused(ctrlPort, func() error {
+	var localCommitted bool
+	var syncRes meshSyncResult
+	svcOK, permsOK, fnErr, postErr := rt.runWithControlPlaneDaemonPaused(ctrlPort, func() error {
 		freshSrv, err := mesh.NewControlPlaneServer(meshDir, nil)
 		if err != nil {
 			return err
 		}
 		kicked, err := freshSrv.KickNode(opts.node, "admin_kicked")
+		rec = kicked
+		if kicked.NodeID != "" {
+			localCommitted = true
+		}
 		if err != nil {
 			return err
 		}
-		rec = kicked
-		_ = fixMeshOwnership(meshDir)
-		_, _ = rt.dep.reconcileMeshNode(rt.statePath, true, true, rt.subClient)
+		st := freshSrv.StateSnapshot()
+		if selfRec, ok := st.Nodes[id.NodeID]; ok && selfRec.DesiredSpec.NodeID != "" {
+			if err := mesh.SaveAgentSpec(meshDir, selfRec.DesiredSpec); err != nil {
+				return fmt.Errorf("节点已踢出并吊销，但写入控制机 NodeSpec 失败：%w", err)
+			}
+		}
+		if err := fixMeshOwnership(meshDir); err != nil {
+			return fmt.Errorf("节点已踢出并吊销，但校验集群目录权限失败：%w", err)
+		}
+		res, syncErr := rt.dep.reconcileMeshNode(rt.statePath, true, true, rt.subClient)
+		syncRes = res
+		if syncErr != nil {
+			return fmt.Errorf("节点已踢出并吊销（已本地提交），但控制机本机协调失败：%w", syncErr)
+		}
 		return nil
 	})
-	if err != nil {
-		return err
-	}
-	rollout, _ := rt.loadRolloutSummary()
+	rollout, rolloutErr := rt.loadRolloutSummary()
+	subSynced := rolloutErr == nil && rolloutSubscriptionsSynced(rollout) && len(syncRes.SubStoreErrors) == 0
+	criticalErr := errors.Join(fnErr, postErr)
+	partialFail := criticalErr != nil || !svcOK || !permsOK || rolloutErr != nil || len(syncRes.SubStoreErrors) > 0
 	if opts.jsonOutput {
-		_, err = rt.stdout.Write(asJSON(object{
-			"applied":          true,
-			"kicked_node_id":   rec.NodeID,
-			"kicked_node_name": rec.NodeName,
-			"kicked_host":      rec.Status.Host,
-			"rollout":          rollout,
-		}))
-		return err
+		out := object{
+			"applied":              localCommitted,
+			"kicked_node_id":       rec.NodeID,
+			"kicked_node_name":     rec.NodeName,
+			"kicked_host":          rec.Status.Host,
+			"local_committed":      localCommitted,
+			"service_healthy":      svcOK,
+			"permissions_verified": permsOK,
+			"cluster_converged":    rolloutErr == nil && rollout.Converged,
+			"subscription_synced":  subSynced,
+			"partial_failure":      partialFail,
+			"rollout":              rollout,
+		}
+		if len(syncRes.SubStoreErrors) > 0 {
+			out["substore_errors"] = syncRes.SubStoreErrors
+		}
+		if criticalErr != nil {
+			out["error"] = mesh.SanitizeMessage(criticalErr.Error())
+		}
+		if _, wErr := rt.stdout.Write(asJSON(out)); wErr != nil {
+			return wErr
+		}
+		return criticalErr
+	}
+	if criticalErr != nil {
+		return criticalErr
 	}
 	_, _ = fmt.Fprintf(rt.stdout, "已踢出节点 %s (公网 IP %s · ID %s)，证书已吊销并已触发全网摘除与订阅更新。\n",
 		rec.NodeName, formatHostOrDash(rec.Status.Host), rec.NodeID)
+	if len(syncRes.SubStoreErrors) > 0 {
+		_, _ = fmt.Fprintf(rt.stdout, "告警 · 节点吊销已本地提交，但外部 Sub-Store 订阅更新存在部分失败（请检查 mesh sub status）\n")
+	}
 	return writeRolloutText(rt.stdout, rollout)
 }
 
@@ -1813,7 +2352,9 @@ func (rt meshRuntime) cmdNodePrune(opts meshCLIOptions) error {
 		ctrlPort = id.ControlPlanes[0].ControlPort
 	}
 	var pruned []mesh.ClusterNodeRecord
-	err = rt.withControlPlaneDaemonPaused(ctrlPort, func() error {
+	var localCommitted bool
+	var syncRes meshSyncResult
+	svcOK, permsOK, fnErr, postErr := rt.runWithControlPlaneDaemonPaused(ctrlPort, func() error {
 		freshSrv, err := mesh.NewControlPlaneServer(meshDir, nil)
 		if err != nil {
 			return err
@@ -1823,17 +2364,49 @@ func (rt meshRuntime) cmdNodePrune(opts meshCLIOptions) error {
 			return err
 		}
 		pruned = list
-		_ = fixMeshOwnership(meshDir)
-		_, _ = rt.dep.reconcileMeshNode(rt.statePath, true, true, rt.subClient)
+		localCommitted = true
+		st := freshSrv.StateSnapshot()
+		if selfRec, ok := st.Nodes[id.NodeID]; ok && selfRec.DesiredSpec.NodeID != "" {
+			if err := mesh.SaveAgentSpec(meshDir, selfRec.DesiredSpec); err != nil {
+				return err
+			}
+		}
+		if err := fixMeshOwnership(meshDir); err != nil {
+			return fmt.Errorf("离线节点已清理，但校验集群目录权限失败：%w", err)
+		}
+		res, syncErr := rt.dep.reconcileMeshNode(rt.statePath, true, true, rt.subClient)
+		syncRes = res
+		if syncErr != nil {
+			return fmt.Errorf("离线节点已清理（已本地提交），但控制机本机协调失败：%w", syncErr)
+		}
 		return nil
 	})
-	if err != nil {
-		return err
-	}
-	rollout, _ := rt.loadRolloutSummary()
+	rollout, rolloutErr := rt.loadRolloutSummary()
+	subSynced := rolloutErr == nil && rolloutSubscriptionsSynced(rollout) && len(syncRes.SubStoreErrors) == 0
+	criticalErr := errors.Join(fnErr, postErr)
+	partialFail := criticalErr != nil || !svcOK || !permsOK || rolloutErr != nil || len(syncRes.SubStoreErrors) > 0
 	if opts.jsonOutput {
-		_, err = rt.stdout.Write(asJSON(object{"applied": true, "pruned": toView(pruned), "rollout": rollout}))
-		return err
+		out := object{
+			"applied":              localCommitted,
+			"pruned":               toView(pruned),
+			"local_committed":      localCommitted,
+			"service_healthy":      svcOK,
+			"permissions_verified": permsOK,
+			"cluster_converged":    rolloutErr == nil && rollout.Converged,
+			"subscription_synced":  subSynced,
+			"partial_failure":      partialFail,
+			"rollout":              rollout,
+		}
+		if criticalErr != nil {
+			out["error"] = mesh.SanitizeMessage(criticalErr.Error())
+		}
+		if _, wErr := rt.stdout.Write(asJSON(out)); wErr != nil {
+			return wErr
+		}
+		return criticalErr
+	}
+	if criticalErr != nil {
+		return criticalErr
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "已清理 %d 个已移除/离线节点记录：\n", len(pruned))
@@ -2127,13 +2700,24 @@ func (rt meshRuntime) cmdSubStatus(opts meshCLIOptions) error {
 		return err
 	}
 	for _, r := range rows {
-		synced := r.LastError == "" && r.SubRevision != "" && r.LastPushedRev == r.SubRevision
+		targetMatch := r.TargetID == "" || r.LastPushedTargetID == r.TargetID
+		synced := r.LastError == "" && r.SubRevision != "" && r.LastPushedRev == r.SubRevision && targetMatch && r.State == mesh.SubStateVerified
 		pushedAt := "-"
 		if !r.LastPushAt.IsZero() {
 			pushedAt = r.LastPushAt.Format(time.RFC3339)
 		}
-		fmt.Fprintf(rt.stdout, "%-16s (%-9s) · 线路 %d/%d · 已推送 %t · rev=%s · pushed=%s · at=%s\n",
-			r.Subscription, r.Format, r.RouteCount, r.DesiredCount, synced, shortHash(r.SubRevision), shortHash(r.LastPushedRev), pushedAt)
+		stateLabel := r.State
+		if stateLabel == "" {
+			if synced {
+				stateLabel = mesh.SubStateVerified
+			} else if r.LastError != "" {
+				stateLabel = mesh.SubStateFailed
+			} else {
+				stateLabel = mesh.SubStateLocalOnly
+			}
+		}
+		fmt.Fprintf(rt.stdout, "%-16s (%-9s) · 线路 %d/%d · 状态 %-10s · 已确认 %t · rev=%s · pushed=%s · at=%s\n",
+			r.Subscription, r.Format, r.RouteCount, r.DesiredCount, stateLabel, synced, shortHash(r.SubRevision), shortHash(r.LastPushedRev), pushedAt)
 		if r.LastError != "" {
 			fmt.Fprintf(rt.stdout, "  错误 · %s\n", r.LastError)
 		}
@@ -2165,6 +2749,7 @@ func (rt meshRuntime) cmdSubSync(opts meshCLIOptions) error {
 		}
 		compiled := cpSrv.CompiledSnapshot()
 		metaMap, _ := mesh.LoadSubPushMetaMap(meshDir)
+		creds, _ := rt.loadSubStoreCreds()
 		var previews []object
 		for _, name := range compiled.SubOrder {
 			if opts.sub != "" && name != opts.sub {
@@ -2178,11 +2763,18 @@ func (rt meshRuntime) cmdSubSync(opts meshCLIOptions) error {
 			if err != nil {
 				return err
 			}
-			needPush := opts.force || metaMap[name].LastPushedRev != agg.SubRevision
+			meta := metaMap[name]
+			targetID := meta.TargetID
+			if backend, ok := creds.Backends[agg.Backend]; ok {
+				targetID = mesh.ComputeSubTargetID(agg.Backend, agg.TargetKind, agg.Name, backend)
+			}
+			targetChanged := targetID != "" && meta.LastPushedTargetID != targetID
+			needPush := opts.force || meta.LastPushedRev != agg.SubRevision || targetChanged || meta.State != mesh.SubStateVerified
 			previews = append(previews, object{
 				"subscription": name, "format": agg.Format, "routes": len(agg.Routes),
 				"desired": agg.DesiredCount, "missing": agg.MissingRoutes,
-				"sub_revision": agg.SubRevision, "need_push": needPush,
+				"sub_revision": agg.SubRevision, "target_id": targetID,
+				"target_changed": targetChanged, "publish_state": meta.State, "need_push": needPush,
 			})
 		}
 		if opts.jsonOutput {
@@ -2243,9 +2835,12 @@ func (rt meshRuntime) cmdSubClear(opts meshCLIOptions) error {
 
 func (rt meshRuntime) cmdRotateExit(opts meshCLIOptions) error {
 	meshDir := rt.meshDir()
-	id, err := mesh.LoadAgentIdentity(meshDir)
+	_, id, spec, err := loadVerifiedMeshTrustAndSpec(meshDir, time.Now().UTC())
 	if err != nil {
-		return errors.New("本机未加入集群")
+		return err
+	}
+	if spec.NoProxy || !spec.ExposeExit || (spec.Role != "" && !mesh.CanProvideExit(spec.Role)) {
+		return errors.New("当前节点角色未授权集群专用出口 (mesh-exit)，拒绝轮换")
 	}
 	s, err := load(rt.statePath)
 	if err != nil || s.Revision == "" {
@@ -2260,7 +2855,7 @@ func (rt meshRuntime) cmdRotateExit(opts meshCLIOptions) error {
 	}
 	if !opts.apply {
 		if opts.jsonOutput {
-			_, err = rt.stdout.Write(asJSON(object{"applied": false, "node_name": id.NodeName, "rotate_vless_exit": true, "rotate_hy2_exit": cur.Hy2 != nil}))
+			_, err = rt.stdout.Write(asJSON(object{"applied": false, "node_name": id.NodeName, "rotate_vless_exit": true, "rotate_hy2_exit": cur.Hy2 != nil && spec.ExposeHy2Exit}))
 			return err
 		}
 		_, err = fmt.Fprintf(rt.stdout, "预览 · 轮换节点 %s 的集群专用出口凭据 (mesh-exit)，添加 --apply 执行\n", id.NodeName)
@@ -2271,21 +2866,26 @@ func (rt meshRuntime) cmdRotateExit(opts meshCLIOptions) error {
 	if err != nil {
 		return err
 	}
-	if cur.Hy2 != nil {
+	if cur.Hy2 != nil && spec.ExposeHy2Exit {
 		nextMesh.ExitHy2Auth, err = randomHy2Secret()
 		if err != nil {
 			return err
 		}
+	} else {
+		nextMesh.ExitHy2Auth = ""
 	}
 	updated, err := rt.dep.up(request{options: options{path: rt.statePath}, meshConfig: &nextMesh, meshSync: true})
 	if err != nil {
 		return err
 	}
-	spec, _ := mesh.LoadAgentSpec(meshDir)
 	prevSt, _ := mesh.LoadAgentStatus(meshDir)
 	st := buildNodeStatus(updated, id, spec, prevSt.AppliedGen, prevSt.AppliedHash, mesh.PhaseConverged, "converged", "", nil, 0, false, true, "", time.Now().UTC())
-	_ = mesh.SaveAgentStatus(meshDir, st)
-	_ = fixMeshOwnership(meshDir)
+	if err := mesh.SaveAgentStatus(meshDir, st); err != nil {
+		return err
+	}
+	if err := fixMeshOwnership(meshDir); err != nil {
+		return err
+	}
 	_ = mesh.NewEventLog(filepath.Join(meshDir, "events.jsonl")).Append(mesh.Event{
 		Level: "info", Type: "ExitRotated", NodeID: id.NodeID, NodeName: id.NodeName,
 		Message: fmt.Sprintf("已轮换节点 %s 的集群专用出口凭据", id.NodeName),
@@ -2331,30 +2931,75 @@ func (rt meshRuntime) cmdRevoke(opts meshCLIOptions) error {
 		ctrlPort = id.ControlPlanes[0].ControlPort
 	}
 	var rec mesh.ClusterNodeRecord
-	err = rt.withControlPlaneDaemonPaused(ctrlPort, func() error {
+	var localCommitted bool
+	var syncRes meshSyncResult
+	svcOK, permsOK, fnErr, postErr := rt.runWithControlPlaneDaemonPaused(ctrlPort, func() error {
 		freshSrv, err := mesh.NewControlPlaneServer(meshDir, nil)
 		if err != nil {
 			return err
 		}
 		revoked, err := freshSrv.RevokeNode(opts.node, "admin_revoked")
+		rec = revoked
+		if revoked.NodeID != "" {
+			localCommitted = true
+		}
 		if err != nil {
 			return err
 		}
-		rec = revoked
-		_ = fixMeshOwnership(meshDir)
+		st := freshSrv.StateSnapshot()
+		if selfRec, ok := st.Nodes[id.NodeID]; ok && selfRec.DesiredSpec.NodeID != "" {
+			if err := mesh.SaveAgentSpec(meshDir, selfRec.DesiredSpec); err != nil {
+				return fmt.Errorf("吊销已本地提交，但写入控制机 NodeSpec 失败：%w", err)
+			}
+		}
+		if err := fixMeshOwnership(meshDir); err != nil {
+			return fmt.Errorf("吊销已本地提交，但校验集群目录权限失败：%w", err)
+		}
 		// Trigger immediate local sync & Sub-Store update on control plane.
-		_, _ = rt.dep.reconcileMeshNode(rt.statePath, true, true, rt.subClient)
+		// Never roll back the committed CRL revocation if downstream propagation fails!
+		res, syncErr := rt.dep.reconcileMeshNode(rt.statePath, true, true, rt.subClient)
+		syncRes = res
+		if syncErr != nil {
+			return fmt.Errorf("证书吊销已本地提交，但控制机本机协调失败：%w", syncErr)
+		}
 		return nil
 	})
-	if err != nil {
-		return err
-	}
-	rollout, _ := rt.loadRolloutSummary()
+	rollout, rolloutErr := rt.loadRolloutSummary()
+	subSynced := rolloutErr == nil && rolloutSubscriptionsSynced(rollout) && len(syncRes.SubStoreErrors) == 0
+	criticalErr := errors.Join(fnErr, postErr)
+	partialFail := criticalErr != nil || !svcOK || !permsOK || rolloutErr != nil || len(syncRes.SubStoreErrors) > 0
 	if opts.jsonOutput {
-		_, err = rt.stdout.Write(asJSON(object{"applied": true, "revoked_node_id": rec.NodeID, "revoked_node_name": rec.NodeName, "revoked_host": rec.Status.Host, "rollout": rollout}))
-		return err
+		out := object{
+			"applied":              localCommitted,
+			"revoked_node_id":      rec.NodeID,
+			"revoked_node_name":    rec.NodeName,
+			"revoked_host":         rec.Status.Host,
+			"local_committed":      localCommitted,
+			"service_healthy":      svcOK,
+			"permissions_verified": permsOK,
+			"cluster_converged":    rolloutErr == nil && rollout.Converged,
+			"subscription_synced":  subSynced,
+			"partial_failure":      partialFail,
+			"rollout":              rollout,
+		}
+		if len(syncRes.SubStoreErrors) > 0 {
+			out["substore_errors"] = syncRes.SubStoreErrors
+		}
+		if criticalErr != nil {
+			out["error"] = mesh.SanitizeMessage(criticalErr.Error())
+		}
+		if _, wErr := rt.stdout.Write(asJSON(out)); wErr != nil {
+			return wErr
+		}
+		return criticalErr
+	}
+	if criticalErr != nil {
+		return criticalErr
 	}
 	_, _ = fmt.Fprintf(rt.stdout, "已吊销节点 %s (公网 IP %s · ID %s) 并触发全网摘除。\n", rec.NodeName, formatHostOrDash(rec.Status.Host), rec.NodeID)
+	if len(syncRes.SubStoreErrors) > 0 {
+		_, _ = fmt.Fprintf(rt.stdout, "告警 · 证书吊销已本地提交，但外部 Sub-Store 订阅同步存在部分失败（请检查 mesh sub status）\n")
+	}
 	return writeRolloutText(rt.stdout, rollout)
 }
 
@@ -2458,8 +3103,47 @@ func (rt meshRuntime) cmdRunAgent(opts meshCLIOptions) error {
 	if spec, err := mesh.LoadAgentSpec(meshDir); err == nil && spec.Maintenance.HeartbeatInterval.Duration >= 10*time.Second {
 		interval = spec.Maintenance.HeartbeatInterval.Duration
 	}
+	evLog := mesh.NewEventLog(filepath.Join(meshDir, "events.jsonl"))
+	consecutiveFailures := 0
+	lastErrKind := ""
+	runAgentStep := func() {
+		_, renewed, stepErr := agent.Step(ctx)
+		if stepErr != nil {
+			consecutiveFailures++
+			errKind := "HeartbeatFailed"
+			if strings.Contains(stepErr.Error(), "证书续签") {
+				errKind = "CertRenewFailed"
+			}
+			safeMsg := mesh.SanitizeMessage(stepErr.Error())
+			_, _ = fmt.Fprintf(os.Stderr, "[xrayctl-mesh] %s (failures=%d): %s\n", errKind, consecutiveFailures, safeMsg)
+			if consecutiveFailures == 1 || consecutiveFailures%5 == 0 || errKind != lastErrKind {
+				_ = evLog.Append(mesh.Event{
+					Level: "error", Type: errKind, NodeID: id.NodeID, NodeName: id.NodeName,
+					Reason:  fmt.Sprintf("consecutive_failures=%d", consecutiveFailures),
+					Message: safeMsg,
+				})
+				lastErrKind = errKind
+			}
+			return
+		}
+		if consecutiveFailures > 0 {
+			_ = evLog.Append(mesh.Event{
+				Level: "info", Type: "HeartbeatRecovered", NodeID: id.NodeID, NodeName: id.NodeName,
+				Message: fmt.Sprintf("节点 %s 心跳与控制面通信已恢复（此前连续失败 %d 次）", id.NodeName, consecutiveFailures),
+			})
+			consecutiveFailures = 0
+			lastErrKind = ""
+		}
+		if renewed {
+			_ = evLog.Append(mesh.Event{
+				Level: "info", Type: "CertAutoRenewed", NodeID: id.NodeID, NodeName: id.NodeName,
+				Message: fmt.Sprintf("节点 %s mTLS 客户端证书已自动续签并生效", id.NodeName),
+			})
+		}
+	}
+
 	// Run immediate initial heartbeat.
-	_, _, _ = agent.Step(ctx)
+	runAgentStep()
 
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -2470,7 +3154,7 @@ func (rt meshRuntime) cmdRunAgent(opts meshCLIOptions) error {
 		case <-tunnelDone:
 			return errors.New("Control-over-REALITY 本地隧道异常退出，等待 systemd 重启")
 		case <-ticker.C:
-			_, _, _ = agent.Step(ctx)
+			runAgentStep()
 		}
 	}
 }

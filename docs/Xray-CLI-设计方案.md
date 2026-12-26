@@ -40,7 +40,7 @@ flowchart TD
 
 | 路径 | 用途 |
 | --- | --- |
-| `/usr/local/bin/xrayctl-core-<版本>` | 固定版本的独立核心（当前为 `26.11.9`，核心迁移后可能并存多个固定版本）。已有文件摘要或权限不符时拒绝覆盖 |
+| `/usr/local/bin/xrayctl-core-<版本>` | 固定版本的独立核心（当前为 `26.12.22`，兼容保留历史迁移版本 `26.11.9`，核心迁移后可能并存多个固定版本）。已有文件摘要或权限不符时拒绝覆盖 |
 | `/etc/systemd/system/xrayctl.service` | 托管单元，动态用户、失败重启、开机自启 |
 | `/var/lib/xrayctl/selection.json` | 端口、SNI、区域、两层规则的归属、当前及上一修订编号和可选的核心版本 |
 | `/var/lib/xrayctl/selection.json.lock` | Linux 文件锁使用的普通文件。关掉文件描述符即释放锁；日常操作保留，仅 `uninstall --purge --apply` 在目录无其他残留时一并移除 |
@@ -48,7 +48,7 @@ flowchart TD
 | `/var/lib/xrayctl/server.json` | 当前服务端配置，供 systemd 读取 |
 | `/var/lib/xrayctl/revisions/<编号>/` | 含 `node.json`、`server.json`、`client.json` 和 `uri.txt`。修订目录权限为 `0700`，新建敏感文件权限为 `0600` |
 | `/var/lib/xrayctl/revisions/.pruning-<编号>/` | 已校验并进入清理流程的修订，清理中断时可能包含凭据 |
-| `/var/lib/xrayctl/mesh/` | 集群状态目录（未入群单机不创建）。控制机存放 root 私有 `ca.key.json`、`tokens.json`、`substore.secret.yaml`、`subscriptions/` 及共享 `cluster.yaml`、`revoked.json`、`events.jsonl`；全部集群节点在 `agent/` 存放低权限守护状态，在 `local_policy.json` 与 `tombstones.json` 存放本机策略和 7 天墓碑 |
+| `/var/lib/xrayctl/mesh/` | 集群状态目录（未入群单机不创建）。全部集群节点持有受 root 保护的 `root_trust.json`（`0600`）、`local_policy.json`、`tombstones.json`、`events.jsonl`（`0660` 诊断日志）与低权限 `agent/`；控制机额外存放 root 私有 `ca.key.json`、`tokens.json`、`revoked.json.bak`、`substore.secret.yaml`、`subscriptions/` 及共享 `cluster.yaml`、`revoked.json` |
 | `/etc/systemd/system/xrayctl-mesh.service`、`xrayctl-mesh-issuer.{socket,service}`、`xrayctl-sync.{service,path,timer}` | 集群控制面/心跳守护、按需 Root 证书签发器与事件/定时协调器单元（`uninstall --purge --apply` 会自动停用并彻底清理） |
 
 历史修订中保留访问凭据和服务端私钥。请限制对修订目录及备份的访问，避免将真实配置纳入版本控制。使用 [prune 或 uninstall --purge](operations.md#清理与卸载) 管理或彻底清理历史修订。
@@ -79,6 +79,6 @@ flowchart TD
 
 ## 设计参考
 
-- [Xray-core v26.11.9 官方发布物](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9) 与[对应源码](https://github.com/XTLS/Xray-core/tree/v26.11.9)。嵌入和分发均保留原 ZIP、README 和许可证。
+- [Xray-core v26.12.22 官方发布物](https://github.com/XTLS/Xray-core/releases/tag/v26.12.22) 与[对应源码](https://github.com/XTLS/Xray-core/tree/v26.12.22)（历史兼容迁移基线 [v26.11.9](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9)）。嵌入和分发均保留原 ZIP、README 和许可证，供应链公告复核见[核心依赖与安全公告说明](security-advisories.md)。
 - [XTLS/Xray-install](https://github.com/XTLS/Xray-install/blob/main/README_zh-Hans.md) 提供核心安装与更新。xrayctl 使用独立路径与单元名，避免覆盖已有实例。
 - [233boy/Xray](https://github.com/233boy/Xray) 和 [v2ray-agent](https://github.com/mack-a/v2ray-agent) 提供多种节点管理入口。xrayctl 保留单一协议组合，以便验证重复执行、失败恢复及自动化输出。

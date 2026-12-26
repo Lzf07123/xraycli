@@ -1,0 +1,12 @@
+# Tracked upstream Xray-core binary advisories (SEC-11)
+# Each entry MUST be documented with reachability analysis and review date in
+# docs/security-advisories.md. Any advisory NOT listed here fails CI immediately.
+#
+# Remaining advisories in Xray-core v26.12.22 (Go 1.27.5):
+# Pion DTLS v3.1.5 (not used by VLESS+REALITY, Hysteria2/QUIC, SOCKS5, or HTTP(S))
+GO-2026-7069
+GO-2026-7068
+GO-2026-7066
+GO-2026-7057
+GO-2026-7056
+GO-2026-7040

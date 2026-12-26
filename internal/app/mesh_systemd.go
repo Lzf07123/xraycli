@@ -295,9 +295,19 @@ func (m meshSystemd) removeUnits() ([]string, error) {
 			errs = errors.Join(errs, fmt.Errorf("拒绝删除非普通单元文件 %s", p))
 			continue
 		}
-		if m.ctl != nil && st.Loaded {
-			_, _ = m.ctl("stop", name)
-			_, _ = m.ctl("disable", name)
+		if m.ctl != nil && (st.Loaded || st.Active || st.Enabled) {
+			if _, err := m.ctl("stop", name); err != nil {
+				after := m.inspectUnit(name)
+				if after.Active {
+					errs = errors.Join(errs, fmt.Errorf("停止集群单元 %s 失败，%w", name, err))
+				}
+			}
+			if _, err := m.ctl("disable", name); err != nil {
+				after := m.inspectUnit(name)
+				if after.Enabled {
+					errs = errors.Join(errs, fmt.Errorf("禁用集群单元 %s 失败，%w", name, err))
+				}
+			}
 		}
 		if statErr == nil {
 			if err := removeFile(p); err != nil {
@@ -309,8 +319,22 @@ func (m meshSystemd) removeUnits() ([]string, error) {
 		}
 	}
 	if reloaded && m.ctl != nil {
-		_, _ = m.ctl("daemon-reload")
+		if _, err := m.ctl("daemon-reload"); err != nil {
+			errs = errors.Join(errs, fmt.Errorf("执行 systemctl daemon-reload 失败，%w", err))
+		}
 		_, _ = m.ctl("reset-failed")
+	}
+	// Post-removal verification: ensure no managed unit files or active mesh units remain.
+	for _, name := range allMeshUnits {
+		p := m.unitPath(name)
+		if _, statErr := os.Lstat(p); statErr == nil {
+			errs = errors.Join(errs, fmt.Errorf("集群单元文件 %s 卸载后仍残留", p))
+		}
+		if m.ctl != nil {
+			if after := m.inspectUnit(name); after.Active {
+				errs = errors.Join(errs, fmt.Errorf("集群单元 %s 卸载后仍在运行", name))
+			}
+		}
 	}
 	return removed, errs
 }
@@ -345,63 +369,67 @@ func fixMeshOwnership(meshDir string) error {
 	}
 	u, err := user.Lookup(meshUserName)
 	if err != nil {
-		return nil
+		return fmt.Errorf("查找低权限系统用户 %s 失败，无法验证权限边界：%w", meshUserName, err)
 	}
 	uid, err1 := strconv.Atoi(u.Uid)
 	gid, err2 := strconv.Atoi(u.Gid)
-	if err1 != nil || err2 != nil {
-		return nil
+	if err1 != nil || err2 != nil || uid <= 0 || gid <= 0 {
+		return fmt.Errorf("低权限系统用户 %s 的 UID/GID 无效 (%s:%s)", meshUserName, u.Uid, u.Gid)
 	}
 
+	var errs error
 	// Allow _xrayctl-mesh traverse-only (--x) on /var/lib/xrayctl (0710).
 	// All chown/chmod operations use openat(O_NOFOLLOW) + fchown/fchmod to
 	// prevent symlink or hardlink privilege escalation by _xrayctl-mesh.
 	stateDir := filepath.Dir(meshDir)
-	_ = safeChownChmodDir(stateDir, 0, gid, 0710)
-	_ = safeChownChmodDir(meshDir, 0, gid, 0750)
+	errs = errors.Join(errs, safeChownChmodDir(stateDir, 0, gid, 0710))
+	errs = errors.Join(errs, safeChownChmodDir(meshDir, 0, gid, 0750))
 
 	// Shared group-readable metadata.
 	for _, name := range []string{"cluster.yaml", "revoked.json"} {
-		_ = safeChownChmodRegular(filepath.Join(meshDir, name), 0, gid, 0640)
+		errs = errors.Join(errs, safeChownChmodRegular(filepath.Join(meshDir, name), 0, gid, 0640))
 	}
 
 	// Ring event log writable by both root and _xrayctl-mesh (in-place under ProtectSystem=strict).
 	evPath := filepath.Join(meshDir, "events.jsonl")
-	_ = safeCreateRegularIfMissing(evPath, 0660)
-	_ = safeChownChmodRegular(evPath, 0, gid, 0660)
+	errs = errors.Join(errs, safeCreateRegularIfMissing(evPath, 0660))
+	errs = errors.Join(errs, safeChownChmodRegular(evPath, 0, gid, 0660))
 
 	// Strictly root-only secret files & directories.
 	for _, name := range []string{
-		"ca.key.json", "tokens.json", "tokens.json.lock", "revoked.json.lock",
+		"ca.key.json", "tokens.json", "tokens.json.lock", "revoked.json.lock", "revoked.json.bak",
 		"substore.secret.yaml", "local_policy.json", "tombstones.json", "sync_meta.json", "root_trust.json",
+		"leave_tx.json",
 	} {
-		_ = safeChownChmodRegular(filepath.Join(meshDir, name), 0, 0, 0600)
+		errs = errors.Join(errs, safeChownChmodRegular(filepath.Join(meshDir, name), 0, 0, 0600))
 	}
 	subDir := filepath.Join(meshDir, "subscriptions")
-	_ = safeChownChmodDir(subDir, 0, 0, 0700)
+	errs = errors.Join(errs, safeChownChmodDir(subDir, 0, 0, 0700))
 
 	// Agent-owned directory and STRICT ALLOWLIST of expected files inside it
 	// (never iterate arbitrary filenames in an unprivileged-writable directory as root).
 	agentDir := filepath.Join(meshDir, "agent")
-	if err := os.MkdirAll(agentDir, 0700); err == nil {
-		_ = safeChownChmodDir(agentDir, uid, gid, 0700)
+	if err := os.MkdirAll(agentDir, 0700); err != nil {
+		errs = errors.Join(errs, err)
+	} else {
+		errs = errors.Join(errs, safeChownChmodDir(agentDir, uid, gid, 0700))
 		for _, name := range []string{
 			"identity.json", "spec.json", "status.json",
 			"cluster_state.json", "cluster_state.json.lock", "sync.trigger",
 		} {
-			_ = safeChownChmodRegular(filepath.Join(agentDir, name), uid, gid, 0600)
+			errs = errors.Join(errs, safeChownChmodRegular(filepath.Join(agentDir, name), uid, gid, 0600))
 		}
 	}
-	return nil
+	return errs
 }
 
 // restoreStandaloneStateDirMode resets /var/lib/xrayctl back to 0700 root:root
 // after leaving a cluster.
-func restoreStandaloneStateDirMode(statePath string) {
+func restoreStandaloneStateDirMode(statePath string) error {
 	if runtime.GOOS != "linux" || os.Geteuid() != 0 {
-		return
+		return nil
 	}
-	_ = safeChownChmodDir(filepath.Dir(statePath), 0, 0, 0700)
+	return safeChownChmodDir(filepath.Dir(statePath), 0, 0, 0700)
 }
 
 func verifyControlPlaneListening(port int, timeout time.Duration) error {
@@ -523,11 +551,19 @@ func startRealityTunnel(ctx context.Context, exe string, ep mesh.ControlPlaneEnd
 			}),
 		}},
 	}
+	attr, attrErr := unprivilegedClientProcess(exe, true)
+	if attrErr != nil {
+		return nil, fmt.Errorf("启动 Control-over-REALITY 本地隧道失败，%w", attrErr)
+	}
 	tctx, cancel := context.WithCancel(ctx)
 	cmd := exec.CommandContext(tctx, exe, "run", "-format", "json", "-c", "stdin:")
-	cmd.Dir = filepath.Dir(exe)
-	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
-	cmd.SysProcAttr = unprivilegedClientProcess(exe, true)
+	if runtime.GOOS == "linux" {
+		cmd.Dir = "/"
+	} else {
+		cmd.Dir = filepath.Dir(exe)
+	}
+	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/nonexistent"}
+	cmd.SysProcAttr = attr
 	cmd.Stdin = bytes.NewReader(asJSON(cfg))
 	stderrBuf := &limitedBuffer{max: 4 << 10}
 	cmd.Stderr = stderrBuf
@@ -540,6 +576,13 @@ func startRealityTunnel(ctx context.Context, exe string, ep mesh.ControlPlaneEnd
 		_ = cmd.Wait()
 		close(done)
 	}()
+	if attr != nil && attr.Credential != nil {
+		if privErr := verifyChildDroppedPrivileges(cmd.Process.Pid, attr.Credential.Uid, attr.Credential.Gid); privErr != nil {
+			cancel()
+			<-done
+			return nil, fmt.Errorf("Control-over-REALITY 本地隧道权限校验失败，%w", privErr)
+		}
+	}
 
 	addr := fmt.Sprintf("127.0.0.1:%d", localPort)
 	deadline := time.Now().Add(5 * time.Second)

@@ -31,57 +31,87 @@ func hasCapSysPtrace() bool {
 	return false
 }
 
-// unprivilegedClientProcess returns a SysProcAttr with Pdeathsig=SIGKILL that
-// also drops privileges from root (UID 0) to an unprivileged user (nobody or
-// _xrayctl-mesh) whenever the current process is root and exe is executable by
-// unprivileged users (e.g. /usr/local/bin/xrayctl-core-* 0755). When
-// needProcInspect is true (caller invokes ownsSocket on /proc/<pid>/fd),
-// dropping UID requires CAP_SYS_PTRACE so the parent can still verify the
-// child's listening socket inode.
-func unprivilegedClientProcess(exe string, needProcInspect bool) *syscall.SysProcAttr {
-	attr := &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
-	if os.Geteuid() != 0 {
-		return attr
-	}
-	if needProcInspect && !hasCapSysPtrace() {
-		return attr
-	}
-	// Verify every parent directory and exe itself allow other-execute (--x)
-	// so temporary root-owned 0700 test directories don't fail execve.
-	if !pathAccessibleToOthers(exe) {
-		return attr
-	}
-	uid, gid := uint32(65534), uint32(65534) // default nobody
-	for _, name := range []string{meshUserName, "nobody"} {
-		if u, err := user.Lookup(name); err == nil {
-			if pu, e1 := strconv.ParseUint(u.Uid, 10, 32); e1 == nil && pu > 0 {
-				if pg, e2 := strconv.ParseUint(u.Gid, 10, 32); e2 == nil && pg > 0 {
-					uid, gid = uint32(pu), uint32(pg)
-					break
-				}
-			}
+// lookupUnprivilegedAccount resolves the dedicated low-privilege account used
+// for temporary Xray-core helper processes (preferring _xrayctl-mesh, then
+// nobody/nfsnobody). Refuses UID 0 or GID 0.
+func lookupUnprivilegedAccount() (uint32, uint32, error) {
+	for _, name := range []string{meshUserName, "nobody", "nfsnobody"} {
+		u, err := user.Lookup(name)
+		if err != nil {
+			continue
+		}
+		pu, e1 := strconv.ParseUint(u.Uid, 10, 32)
+		pg, e2 := strconv.ParseUint(u.Gid, 10, 32)
+		if e1 == nil && e2 == nil && pu > 0 && pg > 0 {
+			return uint32(pu), uint32(pg), nil
 		}
 	}
-	attr.Credential = &syscall.Credential{
-		Uid:    uid,
-		Gid:    gid,
-		Groups: []uint32{},
-	}
-	return attr
+	return 0, 0, fmt.Errorf("未找到可用的低权限系统账户（%s 或 nobody），拒绝以 root 运行临时核心", meshUserName)
 }
 
-func pathAccessibleToOthers(path string) bool {
+// unprivilegedClientProcess returns a SysProcAttr with Pdeathsig=SIGKILL that
+// strictly drops privileges from root (UID 0) to a dedicated unprivileged
+// account with zero supplementary groups (SEC-09). When running as root, any
+// inability to drop privileges (missing unprivileged user, inaccessible exe
+// path, or missing CAP_SYS_PTRACE when socket ownership inspection is needed)
+// fails closed and returns an error instead of falling back to root.
+func unprivilegedClientProcess(exe string, needProcInspect bool) (*syscall.SysProcAttr, error) {
+	attr := &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	if os.Geteuid() != 0 {
+		return attr, nil
+	}
+	if needProcInspect && !hasCapSysPtrace() {
+		return nil, errors.New("拒绝以 root 权限启动临时核心：当前环境缺少 CAP_SYS_PTRACE，无法在降权后校验套接字归属")
+	}
+	uid, gid, err := lookupUnprivilegedAccount()
+	if err != nil {
+		return nil, err
+	}
+	// Verify every parent directory and exe itself are executable by (uid, gid)
+	// so temporary core helpers never fail silently or require elevated privileges.
+	if !pathAccessibleToUser(exe, uid, gid) {
+		return nil, fmt.Errorf("拒绝以 root 权限启动临时核心：可执行路径 %s 无法由低权限账户 (uid=%d, gid=%d) 访问或执行", exe, uid, gid)
+	}
+	attr.Credential = &syscall.Credential{
+		Uid:         uid,
+		Gid:         gid,
+		Groups:      []uint32{},
+		NoSetGroups: false,
+	}
+	return attr, nil
+}
+
+func modeAllows(st *syscall.Stat_t, uid, gid uint32, permMask uint32) bool {
+	mode := uint32(st.Mode)
+	if st.Uid == uid {
+		return (mode>>6)&permMask == permMask
+	}
+	if st.Gid == gid {
+		return (mode>>3)&permMask == permMask
+	}
+	return mode&permMask == permMask
+}
+
+func pathAccessibleToUser(path string, uid, gid uint32) bool {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return false
 	}
 	info, err := os.Stat(abs)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0005 != 0005 {
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || !modeAllows(st, uid, gid, 05) { // r-x on executable
 		return false
 	}
 	for dir := filepath.Dir(abs); ; dir = filepath.Dir(dir) {
 		dinfo, err := os.Stat(dir)
-		if err != nil || !dinfo.IsDir() || dinfo.Mode().Perm()&0001 == 0 {
+		if err != nil || !dinfo.IsDir() {
+			return false
+		}
+		dst, ok := dinfo.Sys().(*syscall.Stat_t)
+		if !ok || !modeAllows(dst, uid, gid, 01) { // --x traverse on parent dirs
 			return false
 		}
 		parent := filepath.Dir(dir)
@@ -90,6 +120,73 @@ func pathAccessibleToOthers(path string) bool {
 		}
 	}
 	return true
+}
+
+// verifyChildDroppedPrivileges inspects /proc/<pid>/status when running as root
+// to verify the temporary core helper actually dropped UID, GID, supplementary
+// groups, and effective/permitted capabilities.
+func verifyChildDroppedPrivileges(pid int, wantUID, wantGID uint32) error {
+	if os.Geteuid() != 0 || pid <= 0 {
+		return nil
+	}
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+	if err != nil {
+		return fmt.Errorf("无法校验临时核心进程 %d 的降权状态，%w", pid, err)
+	}
+	return parseProcStatusDroppedPrivileges(string(data), wantUID, wantGID)
+}
+
+func parseProcStatusDroppedPrivileges(status string, wantUID, wantGID uint32) error {
+	var seenUID, seenGID, seenCapEff, seenCapPrm bool
+	for _, line := range strings.Split(status, "\n") {
+		if val, ok := strings.CutPrefix(line, "Uid:"); ok {
+			fields := strings.Fields(val)
+			if len(fields) < 4 {
+				return errors.New("临时核心进程 Uid 状态格式异常")
+			}
+			for _, f := range fields[:4] {
+				v, err := strconv.ParseUint(f, 10, 32)
+				if err != nil || v == 0 || uint32(v) != wantUID {
+					return fmt.Errorf("临时核心进程未正确降权（Uid=%s，期望 %d）", strings.TrimSpace(val), wantUID)
+				}
+			}
+			seenUID = true
+		} else if val, ok := strings.CutPrefix(line, "Gid:"); ok {
+			fields := strings.Fields(val)
+			if len(fields) < 4 {
+				return errors.New("临时核心进程 Gid 状态格式异常")
+			}
+			for _, f := range fields[:4] {
+				v, err := strconv.ParseUint(f, 10, 32)
+				if err != nil || v == 0 || uint32(v) != wantGID {
+					return fmt.Errorf("临时核心进程未正确降权（Gid=%s，期望 %d）", strings.TrimSpace(val), wantGID)
+				}
+			}
+			seenGID = true
+		} else if val, ok := strings.CutPrefix(line, "Groups:"); ok {
+			for _, f := range strings.Fields(val) {
+				if v, err := strconv.ParseUint(f, 10, 32); err == nil && v == 0 {
+					return errors.New("临时核心进程仍保留 root (gid=0) 附加用户组")
+				}
+			}
+		} else if val, ok := strings.CutPrefix(line, "CapEff:"); ok {
+			mask, err := strconv.ParseUint(strings.TrimSpace(val), 16, 64)
+			if err != nil || mask != 0 {
+				return fmt.Errorf("临时核心进程仍保留有效特权能力 (CapEff=%s)", strings.TrimSpace(val))
+			}
+			seenCapEff = true
+		} else if val, ok := strings.CutPrefix(line, "CapPrm:"); ok {
+			mask, err := strconv.ParseUint(strings.TrimSpace(val), 16, 64)
+			if err != nil || mask != 0 {
+				return fmt.Errorf("临时核心进程仍保留许可特权能力 (CapPrm=%s)", strings.TrimSpace(val))
+			}
+			seenCapPrm = true
+		}
+	}
+	if !seenUID || !seenGID || !seenCapEff || !seenCapPrm {
+		return errors.New("临时核心进程 /proc/pid/status 缺少必需的降权校验字段")
+	}
+	return nil
 }
 
 func rootOwned(info os.FileInfo) bool {

@@ -16,7 +16,7 @@ import (
 // LegacyVersion is the core used before selection files recorded a version.
 // Keep it fixed and retain the old digests when advancing Version.
 const LegacyVersion = "26.11.9"
-const Version = LegacyVersion
+const Version = "26.12.22"
 
 const (
 	maxArchiveSize    = 32 << 20
@@ -29,6 +29,10 @@ var releases = map[string]map[string]Asset{
 	LegacyVersion: {
 		"amd64": {"Xray-linux-64.zip", "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82", "e87bce586acdb9136aa5b1f1d9c8db9f1ea1d145b6d86368c7f6f662f9f6a66d"},
 		"arm64": {"Xray-linux-arm64-v8a.zip", "64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be", "c2d1e66a130556d32089adcf38202fcb6f9027e41fb456cc2cda9a5fabdc093a"},
+	},
+	Version: {
+		"amd64": {"Xray-linux-64.zip", "70d9c5eaee8950b117c1a00ee118ae1e65d3bfd4217c7447a4b37b0cb9d7d34e", "1c5640ac2686869b34620ced0677c46482279bd371fb290dc4bade4a5fec7fcd"},
+		"arm64": {"Xray-linux-arm64-v8a.zip", "8285bb6947cd549abdee391ec022860bdf1230a410b4fc57bd2ecbedbe9c4bd6", "8c93d7893cbd54510232fa30c3e0a53282b1b531bc949f077976f86ee473bd42"},
 	},
 }
 

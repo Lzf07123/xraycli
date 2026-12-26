@@ -305,7 +305,7 @@ func (up upstream) hy2Outbound() object {
 	if up.Pin != "" {
 		tlsConfig["pinnedPeerCertSha256"] = up.Pin
 	}
-	return object{"protocol": "hysteria", "settings": object{"version": 2, "address": up.Host, "port": up.Port},
+	return object{"protocol": "hysteria", "settings": object{"version": 2, "address": up.dialAddress(), "port": up.Port},
 		"streamSettings": hy2Stream(tlsConfig, up.Auth)}
 }
 

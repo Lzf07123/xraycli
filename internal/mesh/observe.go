@@ -426,17 +426,34 @@ func BuildConditions(in ConditionInput) []Condition {
 
 // --- Rollout status summary ---
 
+// SubPublishState explicitly distinguishes local snapshot state from remote
+// Sub-Store publish verification status (SEC-07).
+type SubPublishState string
+
+const (
+	SubStateLocalOnly  SubPublishState = "LocalOnly"
+	SubStatePending    SubPublishState = "Pending"
+	SubStatePublishing SubPublishState = "Publishing"
+	SubStateVerified   SubPublishState = "Verified"
+	SubStateFailed     SubPublishState = "Failed"
+	SubStateDisabled   SubPublishState = "Disabled"
+)
+
 type SubPushMeta struct {
-	Subscription  string    `json:"subscription"`
-	Format        string    `json:"format"`
-	SubRevision   string    `json:"sub_revision"`
-	LastPushedRev string    `json:"last_pushed_rev,omitempty"`
-	LastPushAt    time.Time `json:"last_push_at,omitempty"`
-	LastError     string    `json:"last_error,omitempty"`
-	RouteCount    int       `json:"route_count"`
-	DesiredCount  int       `json:"desired_count"`
-	MissingRoutes []string  `json:"missing_routes,omitempty"`
-	EmptyGuarded  bool      `json:"empty_guarded,omitempty"`
+	Subscription       string          `json:"subscription"`
+	Format             string          `json:"format"`
+	SubRevision        string          `json:"sub_revision"`
+	State              SubPublishState `json:"state,omitempty"`
+	RemoteEnabled      bool            `json:"remote_enabled,omitempty"`
+	TargetID           string          `json:"target_id,omitempty"`
+	LastPushedRev      string          `json:"last_pushed_rev,omitempty"`
+	LastPushedTargetID string          `json:"last_pushed_target_id,omitempty"`
+	LastPushAt         time.Time       `json:"last_push_at,omitempty"`
+	LastError          string          `json:"last_error,omitempty"`
+	RouteCount         int             `json:"route_count"`
+	DesiredCount       int             `json:"desired_count"`
+	MissingRoutes      []string        `json:"missing_routes,omitempty"`
+	EmptyGuarded       bool            `json:"empty_guarded,omitempty"`
 }
 
 type RolloutNodeRow struct {
@@ -456,16 +473,20 @@ type RolloutNodeRow struct {
 }
 
 type RolloutSubRow struct {
-	Name          string   `json:"name"`
-	Enabled       bool     `json:"enabled"`
-	Format        string   `json:"format"`
-	Desired       int      `json:"desired"`
-	Published     int      `json:"published"`
-	Missing       []string `json:"missing,omitempty"`
-	SubRevision   string   `json:"sub_revision,omitempty"`
-	LastPushedRev string   `json:"last_pushed_rev,omitempty"`
-	Synced        bool     `json:"synced"`
-	LastError     string   `json:"last_error,omitempty"`
+	Name               string          `json:"name"`
+	Enabled            bool            `json:"enabled"`
+	Format             string          `json:"format"`
+	Desired            int             `json:"desired"`
+	Published          int             `json:"published"`
+	Missing            []string        `json:"missing,omitempty"`
+	SubRevision        string          `json:"sub_revision,omitempty"`
+	LastPushedRev      string          `json:"last_pushed_rev,omitempty"`
+	TargetID           string          `json:"target_id,omitempty"`
+	LastPushedTargetID string          `json:"last_pushed_target_id,omitempty"`
+	RemoteEnabled      bool            `json:"remote_enabled,omitempty"`
+	PublishState       SubPublishState `json:"publish_state"`
+	Synced             bool            `json:"synced"`
+	LastError          string          `json:"last_error,omitempty"`
 }
 
 type RolloutSummary struct {
@@ -574,17 +595,21 @@ func BuildRolloutSummary(compiled CompiledCluster, records []ClusterNodeRecord, 
 
 	for _, name := range compiled.SubOrder {
 		csub := compiled.Subscriptions[name]
-		meta := subMeta[name]
+		meta, hasMeta := subMeta[name]
 		row := RolloutSubRow{
-			Name:          name,
-			Enabled:       csub.Spec.IsEnabled(),
-			Format:        csub.Spec.Format,
-			Desired:       len(csub.DesiredRoutes),
-			SubRevision:   meta.SubRevision,
-			LastPushedRev: meta.LastPushedRev,
-			LastError:     SanitizeMessage(meta.LastError),
+			Name:               name,
+			Enabled:            csub.Spec.IsEnabled(),
+			Format:             csub.Spec.Format,
+			Desired:            len(csub.DesiredRoutes),
+			SubRevision:        meta.SubRevision,
+			LastPushedRev:      meta.LastPushedRev,
+			TargetID:           meta.TargetID,
+			LastPushedTargetID: meta.LastPushedTargetID,
+			RemoteEnabled:      meta.RemoteEnabled,
+			LastError:          SanitizeMessage(meta.LastError),
 		}
 		if !csub.Spec.IsEnabled() {
+			row.PublishState = SubStateDisabled
 			row.Synced = true
 			summary.Subscriptions = append(summary.Subscriptions, row)
 			continue
@@ -600,8 +625,43 @@ func BuildRolloutSummary(compiled CompiledCluster, records []ClusterNodeRecord, 
 				row.Missing = append(row.Missing, want.Label)
 			}
 		}
-		row.Synced = len(row.Missing) == 0 && meta.LastError == "" && (meta.SubRevision == "" || meta.LastPushedRev == "" || meta.SubRevision == meta.LastPushedRev)
-		if len(row.Missing) > 0 || meta.LastError != "" {
+
+		// Determine explicit PublishState and Synced consistently (SEC-07).
+		remoteRequired := meta.RemoteEnabled || meta.TargetID != "" || meta.LastPushedRev != "" ||
+			meta.State == SubStateVerified || meta.State == SubStatePublishing || meta.State == SubStateFailed
+		targetMatches := meta.TargetID == "" || (meta.LastPushedTargetID != "" && meta.LastPushedTargetID == meta.TargetID)
+		revMatches := meta.SubRevision != "" && meta.LastPushedRev != "" && meta.SubRevision == meta.LastPushedRev
+
+		switch {
+		case meta.LastError != "" || meta.State == SubStateFailed:
+			row.PublishState = SubStateFailed
+			row.Synced = false
+		case len(row.Missing) > 0:
+			row.PublishState = SubStatePending
+			row.Synced = false
+		case remoteRequired:
+			if meta.State == SubStatePublishing {
+				row.PublishState = SubStatePublishing
+				row.Synced = false
+			} else if revMatches && targetMatches && meta.State != SubStatePending {
+				row.PublishState = SubStateVerified
+				row.Synced = true
+			} else {
+				row.PublishState = SubStatePending
+				row.Synced = false
+			}
+		default:
+			if hasMeta && meta.State == SubStatePending {
+				row.PublishState = SubStatePending
+				row.Synced = false
+			} else {
+				row.PublishState = SubStateLocalOnly
+				row.Synced = true
+			}
+		}
+
+		// Cluster-wide convergence MUST include every enabled subscription's sync status.
+		if !row.Synced {
 			summary.Converged = false
 		}
 		summary.Subscriptions = append(summary.Subscriptions, row)

@@ -120,6 +120,13 @@ func (d deployment) prepareTargetNode(dir string, old selection, prior serviceSt
 		if err != nil {
 			return empty, nil, err
 		}
+		if err := enforceCurrentMeshAuthOnRollback(dir, current, &n); err != nil {
+			return empty, nil, err
+		}
+		// If current mesh role/revocation enforcement sanitized stale exit credentials
+		// or revoked upstreams from the historical revision, track the sanitized target ID
+		// while still asserting that choose() does not alter Port/SNI/Zone.
+		r.revision = n.id()
 		r.target, r.port, r.zone, r.host = n.SNI, n.Port, n.Zone, n.Host
 	}
 	if r.host != "" {
@@ -195,12 +202,15 @@ func (d deployment) prepareTargetNode(dir string, old selection, prior serviceSt
 		n.RetiredDefault = len(n.Upstreams) != 0 && !n.hasUpstream(defaultRoute) &&
 			(current.RetiredDefault || current.hasUpstream(defaultRoute))
 	}
-	if r.noDirect && len(n.Upstreams) == 0 && (n.Mesh == nil || !n.Mesh.NoProxy) {
+	if r.noDirect && len(n.Upstreams) == 0 && (n.Mesh == nil || (!n.Mesh.NoProxy && !n.Mesh.DenyDirect)) {
 		return empty, nil, errors.New("--no-direct 需要至少一个上游，不能关闭唯一出口")
 	}
 	n.AllowDirect = len(n.Upstreams) > 0 && !r.noDirect && (n.AllowDirect || r.allowDirect)
-	if n.Mesh != nil && n.Mesh.NoProxy {
+	if n.Mesh != nil && (n.Mesh.NoProxy || n.Mesh.DenyDirect) {
 		n.AllowDirect = false
+	}
+	if r.noDirect && n.directMode() != directOff {
+		return empty, nil, errors.New("安全策略禁止直出，但目标配置仍处于直出模式，已拒绝提交")
 	}
 	if !r.rollback && !prune {
 		n.useCurrentLinkFormat()

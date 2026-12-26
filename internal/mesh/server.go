@@ -968,13 +968,20 @@ func (s *ControlPlaneServer) ApplySpec(spec ClusterSpec) (CompiledCluster, error
 	return compiled, nil
 }
 
-// SetNodeRole updates a node's runtime data-plane role and recompiles specs.
+// SetNodeRole updates a node's runtime data-plane role, revokes stale exit
+// endpoints when the new role cannot provide exit, and recompiles specs.
 func (s *ControlPlaneServer) SetNodeRole(nodeName, newRole string) error {
 	newRole = strings.ToLower(strings.TrimSpace(newRole))
 	if !ValidNodeRole(newRole) {
 		return fmt.Errorf("无效的角色 %q", newRole)
 	}
+	unlock, err := s.lockStateFile()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	s.mu.Lock()
+	s.syncDiskChangesLocked()
 	var targetID string
 	for id, rec := range s.state.Nodes {
 		if strings.EqualFold(rec.NodeName, nodeName) || id == nodeName {
@@ -994,16 +1001,31 @@ func (s *ControlPlaneServer) SetNodeRole(nodeName, newRole string) error {
 	oldRole := rec.Role
 	rec.Role = newRole
 	rec.Status.Role = newRole
+	if !CanProvideExit(newRole) {
+		rec.Status.ExitEndpoints = nil
+	}
+	if newRole == RoleNone {
+		rec.Status.ExitEndpoints = nil
+		rec.Status.PublishedRoutes = nil
+	}
 	rec.StateGen++
 	s.state.Nodes[targetID] = rec
+	s.state.SpecGen++
 	if s.spec != nil {
-		s.state.SpecGen++
-		if compiled, err := s.compileLocked(); err == nil {
-			s.compiled = compiled
+		compiled, cErr := s.compileLocked()
+		if cErr != nil {
+			s.mu.Unlock()
+			return fmt.Errorf("角色变更后重新编译 ClusterSpec 失败，%w", cErr)
+		}
+		s.compiled = compiled
+	} else {
+		if err := s.ensureDefaultNodeSpecLocked(targetID); err != nil {
+			s.mu.Unlock()
+			return err
 		}
 	}
 	s.state.UpdatedAt = s.now()
-	err := s.saveStateLocked()
+	err = s.saveStateLockedNoFlock()
 	stateCopy := s.cloneStateLocked()
 	compiledCopy := s.compiled
 	cb := s.OnStateChanged
@@ -1026,7 +1048,13 @@ func (s *ControlPlaneServer) SetNodeRole(nodeName, newRole string) error {
 
 // RevokeNode adds a node to revoked.json, marks it Removed, and recompiles immediately.
 func (s *ControlPlaneServer) RevokeNode(nodeName, reason string) (ClusterNodeRecord, error) {
+	unlock, err := s.lockStateFile()
+	if err != nil {
+		return ClusterNodeRecord{}, err
+	}
+	defer unlock()
 	s.mu.Lock()
+	s.syncDiskChangesLocked()
 	var target ClusterNodeRecord
 	found := false
 	for _, rec := range s.state.Nodes {
@@ -1044,41 +1072,55 @@ func (s *ControlPlaneServer) RevokeNode(nodeName, reason string) (ClusterNodeRec
 		s.mu.Unlock()
 		return ClusterNodeRecord{}, errors.New("不能吊销当前控制机自身，如需退群请执行 mesh leave")
 	}
+	now := s.now()
 	if err := UpdateRevokedStore(s.RevokedPath, func(revoked *RevokedStore) error {
-		revoked.Revoke(target.NodeID, target.NodeName, reason, s.now())
+		revoked.Revoke(target.NodeID, target.NodeName, reason, now)
 		return nil
 	}); err != nil {
 		s.mu.Unlock()
 		return ClusterNodeRecord{}, err
 	}
 	target.LeaseState = LeaseRemoved
-	target.OfflineSince = s.now()
+	target.OfflineSince = now
+	target.Status.ExitEndpoints = nil
 	target.Status.PublishedRoutes = nil
 	s.state.Nodes[target.NodeID] = target
+	var compileErr error
+	s.state.SpecGen++
 	if s.spec != nil {
-		s.state.SpecGen++
-		if compiled, err := s.compileLocked(); err == nil {
+		if compiled, cErr := s.compileLocked(); cErr == nil {
 			s.compiled = compiled
+		} else {
+			compileErr = cErr
+		}
+	} else {
+		for id := range s.state.Nodes {
+			if id != target.NodeID {
+				_ = s.ensureDefaultNodeSpecLocked(id)
+			}
 		}
 	}
-	s.state.UpdatedAt = s.now()
-	err := s.saveStateLocked()
+	s.state.UpdatedAt = now
+	err = s.saveStateLockedNoFlock()
 	stateCopy := s.cloneStateLocked()
 	compiledCopy := s.compiled
 	cb := s.OnStateChanged
 	s.mu.Unlock()
 	if err != nil {
-		return ClusterNodeRecord{}, err
+		return target, fmt.Errorf("吊销记录已提交但保存集群状态失败，%w", err)
 	}
 	if s.Events != nil {
 		_ = s.Events.Append(Event{
-			Timestamp: s.now(), Level: "warn", Type: "NodeRevoked",
+			Timestamp: now, Level: "warn", Type: "NodeRevoked",
 			NodeID: target.NodeID, NodeName: target.NodeName, Reason: reason,
 			Message: fmt.Sprintf("已吊销节点 %s (ip=%s, id=%s) 证书并从集群摘除", target.NodeName, target.Status.Host, target.NodeID),
 		})
 	}
 	if cb != nil {
 		cb(stateCopy, compiledCopy)
+	}
+	if compileErr != nil {
+		return target, fmt.Errorf("节点 %s 吊销已提交，但重新编译集群配置失败：%w", target.NodeName, compileErr)
 	}
 	return target, nil
 }
@@ -1128,10 +1170,17 @@ func (s *ControlPlaneServer) KickNode(nodeName, reason string) (ClusterNodeRecor
 	s.state.UsedNames[target.NodeName] = true
 	s.state.DeletedNodeIDs[target.NodeID] = now
 	delete(s.state.Nodes, target.NodeID)
+	var compileErr error
+	s.state.SpecGen++
 	if s.spec != nil {
-		s.state.SpecGen++
-		if compiled, err := s.compileLocked(); err == nil {
+		if compiled, cErr := s.compileLocked(); cErr == nil {
 			s.compiled = compiled
+		} else {
+			compileErr = cErr
+		}
+	} else {
+		for id := range s.state.Nodes {
+			_ = s.ensureDefaultNodeSpecLocked(id)
 		}
 	}
 	s.state.UpdatedAt = now
@@ -1141,7 +1190,7 @@ func (s *ControlPlaneServer) KickNode(nodeName, reason string) (ClusterNodeRecor
 	cb := s.OnStateChanged
 	s.mu.Unlock()
 	if err != nil {
-		return ClusterNodeRecord{}, err
+		return target, fmt.Errorf("踢出与吊销已提交但保存集群状态失败，%w", err)
 	}
 	if s.Events != nil {
 		_ = s.Events.Append(Event{
@@ -1152,6 +1201,9 @@ func (s *ControlPlaneServer) KickNode(nodeName, reason string) (ClusterNodeRecor
 	}
 	if cb != nil {
 		cb(stateCopy, compiledCopy)
+	}
+	if compileErr != nil {
+		return target, fmt.Errorf("节点 %s 踢出与吊销已提交，但重新编译集群配置失败：%w", target.NodeName, compileErr)
 	}
 	return target, nil
 }
@@ -1525,7 +1577,7 @@ func (s *ControlPlaneServer) handleBootstrap(w http.ResponseWriter, r *http.Requ
 			s.compiled = compiled
 		}
 	} else {
-		s.ensureDefaultNodeSpecLocked(issued.NodeID)
+		_ = s.ensureDefaultNodeSpecLocked(issued.NodeID)
 	}
 	rec = s.state.Nodes[issued.NodeID]
 	s.state.UpdatedAt = now
@@ -1796,7 +1848,7 @@ func (s *ControlPlaneServer) handleHeartbeat(w http.ResponseWriter, r *http.Requ
 			s.compiled = compiled
 		}
 	} else if s.spec == nil {
-		s.ensureDefaultNodeSpecLocked(certNodeID)
+		_ = s.ensureDefaultNodeSpecLocked(certNodeID)
 	}
 	rec = s.state.Nodes[certNodeID]
 	s.state.UpdatedAt = now
@@ -1909,6 +1961,24 @@ func (s *ControlPlaneServer) handleRenew(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, res)
 }
 
+func (s *ControlPlaneServer) revokedPeerIDsLocked() []string {
+	if s.RevokedPath == "" {
+		return nil
+	}
+	store, err := LoadRevokedStore(s.RevokedPath)
+	if err != nil {
+		return nil
+	}
+	ids := make([]string, 0, len(store.Revoked))
+	for _, r := range store.Revoked {
+		if r.NodeID != "" {
+			ids = append(ids, r.NodeID)
+		}
+	}
+	slices.Sort(ids)
+	return ids
+}
+
 func (s *ControlPlaneServer) compileLocked() (CompiledCluster, error) {
 	if s.spec == nil {
 		return CompiledCluster{}, nil
@@ -1917,7 +1987,8 @@ func (s *ControlPlaneServer) compileLocked() (CompiledCluster, error) {
 	for _, rec := range s.state.Nodes {
 		records = append(records, rec)
 	}
-	compiled, err := Compile(*s.spec, s.state.ClusterID, records, s.state.ControlPlanes, s.state.SpecGen)
+	revokedIDs := s.revokedPeerIDsLocked()
+	compiled, err := CompileWithRevoked(*s.spec, s.state.ClusterID, records, s.state.ControlPlanes, s.state.SpecGen, revokedIDs)
 	if err != nil {
 		return CompiledCluster{}, err
 	}
@@ -1927,7 +1998,9 @@ func (s *ControlPlaneServer) compileLocked() (CompiledCluster, error) {
 				ns.DesiredGen = rec.DesiredSpec.DesiredGen
 			}
 			if s.signingCertPEM != "" && s.signingKeyPEM != "" {
-				_ = SignNodeSpec(&ns, s.signingCertPEM, s.signingKeyPEM)
+				if err := SignNodeSpec(&ns, s.signingCertPEM, s.signingKeyPEM); err != nil {
+					return CompiledCluster{}, fmt.Errorf("签名节点 %s 的 NodeSpec 失败，%w", ns.NodeName, err)
+				}
 			}
 			rec.DesiredSpec = ns
 			s.state.Nodes[id] = rec
@@ -1937,10 +2010,10 @@ func (s *ControlPlaneServer) compileLocked() (CompiledCluster, error) {
 	return compiled, nil
 }
 
-func (s *ControlPlaneServer) ensureDefaultNodeSpecLocked(nodeID string) {
+func (s *ControlPlaneServer) ensureDefaultNodeSpecLocked(nodeID string) error {
 	rec, ok := s.state.Nodes[nodeID]
 	if !ok {
-		return
+		return nil
 	}
 	cps := slices.Clone(s.state.ControlPlanes)
 	if !rec.IsControlPlane {
@@ -1948,24 +2021,35 @@ func (s *ControlPlaneServer) ensureDefaultNodeSpecLocked(nodeID string) {
 			cps[i].ControlPort = 0
 		}
 	}
+	allowDirect := rec.Role != RoleNone
+	directPolicy := ""
+	if rec.Role != RoleNone {
+		directPolicy = "allow"
+	}
 	ns := NodeSpec{
-		ClusterID:     s.state.ClusterID,
-		NodeID:        rec.NodeID,
-		NodeName:      rec.NodeName,
-		Role:          rec.Role,
-		DesiredGen:    s.state.SpecGen,
-		ControlPlanes: cps,
-		Maintenance:   DefaultMaintenanceConfig(),
-		AllowDirect:   rec.Role != RoleNone,
-		NoProxy:       rec.Role == RoleNone,
-		ExposeExit:    CanProvideExit(rec.Role),
+		ClusterID:      s.state.ClusterID,
+		NodeID:         rec.NodeID,
+		NodeName:       rec.NodeName,
+		Role:           rec.Role,
+		DesiredGen:     s.state.SpecGen,
+		ControlPlanes:  cps,
+		Maintenance:    DefaultMaintenanceConfig(),
+		AllowDirect:    allowDirect,
+		DirectPolicy:   directPolicy,
+		NoProxy:        rec.Role == RoleNone,
+		ExposeExit:     CanProvideExit(rec.Role),
+		ExposeHy2Exit:  false,
+		RevokedPeerIDs: s.revokedPeerIDsLocked(),
 	}
 	ns.DesiredHash = ns.ComputeHash()
 	if s.signingCertPEM != "" && s.signingKeyPEM != "" {
-		_ = SignNodeSpec(&ns, s.signingCertPEM, s.signingKeyPEM)
+		if err := SignNodeSpec(&ns, s.signingCertPEM, s.signingKeyPEM); err != nil {
+			return fmt.Errorf("签名默认 NodeSpec 失败，%w", err)
+		}
 	}
 	rec.DesiredSpec = ns
 	s.state.Nodes[nodeID] = rec
+	return nil
 }
 
 func (s *ControlPlaneServer) lockStateFile() (func(), error) {

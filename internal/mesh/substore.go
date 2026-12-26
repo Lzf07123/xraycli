@@ -454,14 +454,7 @@ type SubStoreClient struct {
 }
 
 func isAllowedSubStoreIP(ip netip.Addr) bool {
-	ip = ip.Unmap()
-	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
-		return false
-	}
-	if ip.Is4() {
-		return IsPublicMeshIPv4(ip)
-	}
-	return ip.IsGlobalUnicast()
+	return IsPublicMeshIP(ip)
 }
 
 func subStoreSecretList(backend SubStoreBackend) []string {
@@ -901,13 +894,29 @@ func (c *SubStoreClient) Inspect(ctx context.Context, backend SubStoreBackend, t
 	return res, nil
 }
 
+// ComputeSubTargetID computes an opaque, secret-free SHA-256 fingerprint
+// binding a subscription push record to its exact remote Sub-Store destination
+// (backend name, normalized API base URL, targetKind, and subscription name).
+// Changing the external backend URL or targetKind changes the target ID so
+// cached push state is never reused across different targets.
+func ComputeSubTargetID(backendName, targetKind, subName string, backend SubStoreBackend) string {
+	norm := normalizeSubStoreBaseURL(backend.BackendURL)
+	sum := sha256.Sum256([]byte(fmt.Sprintf("substore-target-v1|%s|%s|%s|%s",
+		strings.TrimSpace(backendName), strings.TrimSpace(targetKind), strings.TrimSpace(subName), norm)))
+	return fmt.Sprintf("%x", sum[:16])
+}
+
 // Push executes the lossless GET -> replace only content -> PATCH workflow.
-// Returns pushed=false with nil error when sub_revision matches lastPushedRev and !force.
+// Returns pushed=false with nil error only when BOTH sub_revision and target_id
+// match the last verified push and !force.
 func (c *SubStoreClient) Push(ctx context.Context, backend SubStoreBackend, agg AggregatedSubscription, meta *SubPushMeta, force bool) (bool, error) {
+	targetID := ComputeSubTargetID(agg.Backend, agg.TargetKind, agg.Name, backend)
 	if meta != nil {
 		meta.Subscription = agg.Name
 		meta.Format = agg.Format
 		meta.SubRevision = agg.SubRevision
+		meta.RemoteEnabled = true
+		meta.TargetID = targetID
 		meta.RouteCount = len(agg.Routes)
 		meta.DesiredCount = agg.DesiredCount
 		meta.MissingRoutes = slices.Clone(agg.MissingRoutes)
@@ -917,19 +926,27 @@ func (c *SubStoreClient) Push(ctx context.Context, backend SubStoreBackend, agg 
 		err := fmt.Errorf("订阅 %s 聚合结果为 0 条有效线路，已触发 emptyGuard 拒绝清空远端 Sub-Store", agg.Name)
 		if meta != nil {
 			meta.EmptyGuarded = true
+			meta.State = SubStateFailed
 			meta.LastError = err.Error()
 		}
 		return false, err
 	}
-	if !force && meta != nil && meta.LastPushedRev != "" && meta.LastPushedRev == agg.SubRevision {
+	targetMatches := meta != nil && meta.LastPushedTargetID != "" && meta.LastPushedTargetID == targetID
+	if !force && meta != nil && meta.LastPushedRev != "" && meta.LastPushedRev == agg.SubRevision && targetMatches &&
+		(meta.State == "" || meta.State == SubStateVerified) {
+		meta.State = SubStateVerified
 		meta.LastError = ""
 		return false, nil
+	}
+	if meta != nil {
+		meta.State = SubStatePublishing
 	}
 
 	inspected, err := c.Inspect(ctx, backend, agg.TargetKind, agg.Name)
 	if err != nil {
 		err = SanitizeSubStoreError(err, backend)
 		if meta != nil {
+			meta.State = SubStateFailed
 			meta.LastError = err.Error()
 		}
 		return false, err
@@ -939,17 +956,26 @@ func (c *SubStoreClient) Push(ctx context.Context, backend SubStoreBackend, agg 
 	// replacing ONLY the content field.
 	contentJSON, err := json.Marshal(string(agg.Content))
 	if err != nil {
+		if meta != nil {
+			meta.State = SubStateFailed
+			meta.LastError = SanitizeSubStoreError(err, backend).Error()
+		}
 		return false, err
 	}
 	inspected.RawData["content"] = json.RawMessage(contentJSON)
 	patchBody, err := json.Marshal(inspected.RawData)
 	if err != nil {
+		if meta != nil {
+			meta.State = SubStateFailed
+			meta.LastError = SanitizeSubStoreError(err, backend).Error()
+		}
 		return false, err
 	}
 
 	endpoint := subStorePatchEndpoint(backend, agg.TargetKind, agg.Name)
 	if err := c.validateEndpointScheme(endpoint); err != nil {
 		if meta != nil {
+			meta.State = SubStateFailed
 			meta.LastError = err.Error()
 		}
 		return false, err
@@ -958,6 +984,7 @@ func (c *SubStoreClient) Push(ctx context.Context, backend SubStoreBackend, agg 
 	if err != nil {
 		err = SanitizeSubStoreError(err, backend)
 		if meta != nil {
+			meta.State = SubStateFailed
 			meta.LastError = err.Error()
 		}
 		return false, err
@@ -971,6 +998,7 @@ func (c *SubStoreClient) Push(ctx context.Context, backend SubStoreBackend, agg 
 	if err != nil {
 		err = fmt.Errorf("推送外部 Sub-Store PATCH 失败，%w", SanitizeSubStoreError(err, backend))
 		if meta != nil {
+			meta.State = SubStateFailed
 			meta.LastError = err.Error()
 		}
 		return false, err
@@ -980,6 +1008,7 @@ func (c *SubStoreClient) Push(ctx context.Context, backend SubStoreBackend, agg 
 	if resp.Request != nil && resp.Request.Method != http.MethodPatch {
 		err = fmt.Errorf("外部 Sub-Store PATCH 被重定向为 %s，未写入内容（请检查 backendUrl 是否存在路径/协议重定向）", resp.Request.Method)
 		if meta != nil {
+			meta.State = SubStateFailed
 			meta.LastError = err.Error()
 		}
 		return false, err
@@ -988,6 +1017,7 @@ func (c *SubStoreClient) Push(ctx context.Context, backend SubStoreBackend, agg 
 	if err != nil {
 		err = SanitizeSubStoreError(err, backend)
 		if meta != nil {
+			meta.State = SubStateFailed
 			meta.LastError = err.Error()
 		}
 		return false, err
@@ -995,6 +1025,7 @@ func (c *SubStoreClient) Push(ctx context.Context, backend SubStoreBackend, agg 
 	if int64(len(body)) > MaxMeshStateFileSize {
 		err = fmt.Errorf("外部 Sub-Store PATCH 响应超过大小上限 (%d 字节)", MaxMeshStateFileSize)
 		if meta != nil {
+			meta.State = SubStateFailed
 			meta.LastError = err.Error()
 		}
 		return false, err
@@ -1003,6 +1034,7 @@ func (c *SubStoreClient) Push(ctx context.Context, backend SubStoreBackend, agg 
 	if err != nil {
 		err = SanitizeSubStoreError(err, backend)
 		if meta != nil {
+			meta.State = SubStateFailed
 			meta.LastError = err.Error()
 		}
 		return false, err
@@ -1013,6 +1045,7 @@ func (c *SubStoreClient) Push(ctx context.Context, backend SubStoreBackend, agg 
 	if err := json.Unmarshal(env.Data, &returnedObj); err != nil || returnedObj == nil {
 		err = fmt.Errorf("外部 Sub-Store PATCH 响应缺少更新后的对象数据，无法确认写入生效")
 		if meta != nil {
+			meta.State = SubStateFailed
 			meta.LastError = err.Error()
 		}
 		return false, err
@@ -1022,12 +1055,15 @@ func (c *SubStoreClient) Push(ctx context.Context, backend SubStoreBackend, agg 
 	if !hasContent || json.Unmarshal(rawSaved, &savedContent) != nil || strings.TrimSpace(savedContent) != strings.TrimSpace(string(agg.Content)) {
 		err = fmt.Errorf("外部 Sub-Store PATCH 返回成功但 content 未生效（期望 %d 字节，远端返回 %d 字节），请检查反代是否缓存/改写了 PATCH 请求体", len(agg.Content), len(savedContent))
 		if meta != nil {
+			meta.State = SubStateFailed
 			meta.LastError = err.Error()
 		}
 		return false, err
 	}
 	if meta != nil {
+		meta.State = SubStateVerified
 		meta.LastPushedRev = agg.SubRevision
+		meta.LastPushedTargetID = targetID
 		meta.LastPushAt = time.Now().UTC()
 		meta.LastError = ""
 	}

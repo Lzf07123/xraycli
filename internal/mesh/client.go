@@ -203,17 +203,27 @@ func SaveAgentIdentity(meshDir string, id AgentIdentity) error {
 }
 
 func LoadAgentSpec(meshDir string) (NodeSpec, error) {
-	path := filepath.Join(meshDir, "agent", "spec.json")
-	data, err := ReadFileSafe(path, MaxMeshStateFileSize)
-	if os.IsNotExist(err) {
+	spec, err := LoadAgentSpecStrict(meshDir)
+	if errors.Is(err, ErrSpecNotInitialized) {
 		return NodeSpec{}, nil
 	}
+	return spec, err
+}
+
+// LoadAgentSpecStrict loads agent/spec.json and distinguishes an uninitialized
+// (missing) spec from a valid persisted NodeSpec.
+func LoadAgentSpecStrict(meshDir string) (NodeSpec, error) {
+	path := filepath.Join(meshDir, "agent", "spec.json")
+	data, err := ReadFileSafe(path, MaxMeshStateFileSize)
 	if err != nil {
+		if os.IsNotExist(err) {
+			return NodeSpec{}, fmt.Errorf("%w (%s)", ErrSpecNotInitialized, path)
+		}
 		return NodeSpec{}, err
 	}
 	var spec NodeSpec
 	if err := json.Unmarshal(data, &spec); err != nil {
-		return NodeSpec{}, err
+		return NodeSpec{}, fmt.Errorf("解析 agent/spec.json 失败，%w", err)
 	}
 	return spec, nil
 }
@@ -318,24 +328,29 @@ func (a *NodeAgent) Step(ctx context.Context) (specChanged bool, renewed bool, e
 		if err := SaveAgentSpec(a.MeshDir, resp.Spec); err != nil {
 			return false, false, err
 		}
-		_ = TouchSyncTrigger(a.MeshDir, fmt.Sprintf("gen=%d", resp.Spec.DesiredGen))
+		if err := TouchSyncTrigger(a.MeshDir, fmt.Sprintf("gen=%d", resp.Spec.DesiredGen)); err != nil {
+			return true, false, fmt.Errorf("写入本地协调触发器失败，%w", err)
+		}
 		specChanged = true
 	}
 
 	// Automatic mTLS certificate renewal 30 days before expiry.
 	needs, _, certErr := NeedsCertRenewal(a.id.ClientCertPEM, a.now())
-	if certErr == nil && needs {
+	if certErr != nil {
+		return specChanged, false, fmt.Errorf("检查节点 mTLS 证书有效期失败，%w", certErr)
+	}
+	if needs {
 		priv, err := ParsePrivateKeyPEM(a.id.PrivateKeyPEM)
 		if err != nil {
-			return specChanged, false, err
+			return specChanged, false, fmt.Errorf("证书续签失败：%w", err)
 		}
 		csrPEM, err := CreateNodeCSR(priv, a.id.NodeID, a.id.NodeName, a.id.Role)
 		if err != nil {
-			return specChanged, false, err
+			return specChanged, false, fmt.Errorf("证书续签失败：%w", err)
 		}
 		renewResp, err := a.client.Renew(ctx, RenewRequest{CSRPEM: csrPEM})
 		if err != nil {
-			return specChanged, false, err
+			return specChanged, false, fmt.Errorf("证书续签失败：%w", err)
 		}
 		// Validate the renewed certificate (chain, CN, expiry, and keypair match)
 		// BEFORE persisting to agent/identity.json so a corrupt response never bricks the node.

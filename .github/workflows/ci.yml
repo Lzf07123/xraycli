@@ -3,6 +3,9 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+  schedule:
+    # Weekly supply-chain vulnerability and embedded core advisory check (Monday 03:00 UTC).
+    - cron: '0 3 * * 1'
 
 permissions:
   contents: read
@@ -18,12 +21,75 @@ jobs:
         with:
           go-version: '1.27.5'
           cache: false
-      - name: Check source and pinned core archives
+      - name: Check source, repository hygiene, and pinned core archives
         run: |
           test -z "$(gofmt -l ./*.go internal)"
+          go mod verify
           go vet ./...
           go vet -tags externalcore ./...
+          python3 - <<'PY'
+          import re, subprocess, sys
+          tracked = [p for p in subprocess.check_output(["git", "ls-files", "-z"]).decode("utf-8").split("\x00") if p]
+          forbidden_names = {
+              "ca.key.json", "tokens.json", "root_trust.json",
+              "substore.secret.yaml", "substore.secret.yml",
+              "identity.json", "revoked.json.bak",
+          }
+          bad = [p for p in tracked if p.rsplit("/", 1)[-1] in forbidden_names]
+          if bad:
+              print(f"ERROR: sensitive runtime files tracked in git: {bad}", file=sys.stderr)
+              sys.exit(1)
+          pem_re = re.compile(rb"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----\r?\n[A-Za-z0-9+/=]{32,}")
+          for p in tracked:
+              if p.endswith("_test.go") or p.startswith("bin/") or p.startswith("docs/"):
+                  continue
+              data = open(p, "rb").read()
+              if pem_re.search(data):
+                  print(f"ERROR: private key material found in tracked file: {p}", file=sys.stderr)
+                  sys.exit(1)
+          print(f"Repository secret hygiene check passed ({len(tracked)} tracked files).")
+          PY
           XRAY_ARCHIVES="$PWD/bin" go test -count=1 -run '^TestPinnedAssets$' ./internal/core
+      - name: Scan source and embedded dual-arch Xray-core binaries with govulncheck
+        run: |
+          set -euo pipefail
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          GOVULN="$(go env GOPATH)/bin/govulncheck"
+          "$GOVULN" ./...
+          "$GOVULN" -tags externalcore ./...
+          for z in bin/Xray-linux-64.zip bin/Xray-linux-arm64-v8a.zip; do
+            tmp_elf="$RUNNER_TEMP/$(basename "$z" .zip).xray"
+            unzip -p "$z" xray > "$tmp_elf"
+            chmod 755 "$tmp_elf"
+            "$GOVULN" -mode=binary -json "$tmp_elf" > "$tmp_elf.json" || true
+            python3 - "$tmp_elf.json" .github/core-vuln-allowlist.txt "$z" <<'PY'
+          import json, sys
+          report_path, allow_path, label = sys.argv[1], sys.argv[2], sys.argv[3]
+          allowed = {
+              line.strip()
+              for line in open(allow_path, encoding="utf-8")
+              if line.strip() and not line.strip().startswith("#")
+          }
+          found = set()
+          dec = json.JSONDecoder()
+          raw = open(report_path, encoding="utf-8").read()
+          idx = 0
+          while idx < len(raw):
+              while idx < len(raw) and raw[idx].isspace():
+                  idx += 1
+              if idx >= len(raw):
+                  break
+              obj, idx = dec.raw_decode(raw, idx)
+              finding = obj.get("finding")
+              if finding and finding.get("osv"):
+                  found.add(finding["osv"])
+          unexpected = sorted(found - allowed)
+          print(f"{label}: detected {len(found)} unique advisories: {sorted(found)}")
+          if unexpected:
+              print(f"ERROR: untracked advisories in {label}: {unexpected}", file=sys.stderr)
+              sys.exit(1)
+          PY
+          done
       - name: Test with local Xray and race detection
         run: |
           unzip -p bin/Xray-linux-64.zip xray > "$RUNNER_TEMP/xray"
@@ -33,12 +99,18 @@ jobs:
       - name: Install RPM packaging and shell check tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends rpm rpm2cpio cpio zsh fish
-      - name: Build and verify both architectures and RPMs
+          sudo apt-get install -y --no-install-recommends rpm rpm2cpio cpio zsh fish shellcheck
+          shellcheck xrayctl scripts/release.sh
+      - name: Build, check reproducibility, and verify both architectures, SBOM, and RPMs
         run: |
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" bash scripts/release.sh --rpm
+          # Reproducible build verification: rebuild amd64 standalone CLI and compare byte-for-byte.
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -buildvcs=false -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/xrayctl-repro-amd64" .
+          cmp "$RUNNER_TEMP/xrayctl-repro-amd64" dist/xrayctl-linux-amd64
           cd dist
           sha256sum -c *.sha256
+          sha256sum -c xrayctl-*-SHA256SUMS
+          python3 -c 'import glob, json; d = json.load(open(glob.glob("xrayctl-sbom-*.spdx.json")[0])); assert d["spdxVersion"] == "SPDX-2.3" and len(d["packages"]) >= 5'
           ./xrayctl-linux-amd64 version
           ./xrayctl-linux-amd64 version --json
           ./xrayctl-linux-amd64 help
@@ -67,6 +139,9 @@ jobs:
             dist/xrayctl-linux-amd64.sha256
             dist/xrayctl-linux-arm64
             dist/xrayctl-linux-arm64.sha256
+            dist/xrayctl-sbom-*.spdx.json
+            dist/xrayctl-sbom-*.spdx.json.sha256
+            dist/xrayctl-*-SHA256SUMS
           if-no-files-found: error
 
   release:
@@ -77,11 +152,56 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: xrayctl-rhel
-      - name: Publish the verified binaries, archive, RPMs and checksums
+      - name: Optionally GPG-sign RPMs and consolidated SHA256SUMS when release key is configured
+        env:
+          RPM_GPG_PRIVATE_KEY: ${{ secrets.RPM_GPG_PRIVATE_KEY }}
+          RPM_GPG_KEY_ID: ${{ secrets.RPM_GPG_KEY_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z ${RPM_GPG_PRIVATE_KEY:-} || -z ${RPM_GPG_KEY_ID:-} ]]; then
+            echo "RPM_GPG_PRIVATE_KEY / RPM_GPG_KEY_ID not configured; skipping GPG signing (SLSA attestations still generated)."
+            exit 0
+          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rpm gnupg
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          mkdir -p "$GNUPGHOME"
+          chmod 700 "$GNUPGHOME"
+          printf '%s\n' "$RPM_GPG_PRIVATE_KEY" | gpg --batch --import
+          archives=(xrayctl-rhel-*.tar.gz)
+          package=${archives[0]}
+          [[ $package =~ ^xrayctl-rhel-(v[0-9]+\.[0-9]+(\.[0-9]+)?)\.tar\.gz$ ]]
+          version=${BASH_REMATCH[1]}
+          release_sums="xrayctl-$version-SHA256SUMS"
+          rpm_prefix="xrayctl-${version#v}-$GITHUB_RUN_NUMBER"
+          for rpm in "$rpm_prefix.x86_64.rpm" "$rpm_prefix.aarch64.rpm"; do
+            rpmsign --define "_gpg_name $RPM_GPG_KEY_ID" --addsign "$rpm"
+            rpmkeys --checksig "$rpm"
+            sha256sum -b "$rpm" > "$rpm.sha256"
+          done
+          sha256sum -b "$package" xrayctl-linux-amd64 xrayctl-linux-arm64 \
+            "xrayctl-sbom-$version.spdx.json" \
+            "$rpm_prefix.x86_64.rpm" "$rpm_prefix.aarch64.rpm" > "$release_sums"
+          gpg --batch --yes --armor --local-user "$RPM_GPG_KEY_ID" --detach-sign --output "$release_sums.asc" "$release_sums"
+          gpg --verify "$release_sums.asc" "$release_sums"
+      - name: Generate SLSA Build Provenance Attestations for all release artifacts
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            xrayctl-rhel-*.tar.gz
+            xrayctl-linux-amd64
+            xrayctl-linux-arm64
+            xrayctl-*.rpm
+            xrayctl-sbom-*.spdx.json
+            xrayctl-*-SHA256SUMS
+      - name: Publish the verified binaries, archive, RPMs, SBOM and checksums
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -93,12 +213,19 @@ jobs:
           [[ ${#archives[@]} == 1 && $package =~ ^xrayctl-rhel-(v[0-9]+\.[0-9]+(\.[0-9]+)?)\.tar\.gz$ ]]
           version=${BASH_REMATCH[1]}
           rpm_prefix="xrayctl-${version#v}-$GITHUB_RUN_NUMBER"
+          sbom="xrayctl-sbom-$version.spdx.json"
+          release_sums="xrayctl-$version-SHA256SUMS"
           files=()
-          for file in "$package" xrayctl-linux-amd64 xrayctl-linux-arm64 \
+          for file in "$package" xrayctl-linux-amd64 xrayctl-linux-arm64 "$sbom" \
               "$rpm_prefix.x86_64.rpm" "$rpm_prefix.aarch64.rpm"; do
             sha256sum -b "$file" | cmp - "$file.sha256"
             files+=("$file" "$file.sha256")
           done
+          sha256sum --quiet -c "$release_sums"
+          files+=("$release_sums")
+          if [[ -f "$release_sums.asc" ]]; then
+            files+=("$release_sums.asc")
+          fi
 
           if [[ $GITHUB_REF_TYPE == tag ]]; then
             [[ $GITHUB_REF_NAME == "$version" ]]

@@ -228,11 +228,29 @@ func runUpstreamPolicyCommand(args []string, statePath string, out io.Writer) er
 
 // --- list --cluster & export --cluster ---
 
+func requireControlPlaneRootTrust(meshDir, errMsg string) (mesh.RootTrust, mesh.AgentIdentity, error) {
+	trust, err := mesh.LoadRootTrust(meshDir)
+	if err != nil {
+		return mesh.RootTrust{}, mesh.AgentIdentity{}, fmt.Errorf("%s（%w）", errMsg, err)
+	}
+	if !trust.IsControlPlane {
+		return mesh.RootTrust{}, mesh.AgentIdentity{}, errors.New(errMsg)
+	}
+	id, err := mesh.LoadAgentIdentity(meshDir)
+	if err != nil {
+		return mesh.RootTrust{}, mesh.AgentIdentity{}, fmt.Errorf("%s（%w）", errMsg, err)
+	}
+	id.ClusterID = trust.ClusterID
+	id.NodeID = trust.NodeID
+	id.IsControlPlane = trust.IsControlPlane
+	id.CACertPEM = trust.CACertPEM
+	return trust, id, nil
+}
+
 func showClusterList(statePath, subFilter, nodeFilter, roleFilter string, jsonOutput bool, out io.Writer) error {
 	meshDir := meshDirForState(statePath)
-	id, err := mesh.LoadAgentIdentity(meshDir)
-	if err != nil || !id.IsControlPlane {
-		return errors.New("--cluster 仅可在控制机上执行")
+	if _, _, err := requireControlPlaneRootTrust(meshDir, "--cluster 仅可在控制机上执行"); err != nil {
+		return err
 	}
 	cpSrv, err := mesh.NewControlPlaneServer(meshDir, nil)
 	if err != nil {
@@ -342,9 +360,8 @@ func showClusterList(statePath, subFilter, nodeFilter, roleFilter string, jsonOu
 
 func exportCluster(statePath, subName, format, protocolFilter, outPath string, stdout io.Writer) error {
 	meshDir := meshDirForState(statePath)
-	id, err := mesh.LoadAgentIdentity(meshDir)
-	if err != nil || !id.IsControlPlane {
-		return errors.New("export --cluster 仅可在控制机上执行")
+	if _, _, err := requireControlPlaneRootTrust(meshDir, "export --cluster 仅可在控制机上执行"); err != nil {
+		return err
 	}
 	cpSrv, err := mesh.NewControlPlaneServer(meshDir, nil)
 	if err != nil {
@@ -440,16 +457,33 @@ func exportCluster(statePath, subName, format, protocolFilter, outPath string, s
 
 func (d deployment) appendLocalMeshChecks(statePath string, r *diagnosis) error {
 	meshDir := meshDirForState(statePath)
+	_, trustStatErr := os.Lstat(filepath.Join(meshDir, "root_trust.json"))
+	_, idStatErr := os.Lstat(filepath.Join(meshDir, "agent", "identity.json"))
+	if os.IsNotExist(trustStatErr) && os.IsNotExist(idStatErr) {
+		return nil // Not joined to any mesh; standalone mode 100% unchanged!
+	}
+	var meshErr error
+	trust, trustErr := mesh.LoadRootTrust(meshDir)
+	r.check("mesh_root_trust", trustErr == nil, "集群根信任锚 (root_trust.json)", "检查 root_trust.json 权限 (0600 root:root) 与完整性")
+	if trustErr != nil {
+		meshErr = errors.Join(meshErr, trustErr)
+	}
 	id, err := mesh.LoadAgentIdentity(meshDir)
 	if err != nil {
-		return nil // Not joined to any mesh; standalone mode 100% unchanged!
+		r.check("mesh_identity", false, "集群节点身份 (agent/identity.json)", "检查集群状态或重新加入集群")
+		return errors.Join(meshErr, err)
+	}
+	if trustErr == nil {
+		id.ClusterID = trust.ClusterID
+		id.NodeID = trust.NodeID
+		id.IsControlPlane = trust.IsControlPlane
+		id.CACertPEM = trust.CACertPEM
 	}
 	ms := defaultMeshSystemd()
 	if d.service.unit == "" || filepath.Dir(d.service.unit) != "/etc/systemd/system" {
 		// In unit tests with mock deployment, avoid invoking real host systemctl.
 		ms.ctl = nil
 	}
-	var meshErr error
 	if ms.ctl != nil {
 		ag := ms.inspectUnit(meshAgentUnit)
 		r.check("mesh_agent", ag.Active, "集群守护进程 "+meshAgentUnit, "查看 journalctl -u "+meshAgentUnit)
@@ -466,6 +500,9 @@ func (d deployment) appendLocalMeshChecks(statePath string, r *diagnosis) error 
 	}
 	spec, _ := mesh.LoadAgentSpec(meshDir)
 	status, _ := mesh.LoadAgentStatus(meshDir)
+	if status.EgressMode != "" {
+		r.check("mesh_egress_mode", status.EgressMode != mesh.EgressBlocked, fmt.Sprintf("集群实际出口模式 (%s)", status.EgressMode), "当前全部上游不可用且策略禁止直出，请检查上游节点连通性")
+	}
 	converged := spec.DesiredGen == 0 || (status.AppliedGen >= spec.DesiredGen && (spec.DesiredHash == "" || status.AppliedHash == spec.DesiredHash) && status.SyncPhase != mesh.PhaseFailed)
 	r.check("spec_converged", converged, fmt.Sprintf("集群配置生效对齐 (applied=%d/desired=%d, phase=%s)", status.AppliedGen, spec.DesiredGen, status.SyncPhase), "运行 xrayctl upstream sync --apply 或查看 mesh events")
 	if !converged {
@@ -493,9 +530,8 @@ func runClusterDoctor(statePath string, jsonOutput bool, out io.Writer) error {
 		out = os.Stdout
 	}
 	meshDir := meshDirForState(statePath)
-	id, err := mesh.LoadAgentIdentity(meshDir)
-	if err != nil || !id.IsControlPlane {
-		return errors.New("doctor --cluster 仅可在集群控制机上执行")
+	if _, _, err := requireControlPlaneRootTrust(meshDir, "doctor --cluster 仅可在集群控制机上执行"); err != nil {
+		return err
 	}
 	cpSrv, err := mesh.NewControlPlaneServer(meshDir, nil)
 	if err != nil {
@@ -506,7 +542,7 @@ func runClusterDoctor(statePath string, jsonOutput bool, out io.Writer) error {
 	for _, r := range st.Nodes {
 		recs = append(recs, r)
 	}
-	metaMap, _ := mesh.LoadSubPushMetaMap(meshDir)
+	metaMap, metaErr := mesh.LoadSubPushMetaMap(meshDir)
 	rollout := mesh.BuildRolloutSummary(cpSrv.CompiledSnapshot(), recs, metaMap)
 
 	rep := clusterDoctorReport{
@@ -522,6 +558,26 @@ func runClusterDoctor(statePath string, jsonOutput bool, out io.Writer) error {
 			rep.OK = false
 		}
 		rep.Checks = append(rep.Checks, item)
+	}
+
+	// SEC-03 & SEC-05: Verify root trust anchor and CRL (revoked.json + backup) integrity.
+	_, trustErr := mesh.LoadRootTrust(meshDir)
+	addCheck("root_trust_integrity", trustErr == nil, "控制机根信任锚 (root_trust.json) 完整性", "检查 root_trust.json 权限与内容")
+
+	revokedPath := filepath.Join(meshDir, "revoked.json")
+	revStore, revErr := mesh.LoadRevokedStore(revokedPath)
+	bakData, bakErr := mesh.ReadPrivateFileSafe(mesh.RevokedBackupPath(revokedPath), mesh.MaxMeshStateFileSize)
+	crlOK := revErr == nil && bakErr == nil && len(bakData) > 0
+	crlMsg := fmt.Sprintf("节点吊销列表 (revoked.json) 与备份完整性（已吊销 %d 个节点）", len(revStore.Revoked))
+	if revErr != nil {
+		crlMsg = "节点吊销列表缺失或损坏: " + mesh.SanitizeMessage(revErr.Error())
+	} else if bakErr != nil {
+		crlMsg = "节点吊销列表受控备份 (revoked.json.bak) 缺失或权限异常"
+	}
+	addCheck("crl_integrity", crlOK, crlMsg, "请检查 revoked.json 及 0600 备份并复核最新吊销状态，切勿以空列表覆盖")
+
+	if metaErr != nil {
+		addCheck("substore_meta_integrity", false, "订阅发布状态元数据 (subscriptions/meta.json) 损坏", "检查 subscriptions/meta.json 并重新执行 mesh sub sync --apply")
 	}
 
 	nodesHealthy := rollout.OfflineCnt == 0 && rollout.FailedCnt == 0

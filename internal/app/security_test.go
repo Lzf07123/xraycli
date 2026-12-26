@@ -78,9 +78,11 @@ func TestSecurityReconcileRejectsForgedNodeSpec(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Save root_trust.json pinned to real Cluster CA.
+	// Save complete root_trust.json pinned to real Cluster CA and NodeID.
 	if err := mesh.SaveRootTrust(meshDir, mesh.RootTrust{
 		ClusterID: ca.ClusterID,
+		NodeID:    "node-hk01",
+		NodeName:  "HK01",
 		CACertPEM: ca.CertPEM,
 	}); err != nil {
 		t.Fatal(err)

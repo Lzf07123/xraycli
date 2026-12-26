@@ -13,10 +13,12 @@ import (
 	"net/netip"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"time"
 
 	"xrayctl/internal/core"
+	"xrayctl/internal/mesh"
 	"xrayctl/internal/probe"
 )
 
@@ -82,6 +84,18 @@ func prepareVerification(ctx context.Context, version, sni string) (routeVerifie
 // preflightCandidateUpstream checks a single candidate upstream in isolation
 // during mesh reconciliation so one bad peer never blocks healthy peers.
 func (d deployment) preflightCandidateUpstream(ctx context.Context, sni string, up upstream) (reason string, err error) {
+	// SEC-10: Uniformly enforce strict public IPv4 validation across ALL protocols
+	// (both VLESS and Hy2) for cluster-managed upstreams before connecting.
+	if up.isManaged() {
+		if _, rErr := resolveValidatedMeshHost(ctx, up.Host); rErr != nil {
+			return "restricted_upstream_address", fmt.Errorf("集群上游 %s 目标地址未通过公网策略校验，%w", up.Name, rErr)
+		}
+		if up.ResolvedIP != "" {
+			if rip, pErr := netip.ParseAddr(up.ResolvedIP); pErr != nil || !mesh.IsPublicMeshIPv4(rip) {
+				return "restricted_upstream_address", fmt.Errorf("集群上游 %s 固定连接地址 %q 非公网 IPv4", up.Name, up.ResolvedIP)
+			}
+		}
+	}
 	if up.protocol() == hy2 {
 		if d.prepareVerify == nil {
 			return "", nil
@@ -183,11 +197,19 @@ func verifyTransport(ctx context.Context, exe string, n node, dst netip.AddrPort
 		"listen": "127.0.0.1", "port": addr.Port, "protocol": "tunnel",
 		"settings": object{"allowedNetwork": "tcp", "rewriteAddress": dst.Addr().String(), "rewritePort": dst.Port()},
 	}}
+	attr, attrErr := unprivilegedClientProcess(exe, true)
+	if attrErr != nil {
+		return attrErr
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	cmd := exec.CommandContext(ctx, exe, "run", "-format", "json", "-c", "stdin:")
-	cmd.Dir = filepath.Dir(exe)
-	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
-	cmd.SysProcAttr = unprivilegedClientProcess(exe, true)
+	if runtime.GOOS == "linux" {
+		cmd.Dir = "/"
+	} else {
+		cmd.Dir = filepath.Dir(exe)
+	}
+	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/nonexistent"}
+	cmd.SysProcAttr = attr
 	cmd.Stdin = bytes.NewReader(asJSON(client))
 	if err := cmd.Start(); err != nil {
 		cancel()
@@ -203,6 +225,11 @@ func verifyTransport(ctx context.Context, exe string, n node, dst netip.AddrPort
 		cancel()
 		<-done
 	}()
+	if attr != nil && attr.Credential != nil {
+		if privErr := verifyChildDroppedPrivileges(cmd.Process.Pid, attr.Credential.Uid, attr.Credential.Gid); privErr != nil {
+			return privErr
+		}
+	}
 	tick := time.NewTicker(50 * time.Millisecond)
 	defer tick.Stop()
 	for {

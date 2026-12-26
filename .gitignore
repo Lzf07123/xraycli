@@ -19,6 +19,26 @@
 .env
 .env.*
 
+# Cluster secrets and runtime state
+substore.secret.yaml
+substore.secret.yml
+ca.key.json
+tokens.json
+tokens.json.lock
+revoked.json.lock
+revoked.json.bak
+root_trust.json
+leave_tx.json
+mesh-leave.pending
+mesh-leave-backup-*/
+agent/identity.json
+agent/cluster_state.json
+agent/cluster_state.json.lock
+subscriptions/
+
+# Keep documented examples
+!substore.secret.example.yaml
+
 # Local build and test output
 *.test
 *.test.exe

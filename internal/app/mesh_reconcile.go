@@ -43,14 +43,18 @@ func saveMeshSyncMeta(meshDir string, m meshSyncMeta) error {
 func buildLocalNodeSnapshot(n node, id mesh.AgentIdentity, lastRestart time.Time) mesh.LocalNodeSnapshot {
 	reg, _, _ := mesh.ExtractRegionAndTags(n.tagList())
 	snap := mesh.LocalNodeSnapshot{
-		NodeID:        id.NodeID,
-		NodeName:      id.NodeName,
-		Region:        reg,
-		Role:          id.Role,
-		Port:          n.Port,
-		AllowDirect:   n.AllowDirect,
-		Links:         make(map[string]mesh.TombstoneLink, len(n.Links)),
-		LastRestartAt: lastRestart,
+		NodeID:         id.NodeID,
+		NodeName:       id.NodeName,
+		Region:         reg,
+		Role:           id.Role,
+		Port:           n.Port,
+		AllowDirect:    n.AllowDirect,
+		DenyDirect:     n.Mesh != nil && n.Mesh.DenyDirect,
+		NoProxy:        n.Mesh != nil && n.Mesh.NoProxy,
+		HasExitUUID:    n.Mesh != nil && n.Mesh.ExitUUID != "",
+		HasExitHy2Auth: n.Mesh != nil && n.Mesh.ExitHy2Auth != "",
+		Links:          make(map[string]mesh.TombstoneLink, len(n.Links)),
+		LastRestartAt:  lastRestart,
 	}
 	if n.Hy2 != nil {
 		snap.Hy2Enabled = true
@@ -87,6 +91,9 @@ func buildLocalNodeSnapshot(n node, id mesh.AgentIdentity, lastRestart time.Time
 // buildExitEndpoints exports ONLY cluster-dedicated mesh-exit credentials.
 func buildExitEndpoints(n node) []mesh.ExitEndpoint {
 	if n.Mesh == nil || n.Mesh.NoProxy || n.Mesh.ExitUUID == "" {
+		return nil
+	}
+	if n.Mesh.Role != "" && !mesh.CanProvideExit(n.Mesh.Role) {
 		return nil
 	}
 	pub, err := n.publicKey()
@@ -282,6 +289,7 @@ func buildNodeStatus(
 		ActiveRevision:  n.id(),
 		SyncPhase:       phase,
 		SyncError:       mesh.SanitizeMessage(specMsg),
+		EgressMode:      n.egressMode(),
 		CertExpiresAt:   certExp,
 		Conditions:      conds,
 		PublishedRoutes: pubRoutes,
@@ -296,6 +304,8 @@ type meshSyncResult struct {
 	DesiredGen       uint64            `json:"desired_gen"`
 	AppliedGen       uint64            `json:"applied_gen"`
 	Phase            mesh.SyncPhase    `json:"phase"`
+	EgressMode       string            `json:"egress_mode,omitempty"`
+	DirectAllowed    bool              `json:"direct_allowed"`
 	Hy2Action        string            `json:"hy2_action"`
 	Hy2FallbackPort  int               `json:"hy2_fallback_port,omitempty"`
 	ManagedUpstreams []string          `json:"managed_upstreams"`
@@ -309,45 +319,148 @@ type meshSyncResult struct {
 	ActiveRevision   string            `json:"active_revision,omitempty"`
 }
 
+// loadVerifiedMeshTrustAndSpec implements strict fail-closed trust verification
+// for the privileged root reconciler and rollback paths (SEC-03).
+// Any missing/corrupt/bad-permission root_trust.json, uninitialized spec.json,
+// missing/invalid Ed25519 signature, or ClusterID/NodeID mismatch aborts with
+// zero side effects.
+func loadVerifiedMeshTrustAndSpec(meshDir string, now time.Time) (mesh.RootTrust, mesh.AgentIdentity, mesh.NodeSpec, error) {
+	trustPath := filepath.Join(meshDir, "root_trust.json")
+	idPath := filepath.Join(meshDir, "agent", "identity.json")
+	_, trustStatErr := os.Lstat(trustPath)
+	_, idStatErr := os.Lstat(idPath)
+	if os.IsNotExist(trustStatErr) && os.IsNotExist(idStatErr) {
+		return mesh.RootTrust{}, mesh.AgentIdentity{}, mesh.NodeSpec{}, fmt.Errorf("本机尚未加入集群（未找到 %s 与 %s），禁止执行集群协调", trustPath, idPath)
+	}
+	trust, err := mesh.LoadRootTrust(meshDir)
+	if err != nil {
+		return mesh.RootTrust{}, mesh.AgentIdentity{}, mesh.NodeSpec{}, fmt.Errorf("集群根信任校验失败，已终止协调以保护本机配置：%w", err)
+	}
+	id, err := mesh.LoadAgentIdentity(meshDir)
+	if err != nil {
+		return mesh.RootTrust{}, mesh.AgentIdentity{}, mesh.NodeSpec{}, fmt.Errorf("读取节点集群身份失败，已终止协调：%s", mesh.SanitizeMessage(err.Error()))
+	}
+	// Pin all security-sensitive identity attributes strictly from root-only root_trust.json,
+	// never trusting _xrayctl-mesh-writable agent/identity.json for IsControlPlane or CA.
+	id.ClusterID = trust.ClusterID
+	id.NodeID = trust.NodeID
+	if trust.NodeName != "" {
+		id.NodeName = trust.NodeName
+	}
+	id.IsControlPlane = trust.IsControlPlane
+	id.CACertPEM = trust.CACertPEM
+
+	spec, err := mesh.LoadAgentSpecStrict(meshDir)
+	if err != nil {
+		return mesh.RootTrust{}, mesh.AgentIdentity{}, mesh.NodeSpec{}, fmt.Errorf("拒绝应用未初始化或损坏的 NodeSpec（保留现有有效部署）：%w", err)
+	}
+	if spec.ClusterID != trust.ClusterID {
+		return mesh.RootTrust{}, mesh.AgentIdentity{}, mesh.NodeSpec{}, errors.New("NodeSpec 集群 ID 与根信任锚不匹配，拒绝应用")
+	}
+	if spec.NodeID != trust.NodeID {
+		return mesh.RootTrust{}, mesh.AgentIdentity{}, mesh.NodeSpec{}, errors.New("NodeSpec 节点 ID 与根信任锚不匹配，拒绝应用")
+	}
+	if spec.Role != "" && !mesh.ValidNodeRole(spec.Role) {
+		return mesh.RootTrust{}, mesh.AgentIdentity{}, mesh.NodeSpec{}, fmt.Errorf("NodeSpec 包含无效角色 %q，拒绝应用", mesh.StripControlChars(spec.Role))
+	}
+	if strings.TrimSpace(spec.DesiredHash) == "" || spec.DesiredHash != spec.ComputeHash() {
+		return mesh.RootTrust{}, mesh.AgentIdentity{}, mesh.NodeSpec{}, errors.New("NodeSpec 摘要校验失败，拒绝应用")
+	}
+	if err := mesh.VerifyNodeSpecSignature(spec, trust.CACertPEM, now); err != nil {
+		return mesh.RootTrust{}, mesh.AgentIdentity{}, mesh.NodeSpec{}, fmt.Errorf("拒绝应用未通过控制面签名的 NodeSpec：%w", err)
+	}
+	return trust, id, spec, nil
+}
+
+// enforceCurrentMeshAuthOnRollback re-applies the node's current verified cluster
+// role and security authorization when rolling back to a historical revision so
+// revoked exit credentials, downgraded roles, or revoked peers can never be resurrected.
+func enforceCurrentMeshAuthOnRollback(stateDir string, current node, target *node) error {
+	meshDir := filepath.Join(stateDir, "mesh")
+	_, trustStatErr := os.Lstat(filepath.Join(meshDir, "root_trust.json"))
+	_, idStatErr := os.Lstat(filepath.Join(meshDir, "agent", "identity.json"))
+	if os.IsNotExist(trustStatErr) && os.IsNotExist(idStatErr) {
+		return nil // Standalone node.
+	}
+	trust, _, spec, err := loadVerifiedMeshTrustAndSpec(meshDir, time.Now().UTC())
+	if err != nil {
+		return fmt.Errorf("历史修订回滚前集群授权校验失败，%w", err)
+	}
+	if target.Mesh == nil {
+		return errors.New("本机已加入集群，拒绝回滚至未包含集群身份的历史单机修订（如需恢复单机请使用 mesh leave --apply）")
+	}
+	target.Mesh.ClusterID = trust.ClusterID
+	target.Mesh.NodeID = trust.NodeID
+	if spec.NodeName != "" {
+		target.Mesh.NodeName = spec.NodeName
+	}
+	role := spec.Role
+	target.Mesh.Role = role
+	target.Mesh.NoProxy = spec.NoProxy || role == mesh.RoleNone
+
+	// Enforce current exit authorization & never resurrect revoked/rotated historical exit credentials.
+	allowExit := !target.Mesh.NoProxy && spec.ExposeExit && (role == "" || mesh.CanProvideExit(role))
+	allowHy2Exit := allowExit && spec.ExposeHy2Exit && target.Hy2 != nil
+	if !allowExit {
+		target.Mesh.ExitUUID = ""
+		target.Mesh.ExitHy2Auth = ""
+	} else {
+		if current.Mesh != nil && current.Mesh.ExitUUID != "" && target.Mesh.ExitUUID != current.Mesh.ExitUUID {
+			target.Mesh.ExitUUID = current.Mesh.ExitUUID
+		} else if target.Mesh.ExitUUID == "" {
+			u, err := randomUUIDv4()
+			if err != nil {
+				return err
+			}
+			target.Mesh.ExitUUID = u
+		}
+		if !allowHy2Exit {
+			target.Mesh.ExitHy2Auth = ""
+		} else if current.Mesh != nil && current.Mesh.ExitHy2Auth != "" && target.Mesh.ExitHy2Auth != current.Mesh.ExitHy2Auth {
+			target.Mesh.ExitHy2Auth = current.Mesh.ExitHy2Auth
+		}
+	}
+
+	// Strip managed upstreams if current role cannot consume them or if peer is revoked.
+	revokedSet := make(map[string]bool, len(spec.RevokedPeerIDs))
+	for _, rid := range spec.RevokedPeerIDs {
+		revokedSet[rid] = true
+	}
+	canConsume := !target.Mesh.NoProxy && (role == "" || mesh.CanConsumeUpstreams(role))
+	kept := make([]upstream, 0, len(target.Upstreams))
+	for _, up := range target.Upstreams {
+		if up.isManaged() {
+			if !canConsume || revokedSet[up.PeerID] {
+				continue
+			}
+		}
+		kept = append(kept, up)
+	}
+	target.Upstreams = kept
+
+	// Enforce direct egress restriction.
+	if target.Mesh.NoProxy {
+		target.AllowDirect = false
+		target.Mesh.DenyDirect = false
+	} else if !spec.AllowDirect {
+		target.AllowDirect = false
+		target.Mesh.DenyDirect = len(target.Upstreams) == 0
+	} else {
+		target.Mesh.DenyDirect = false
+	}
+	return nil
+}
+
 // reconcileMeshNode executes local node reconciliation (dry-run preview or
 // transactional apply via deployment.up), updates agent/status.json, logs
 // events, prunes excess automatic revisions, and (on control plane) updates
 // self state and publishes verified subscriptions to external Sub-Store.
 func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown bool, subClient *mesh.SubStoreClient) (meshSyncResult, error) {
 	meshDir := meshDirForState(statePath)
-	id, err := mesh.LoadAgentIdentity(meshDir)
-	if err != nil {
-		return meshSyncResult{}, fmt.Errorf("本机尚未加入集群（未找到 %s）", filepath.Join(meshDir, "agent", "identity.json"))
-	}
 	now := time.Now().UTC()
-	// Load immutable root-only trust anchor when present so a compromised
-	// _xrayctl-mesh process cannot flip IsControlPlane or forge unsigned specs.
-	trust, trustErr := mesh.LoadRootTrust(meshDir)
-	if trustErr == nil {
-		id.ClusterID = trust.ClusterID
-		id.NodeID = trust.NodeID
-		if trust.NodeName != "" {
-			id.NodeName = trust.NodeName
-		}
-		id.IsControlPlane = trust.IsControlPlane
-		if trust.CACertPEM != "" {
-			id.CACertPEM = trust.CACertPEM
-		}
-	}
-	spec, err := mesh.LoadAgentSpec(meshDir)
+	_, id, spec, err := loadVerifiedMeshTrustAndSpec(meshDir, now)
 	if err != nil {
 		return meshSyncResult{}, err
-	}
-	if trustErr == nil && !trust.IsControlPlane && spec.DesiredGen > 0 {
-		if err := mesh.VerifyNodeSpecSignature(spec, trust.CACertPEM, now); err != nil {
-			return meshSyncResult{}, fmt.Errorf("拒绝应用未通过控制面签名的 NodeSpec：%w", err)
-		}
-		if spec.ClusterID != "" && trust.ClusterID != "" && spec.ClusterID != trust.ClusterID {
-			return meshSyncResult{}, errors.New("NodeSpec 集群 ID 与根信任锚不匹配")
-		}
-		if spec.NodeID != "" && trust.NodeID != "" && spec.NodeID != trust.NodeID {
-			return meshSyncResult{}, errors.New("NodeSpec 节点 ID 与根信任锚不匹配")
-		}
 	}
 	if spec.Hy2.FallbackRange != "" {
 		if _, _, err := mesh.ParsePortRange(spec.Hy2.FallbackRange); err != nil {
@@ -377,19 +490,25 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 	if err != nil {
 		return meshSyncResult{}, err
 	}
+	effectiveRole := id.Role
+	if spec.Role != "" && mesh.ValidNodeRole(spec.Role) {
+		effectiveRole = spec.Role
+	}
 	snap := buildLocalNodeSnapshot(current, id, syncMeta.LastRestartAt)
 	plan := mesh.PlanLocalReconcile(snap, spec, policy, &tombstones, now)
 
 	res := meshSyncResult{
-		Applied:    apply,
-		NodeName:   id.NodeName,
-		Host:       current.Host,
-		DesiredGen: spec.DesiredGen,
-		AppliedGen: prevStatus.AppliedGen,
-		Phase:      mesh.PhasePending,
-		Hy2Action:  string(plan.Hy2Action),
-		Warnings:   slices.Clone(plan.Warnings),
-		Changed:    plan.HasChanges,
+		Applied:       apply,
+		NodeName:      id.NodeName,
+		Host:          current.Host,
+		DesiredGen:    spec.DesiredGen,
+		AppliedGen:    prevStatus.AppliedGen,
+		Phase:         mesh.PhasePending,
+		EgressMode:    current.egressMode(),
+		DirectAllowed: current.directMode() != directOff,
+		Hy2Action:     string(plan.Hy2Action),
+		Warnings:      slices.Clone(plan.Warnings),
+		Changed:       plan.HasChanges,
 	}
 	for _, u := range plan.ManagedUpstreams {
 		res.ManagedUpstreams = append(res.ManagedUpstreams, u.FinalName)
@@ -412,25 +531,38 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 		res.Phase = mesh.PhasePending
 		res.Warnings = append(res.Warnings, "处于常规重启冷却期 (restartCooldown)，稍后重试")
 		st := buildNodeStatus(current, id, spec, prevStatus.AppliedGen, prevStatus.AppliedHash, mesh.PhasePending, "cooldown", "处于常规重启冷却期", nil, 0, plan.Hy2Action == mesh.Hy2Frozen, true, "", now)
-		_ = mesh.SaveAgentStatus(meshDir, st)
-		_ = fixMeshOwnership(meshDir)
+		if err := mesh.SaveAgentStatus(meshDir, st); err != nil {
+			return res, err
+		}
+		if err := fixMeshOwnership(meshDir); err != nil {
+			return res, err
+		}
 		return res, nil
 	}
 
-	// Fast no-op path: if local node is already converged on the exact same
-	// DesiredGen/DesiredHash with zero data-plane changes, avoid taking the
-	// deployment state lock and re-running Xray verification; still refresh
-	// control-plane subscriptions so external Sub-Store stays up to date.
+	// Fast no-op path: only skip reconciliation if local node is already converged
+	// on the exact same DesiredGen/DesiredHash with zero data-plane, role, exit-credential,
+	// or direct-policy changes.
+	roleAligned := current.Mesh != nil && (effectiveRole == "" || current.Mesh.Role == effectiveRole) && id.Role == effectiveRole
+	exitAligned := current.Mesh != nil &&
+		(plan.ExposeExit == (current.Mesh.ExitUUID != "")) &&
+		(plan.ExposeHy2Exit == (current.Mesh.ExitHy2Auth != "")) &&
+		(plan.NoProxy == current.Mesh.NoProxy) &&
+		(plan.DenyDirect == current.Mesh.DenyDirect)
 	if !plan.HasChanges && len(plan.WarningReasons) == 0 && prevStatus.SyncPhase == mesh.PhaseConverged &&
 		prevStatus.AppliedGen == spec.DesiredGen && prevStatus.AppliedHash == spec.DesiredHash &&
-		current.Mesh != nil && (!plan.ExposeExit || current.Mesh.ExitUUID != "") && (!plan.ExposeHy2Exit || current.Mesh.ExitHy2Auth != "") {
+		roleAligned && exitAligned {
 		newStatus := buildNodeStatus(current, id, spec, spec.DesiredGen, spec.DesiredHash, mesh.PhaseConverged, "converged", "", nil, 0, plan.Hy2Action == mesh.Hy2Frozen, true, "", now)
 		if err := mesh.SaveAgentStatus(meshDir, newStatus); err != nil {
 			return res, err
 		}
-		_ = fixMeshOwnership(meshDir)
+		if err := fixMeshOwnership(meshDir); err != nil {
+			return res, err
+		}
 		res.AppliedGen = spec.DesiredGen
 		res.Phase = mesh.PhaseConverged
+		res.EgressMode = current.egressMode()
+		res.DirectAllowed = current.directMode() != directOff
 		res.ActiveRevision = current.id()
 		if id.IsControlPlane {
 			pushed, subErrs := publishControlPlaneSubscriptions(meshDir, id.NodeID, &newStatus, subClient, false, "")
@@ -442,19 +574,33 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 		return res, nil
 	}
 
-	// Build desired meshNodeConfig (ensuring mesh-exit credentials exist when ExposeExit / ExposeHy2Exit).
+	// Build desired meshNodeConfig, strictly enforcing role exit lifecycle (SEC-02):
+	// revoke ExitUUID / ExitHy2Auth immediately when exit authorization is removed,
+	// and always generate fresh CSPRNG credentials when exit authorization is granted.
 	meshCfg := meshNodeConfig{
-		ClusterID: id.ClusterID,
-		NodeID:    id.NodeID,
-		NodeName:  id.NodeName,
-		NoProxy:   plan.NoProxy,
+		ClusterID:  id.ClusterID,
+		NodeID:     id.NodeID,
+		NodeName:   id.NodeName,
+		Role:       effectiveRole,
+		NoProxy:    plan.NoProxy,
+		DenyDirect: plan.DenyDirect,
 	}
 	if current.Mesh != nil {
 		meshCfg = *current.Mesh
+		meshCfg.ClusterID = id.ClusterID
+		meshCfg.NodeID = id.NodeID
 		meshCfg.NodeName = id.NodeName
+		meshCfg.Role = effectiveRole
 		meshCfg.NoProxy = plan.NoProxy
+		meshCfg.DenyDirect = plan.DenyDirect
 	}
-	if plan.ExposeExit && meshCfg.ExitUUID == "" {
+	if !plan.ExposeExit || plan.NoProxy {
+		if meshCfg.ExitUUID != "" || meshCfg.ExitHy2Auth != "" {
+			plan.HasChanges = true
+		}
+		meshCfg.ExitUUID = ""
+		meshCfg.ExitHy2Auth = ""
+	} else if meshCfg.ExitUUID == "" {
 		u, err := randomUUIDv4()
 		if err != nil {
 			return res, err
@@ -462,7 +608,12 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 		meshCfg.ExitUUID = u
 		plan.HasChanges = true
 	}
-	if plan.ExposeHy2Exit && meshCfg.ExitHy2Auth == "" {
+	if !plan.ExposeHy2Exit || plan.NoProxy || plan.Hy2Action == mesh.Hy2Disable {
+		if meshCfg.ExitHy2Auth != "" {
+			plan.HasChanges = true
+		}
+		meshCfg.ExitHy2Auth = ""
+	} else if meshCfg.ExitHy2Auth == "" {
 		sec, err := randomHy2Secret()
 		if err != nil {
 			return res, err
@@ -472,6 +623,12 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 	}
 
 	// Independent per-candidate preflight: isolate any failing peer without blocking healthy peers!
+	revokedSet := make(map[string]bool, len(spec.RevokedPeerIDs))
+	for _, rid := range spec.RevokedPeerIDs {
+		if rid != "" {
+			revokedSet[rid] = true
+		}
+	}
 	var finalUpstreams []upstream
 	for _, st := range plan.KeptStatic {
 		for _, orig := range current.Upstreams {
@@ -487,6 +644,9 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 		upstreamIssues = append(upstreamIssues, plan.Warnings...)
 	}
 	for _, pu := range plan.ManagedUpstreams {
+		if revokedSet[pu.PeerID] {
+			continue // Never allow a revoked peer into final upstreams.
+		}
 		if valErr := mesh.ValidateExitEndpoint(pu.Endpoint, false); valErr != nil {
 			issue := fmt.Sprintf("%s (invalid_endpoint): %s", pu.FinalName, valErr.Error())
 			upstreamIssues = append(upstreamIssues, issue)
@@ -499,6 +659,26 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 			continue
 		}
 		up := desiredToAppUpstream(pu)
+		// SEC-10: Uniformly resolve & validate public IPv4 for ALL cluster-managed
+		// upstreams (VLESS and Hy2 alike) and pin ResolvedIP for domain endpoints
+		// so Xray-core cannot suffer runtime DNS rebinding to private/IMDS ranges.
+		resCtx, resCancel := context.WithTimeout(context.Background(), 8*time.Second)
+		pinnedIP, resErr := resolveValidatedMeshHost(resCtx, up.Host)
+		resCancel()
+		if resErr != nil {
+			issue := fmt.Sprintf("%s (restricted_upstream_address): %s", pu.FinalName, resErr.Error())
+			upstreamIssues = append(upstreamIssues, issue)
+			res.IsolatedPeers = append(res.IsolatedPeers, pu.FinalName)
+			_ = evLog.Append(mesh.Event{
+				Timestamp: now, Level: "warn", Type: "UpstreamPreflightFailed",
+				NodeID: id.NodeID, NodeName: id.NodeName, Reason: "restricted_upstream_address",
+				Message: issue,
+			})
+			continue
+		}
+		if pinnedIP.String() != up.Host {
+			up.ResolvedIP = pinnedIP.String()
+		}
 		if pu.Changed {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			reason, preErr := d.preflightCandidateUpstream(ctx, current.SNI, up)
@@ -519,6 +699,53 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 		finalUpstreams = append(finalUpstreams, up)
 	}
 
+	// SEC-01: Re-verify final egress security policy AFTER all preflight,
+	// filtering, and cap enforcement. Never silently expose direct egress when
+	// TargetAllowDirect is false and all upstreams failed preflight or were dropped.
+	directDeniedBlock := false
+	if !plan.NoProxy && !plan.TargetAllowDirect && len(finalUpstreams) == 0 {
+		directDeniedBlock = true
+		meshCfg.DenyDirect = true
+		warnMsg := "所有候选上游不可用或已清理且策略禁止直出，已拒绝恢复本机直出"
+		res.Warnings = append(res.Warnings, warnMsg)
+		upstreamIssues = append(upstreamIssues, warnMsg)
+
+		hasRevokedCurrent := false
+		for _, up := range current.Upstreams {
+			if up.isManaged() && revokedSet[up.PeerID] {
+				hasRevokedCurrent = true
+				break
+			}
+		}
+		mustTightenNow := hasRevokedCurrent || plan.ExitRevoked || current.directMode() != directOff ||
+			plan.Hy2Action != mesh.Hy2Keep || (current.Mesh != nil && current.Mesh.Role != effectiveRole)
+		// If current deployment already satisfies no-direct, has non-revoked upstreams,
+		// and has no security tightening pending, refuse to commit a 0-upstream wipe.
+		if !mustTightenNow && len(current.Upstreams) > 0 && current.directMode() == directOff {
+			_ = evLog.Append(mesh.Event{
+				Timestamp: now, Level: "warn", Type: "DirectEgressDenied",
+				NodeID: id.NodeID, NodeName: id.NodeName, Reason: "direct_egress_denied",
+				Message: fmt.Sprintf("节点 %s 全部候选上游预检失败且禁止直出，已保留原安全配置不开放直出", id.NodeName),
+			})
+			specMsg := strings.Join(append(slices.Clone(res.Warnings), upstreamIssues...), "; ")
+			st := buildNodeStatus(current, id, spec, prevStatus.AppliedGen, prevStatus.AppliedHash, mesh.PhaseDegraded, "direct_egress_denied", specMsg, upstreamIssues, 0, plan.Hy2Action == mesh.Hy2Frozen, true, "", now)
+			if err := mesh.SaveAgentStatus(meshDir, st); err != nil {
+				return res, err
+			}
+			if err := fixMeshOwnership(meshDir); err != nil {
+				return res, err
+			}
+			res.Phase = mesh.PhaseDegraded
+			res.EgressMode = current.egressMode()
+			res.DirectAllowed = false
+			res.ActiveRevision = current.id()
+			res.AppliedGen = prevStatus.AppliedGen
+			return res, nil
+		}
+	} else if !plan.NoProxy {
+		meshCfg.DenyDirect = false
+	}
+
 	// Prepare deployment request.
 	req := request{
 		options:          options{path: statePath},
@@ -532,10 +759,12 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 	for k, v := range plan.RestoredLinks {
 		req.restoredLinks[k] = linkIdentity{Suffix: v.Suffix, Auth: v.Auth}
 	}
-	if plan.TargetAllowDirect && len(finalUpstreams) > 0 {
-		req.allowDirect = true
-	} else if !plan.TargetAllowDirect && len(finalUpstreams) > 0 {
-		req.noDirect = true
+	if !plan.NoProxy {
+		if plan.TargetAllowDirect {
+			req.allowDirect = true
+		} else {
+			req.noDirect = true
+		}
 	}
 
 	// Handle Hy2 derivation + UDP port conflict fallback.
@@ -649,9 +878,11 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 	phase := mesh.PhaseConverged
 	specReason := "converged"
 	specMsg := ""
-	if len(res.IsolatedPeers) > 0 || plan.Hy2Action == mesh.Hy2Frozen || plan.LastUpstreamGuard || hy2FallbackPort > 0 || len(plan.WarningReasons) > 0 {
+	if directDeniedBlock || len(res.IsolatedPeers) > 0 || plan.Hy2Action == mesh.Hy2Frozen || plan.LastUpstreamGuard || hy2FallbackPort > 0 || len(plan.WarningReasons) > 0 {
 		phase = mesh.PhaseDegraded
-		if len(plan.WarningReasons) > 0 {
+		if directDeniedBlock {
+			specReason = "direct_egress_denied"
+		} else if len(plan.WarningReasons) > 0 {
 			specReason = plan.WarningReasons[0]
 		} else if len(res.IsolatedPeers) > 0 {
 			specReason = "upstream_degraded"
@@ -660,21 +891,29 @@ func (d deployment) reconcileMeshNode(statePath string, apply, forceCooldown boo
 		}
 		specMsg = strings.Join(append(slices.Clone(res.Warnings), upstreamIssues...), "; ")
 	}
+	if effectiveRole != "" && effectiveRole != id.Role {
+		id.Role = effectiveRole
+		_ = mesh.SaveAgentIdentity(meshDir, id)
+	}
 
 	newStatus := buildNodeStatus(updated, id, spec, spec.DesiredGen, spec.DesiredHash, phase, specReason, specMsg, upstreamIssues, hy2FallbackPort, plan.Hy2Action == mesh.Hy2Frozen, true, "", now)
 	if err := mesh.SaveAgentStatus(meshDir, newStatus); err != nil {
 		return res, err
 	}
-	_ = fixMeshOwnership(meshDir)
+	if err := fixMeshOwnership(meshDir); err != nil {
+		return res, err
+	}
 	_ = evLog.Append(mesh.Event{
 		Timestamp: now, Level: "info", Type: "SpecApplied",
 		NodeID: id.NodeID, NodeName: id.NodeName,
-		Message: fmt.Sprintf("节点 %s (ip=%s) 已生效 gen=%d (phase=%s, 上报线路=%d)", id.NodeName, updated.Host, spec.DesiredGen, phase, len(newStatus.PublishedRoutes)),
+		Message: fmt.Sprintf("节点 %s (ip=%s) 已生效 gen=%d (phase=%s, egress=%s, 上报线路=%d)", id.NodeName, updated.Host, spec.DesiredGen, phase, updated.egressMode(), len(newStatus.PublishedRoutes)),
 	})
 
 	res.Host = updated.Host
 	res.AppliedGen = spec.DesiredGen
 	res.Phase = phase
+	res.EgressMode = updated.egressMode()
+	res.DirectAllowed = updated.directMode() != directOff
 	res.ActiveRevision = updated.id()
 
 	// On control plane, also update self status in cluster_state.json and run subscription aggregation + Sub-Store push.
@@ -822,21 +1061,33 @@ func publishControlPlaneSubscriptions(
 	}
 	pushErrors = map[string]string{}
 
-	_ = mesh.UpdateSubPushMetaMap(meshDir, func(metaMap map[string]mesh.SubPushMeta) error {
+	metaUpdateErr := mesh.UpdateSubPushMetaMap(meshDir, func(metaMap map[string]mesh.SubPushMeta) error {
 		for _, name := range compiled.SubOrder {
 			if onlySub != "" && name != onlySub {
 				continue
 			}
 			csub := compiled.Subscriptions[name]
 			if !csub.Spec.IsEnabled() {
+				meta := metaMap[name]
+				meta.Subscription = name
+				meta.Format = csub.Spec.Format
+				meta.State = mesh.SubStateDisabled
+				meta.LastError = ""
+				metaMap[name] = meta
 				continue
 			}
 			agg, err := mesh.AggregateSubscription(csub, records)
 			if err != nil {
-				pushErrors[name] = mesh.SanitizeMessage(err.Error())
+				safeErr := mesh.SanitizeMessage(err.Error())
+				pushErrors[name] = safeErr
+				meta := metaMap[name]
+				meta.Subscription = name
+				meta.Format = csub.Spec.Format
+				meta.State = mesh.SubStateFailed
+				meta.LastError = safeErr
+				metaMap[name] = meta
 				continue
 			}
-			_, _ = mesh.SaveSubscriptionSnapshot(meshDir, agg)
 			meta := metaMap[name]
 			meta.Subscription = agg.Name
 			meta.Format = agg.Format
@@ -845,21 +1096,36 @@ func publishControlPlaneSubscriptions(
 			meta.DesiredCount = agg.DesiredCount
 			meta.MissingRoutes = slices.Clone(agg.MissingRoutes)
 
+			if _, snapErr := mesh.SaveSubscriptionSnapshot(meshDir, agg); snapErr != nil {
+				safeErr := mesh.SanitizeMessage(fmt.Sprintf("保存本地订阅快照失败：%v", snapErr))
+				meta.State = mesh.SubStateFailed
+				meta.LastError = safeErr
+				pushErrors[name] = safeErr
+				metaMap[name] = meta
+				continue
+			}
+
 			if credsErr != "" {
+				meta.RemoteEnabled = true
+				meta.State = mesh.SubStateFailed
 				meta.LastError = credsErr
 				pushErrors[name] = credsErr
 			} else if creds != nil {
+				meta.RemoteEnabled = true
 				backend, ok := creds.Backends[agg.Backend]
 				if !ok {
 					errMsg := fmt.Sprintf("未在凭据文件中找到后端 %q", agg.Backend)
+					meta.State = mesh.SubStateFailed
 					meta.LastError = errMsg
 					pushErrors[name] = errMsg
 				} else {
+					meta.TargetID = mesh.ComputeSubTargetID(agg.Backend, agg.TargetKind, agg.Name, backend)
 					ctx, cancel := context.WithTimeout(context.Background(), backend.Timeout.Duration+5*time.Second)
 					didPush, pErr := subClient.Push(ctx, backend, agg, &meta, forcePush)
 					cancel()
 					if pErr != nil {
 						safeErr := mesh.SanitizeSubStoreError(pErr, backend).Error()
+						meta.State = mesh.SubStateFailed
 						meta.LastError = safeErr
 						pushErrors[name] = safeErr
 						_ = evLog.Append(mesh.Event{
@@ -870,15 +1136,27 @@ func publishControlPlaneSubscriptions(
 						pushed = append(pushed, name)
 						_ = evLog.Append(mesh.Event{
 							Level: "info", Type: "SubStorePushed", Subscription: name,
-							Message: fmt.Sprintf("订阅 %s 已无损推送至外部 Sub-Store（%d 条有效线路，rev=%s）", name, len(agg.Routes), agg.SubRevision[:12]),
+							Message: fmt.Sprintf("订阅 %s 已无损推送并确认生效至外部 Sub-Store（%d 条有效线路，rev=%s）", name, len(agg.Routes), agg.SubRevision[:12]),
 						})
 					}
+				}
+			} else {
+				meta.RemoteEnabled = false
+				meta.TargetID = ""
+				meta.LastError = ""
+				if len(agg.MissingRoutes) > 0 {
+					meta.State = mesh.SubStatePending
+				} else {
+					meta.State = mesh.SubStateLocalOnly
 				}
 			}
 			metaMap[name] = meta
 		}
 		return nil
 	})
+	if metaUpdateErr != nil {
+		pushErrors["_meta"] = mesh.SanitizeMessage(fmt.Sprintf("保存订阅推送元数据失败：%v", metaUpdateErr))
+	}
 	if len(pushErrors) == 0 {
 		return pushed, nil
 	}

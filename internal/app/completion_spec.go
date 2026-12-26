@@ -150,6 +150,7 @@ func meshSubcommands() []cmdSpec {
 				{Name: "uses", Desc: "口令最大使用次数", Kind: compInt},
 				{Name: "print-join-command", Desc: "输出复制即用 heredoc 加入命令", Kind: compBool},
 				{Name: "output", Desc: "将加入口令保存至 0600 新文件", Kind: compFile},
+				{Name: "show-secret", Desc: "配合 --output 时显式允许标准输出回显明文口令（慎用）", Kind: compBool},
 				{Name: "json", Desc: "以 JSON 输出口令元数据", Kind: compBool},
 			}},
 			{Name: "list", Desc: "查看活跃加入口令（不显示 secret）", Flags: []flagSpec{

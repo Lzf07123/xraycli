@@ -61,7 +61,7 @@ func (n node) routeSummary() routeSummary {
 			Source: up.sourceKind(), PeerID: up.PeerID,
 		})
 	}
-	if n.AllowDirect || len(n.Upstreams) == 0 {
+	if n.directMode() != directOff {
 		routes.DirectDisplayName = n.routeDisplayName(directRoute)
 	}
 	if h := n.Hy2; h != nil {

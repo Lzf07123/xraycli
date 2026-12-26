@@ -159,7 +159,7 @@ func (n *node) prepareLinks(r request) error {
 			return nil
 		}
 	}
-	if len(paths) == 0 && n.Mesh != nil && n.Mesh.NoProxy {
+	if len(paths) == 0 && n.Mesh != nil && (n.Mesh.NoProxy || n.Mesh.DenyDirect) {
 		n.Links = nil
 		return nil
 	}

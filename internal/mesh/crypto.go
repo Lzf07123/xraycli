@@ -391,8 +391,14 @@ func nodeSpecSigningPayload(spec NodeSpec) []byte {
 
 // SignNodeSpec signs a compiled NodeSpec with the control plane's CA-signed Ed25519 key.
 func SignNodeSpec(spec *NodeSpec, serverCertPEM, serverKeyPEM string) error {
-	if spec == nil || strings.TrimSpace(serverCertPEM) == "" || strings.TrimSpace(serverKeyPEM) == "" {
-		return nil
+	if spec == nil {
+		return errors.New("NodeSpec 为空，无法签名")
+	}
+	if strings.TrimSpace(serverCertPEM) == "" || strings.TrimSpace(serverKeyPEM) == "" {
+		return errors.New("缺少控制面签名证书或私钥，拒绝生成未签名 NodeSpec")
+	}
+	if strings.TrimSpace(spec.DesiredHash) == "" {
+		spec.DesiredHash = spec.ComputeHash()
 	}
 	priv, err := ParsePrivateKeyPEM(serverKeyPEM)
 	if err != nil {
@@ -407,8 +413,14 @@ func SignNodeSpec(spec *NodeSpec, serverCertPEM, serverKeyPEM string) error {
 // VerifyNodeSpecSignature verifies that spec was signed by a valid control-plane
 // server certificate chained to caCertPEM.
 func VerifyNodeSpecSignature(spec NodeSpec, caCertPEM string, now time.Time) error {
+	if strings.TrimSpace(spec.ClusterID) == "" || strings.TrimSpace(spec.NodeID) == "" {
+		return errors.New("NodeSpec 缺少集群 ID 或节点 ID")
+	}
 	if strings.TrimSpace(spec.Signature) == "" || strings.TrimSpace(spec.SigningCertPEM) == "" {
 		return errors.New("NodeSpec 缺少控制面签名")
+	}
+	if strings.TrimSpace(spec.DesiredHash) != "" && spec.DesiredHash != spec.ComputeHash() {
+		return errors.New("NodeSpec 内容摘要与 desired_hash 不一致")
 	}
 	if strings.TrimSpace(caCertPEM) == "" {
 		return errors.New("缺少根信任 CA 证书")
@@ -435,7 +447,7 @@ func VerifyNodeSpecSignature(spec NodeSpec, caCertPEM string, now time.Time) err
 	}); err != nil {
 		return fmt.Errorf("NodeSpec 签名证书未通过 CA 验证，%w", err)
 	}
-	if spec.ClusterID != "" && len(srvCert.Subject.Locality) > 0 && srvCert.Subject.Locality[0] != spec.ClusterID {
+	if len(srvCert.Subject.Locality) == 0 || srvCert.Subject.Locality[0] != spec.ClusterID {
 		return errors.New("NodeSpec 签名证书集群 ID 不匹配")
 	}
 	pub, ok := srvCert.PublicKey.(ed25519.PublicKey)
@@ -923,12 +935,26 @@ type RevokedStore struct {
 	Revoked []RevokedNode `json:"revoked"`
 }
 
+// RevokedBackupPath returns the root-only backup file path for a revoked.json CRL.
+func RevokedBackupPath(path string) string {
+	return path + ".bak"
+}
+
+// InitRevokedStore initializes an empty revoked.json CRL and its protected
+// backup during cluster bootstrap. Only initialization flows should call this.
+func InitRevokedStore(path string) error {
+	return SaveRevokedStore(path, RevokedStore{Revoked: []RevokedNode{}})
+}
+
+// LoadRevokedStore loads revoked.json strictly (fail-closed): missing,
+// unreadable, or corrupt CRL files all return an error so an initialized
+// cluster never silently treats a missing CRL as empty.
 func LoadRevokedStore(path string) (RevokedStore, error) {
 	data, err := ReadFileSafe(path, MaxMeshStateFileSize)
-	if os.IsNotExist(err) {
-		return RevokedStore{}, nil
-	}
 	if err != nil {
+		if os.IsNotExist(err) {
+			return RevokedStore{}, fmt.Errorf("%w: %s 不存在（已初始化集群禁止按空吊销列表放行）", ErrRevokedListMissing, path)
+		}
 		return RevokedStore{}, err
 	}
 	var store RevokedStore
@@ -938,11 +964,39 @@ func LoadRevokedStore(path string) (RevokedStore, error) {
 	return store, nil
 }
 
+// SaveRevokedStore atomically writes revoked.json (0640) and refreshes its
+// root-only backup file revoked.json.bak (0600).
 func SaveRevokedStore(path string, store RevokedStore) error {
-	return WriteFileAtomic(path, MarshalPrettyJSON(store), 0640)
+	if store.Revoked == nil {
+		store.Revoked = []RevokedNode{}
+	}
+	payload := MarshalPrettyJSON(store)
+	if err := WriteFileAtomic(path, payload, 0640); err != nil {
+		return err
+	}
+	return WriteFileAtomic(RevokedBackupPath(path), payload, 0600)
+}
+
+// RestoreRevokedStoreFromBackup restores revoked.json from its root-only 0600
+// backup after verifying the backup file integrity.
+func RestoreRevokedStoreFromBackup(path string) (RevokedStore, error) {
+	bakPath := RevokedBackupPath(path)
+	data, err := ReadPrivateFileSafe(bakPath, MaxMeshStateFileSize)
+	if err != nil {
+		return RevokedStore{}, fmt.Errorf("无法读取吊销列表备份 %s，%w", bakPath, err)
+	}
+	var store RevokedStore
+	if err := json.Unmarshal(data, &store); err != nil {
+		return RevokedStore{}, fmt.Errorf("吊销列表备份 %s 已损坏，%w", bakPath, err)
+	}
+	if err := WriteFileAtomic(path, MarshalPrettyJSON(store), 0640); err != nil {
+		return RevokedStore{}, err
+	}
+	return store, nil
 }
 
 // UpdateRevokedStore executes fn under an exclusive cross-process file lock on revoked.json.lock.
+// It fails closed if revoked.json is missing or corrupt.
 func UpdateRevokedStore(path string, fn func(*RevokedStore) error) error {
 	unlock, err := LockFile(path+".lock", 0600)
 	if err != nil {

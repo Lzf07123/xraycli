@@ -36,9 +36,19 @@ type upstream struct {
 	PeerID                     string `json:",omitempty"` // Immutable remote NodeID
 	PeerName                   string `json:",omitempty"` // Remote cluster NodeName, e.g. TW01
 	PeerGen                    uint64 `json:",omitempty"` // Remote state generation
+	ResolvedIP                 string `json:",omitempty"` // Pinned public IPv4 for domain-based mesh upstreams (SEC-10)
 }
 
 func (up upstream) isManaged() bool { return up.Source == "mesh" }
+
+// dialAddress returns the pinned public IPv4 address for domain-based managed
+// upstreams so Xray-core never re-resolves DNS to private/internal IPs at runtime.
+func (up upstream) dialAddress() string {
+	if up.isManaged() && up.ResolvedIP != "" {
+		return up.ResolvedIP
+	}
+	return up.Host
+}
 
 func (up upstream) sourceKind() string {
 	if up.isManaged() {
@@ -287,6 +297,9 @@ func (n node) hasUpstream(name string) bool {
 }
 
 func (n node) directMode() string {
+	if n.Mesh != nil && (n.Mesh.NoProxy || n.Mesh.DenyDirect) {
+		return directOff
+	}
 	if len(n.Upstreams) == 0 {
 		return directOriginal
 	}
@@ -297,6 +310,23 @@ func (n node) directMode() string {
 		return directSeparate
 	}
 	return directOriginal
+}
+
+func (n node) egressMode() string {
+	if n.Mesh != nil && n.Mesh.NoProxy {
+		return mesh.EgressNoProxy
+	}
+	directOn := n.directMode() != directOff
+	if len(n.Upstreams) == 0 {
+		if directOn {
+			return mesh.EgressDirect
+		}
+		return mesh.EgressBlocked
+	}
+	if directOn {
+		return mesh.EgressRelayAndDirect
+	}
+	return mesh.EgressRelay
 }
 
 func (n node) routeKey(name string) string {
@@ -412,6 +442,17 @@ func isSelfAddr(host string) bool {
 
 func (n node) checkRoutes() error {
 	for _, up := range n.Upstreams {
+		if up.isManaged() {
+			if err := mesh.ValidateHostForMesh(up.Host, false); err != nil {
+				return fmt.Errorf("集群上游 %s 地址不符合公网策略，%w", up.Name, err)
+			}
+			if up.ResolvedIP != "" {
+				ip, err := netip.ParseAddr(up.ResolvedIP)
+				if err != nil || !mesh.IsPublicMeshIPv4(ip) {
+					return fmt.Errorf("集群上游 %s 固定连接地址 %q 非公网 IPv4", up.Name, up.ResolvedIP)
+				}
+			}
+		}
 		switch up.protocol() {
 		case hy2:
 			if n.Hy2 != nil && ((up.Host == n.Host || isSelfAddr(up.Host)) && up.Port == n.Hy2.Port || up.Pin != "" && up.Pin == n.Hy2.Pin) {
@@ -442,7 +483,13 @@ func (n node) checkRoutes() error {
 	return nil
 }
 
-func allowedUpstreamIP(ip netip.Addr, allowLoopback bool) bool {
+var lookupUpstreamNetIP = net.DefaultResolver.LookupNetIP
+
+// allowedManualProxyIP applies to administrator-configured manual SOCKS5/HTTP(S)
+// proxies (allowing loopback/private LAN proxies like local WARP while blocking
+// unspecified, link-local/cloud IMDS 169.254.0.0/16, multicast, and >=224).
+func allowedManualProxyIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
 	if !ip.Is4() {
 		return false
 	}
@@ -450,24 +497,77 @@ func allowedUpstreamIP(ip netip.Addr, allowLoopback bool) bool {
 	if b[0] == 0 || b[0] >= 224 || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
 		return false
 	}
-	if ip.IsLoopback() {
-		return allowLoopback
-	}
-	return ip.IsGlobalUnicast()
+	return ip.IsLoopback() || ip.IsGlobalUnicast()
 }
 
-// dialValidatedUpstream resolves any domain host to IPv4, rejects cloud
-// metadata (169.254.0.0/16), unspecified, multicast, and (for non-proxy
-// protocols) loopback addresses, and connects directly to the validated IP
-// to prevent DNS-rebinding SSRF during preflight probing.
-func dialValidatedUpstream(ctx context.Context, host string, port int, allowLoopback bool) (net.Conn, error) {
-	if ip, err := netip.ParseAddr(host); err == nil {
-		if !allowedUpstreamIP(ip, allowLoopback) {
-			return nil, fmt.Errorf("拒绝连接受限上游地址 %s", ip.String())
+// allowedPublicUpstreamIP enforces strict public IPv4 classification for
+// cluster-managed upstreams and non-proxy VLESS/Hy2 relays (SEC-10).
+func allowedPublicUpstreamIP(ip netip.Addr) bool {
+	return mesh.IsPublicMeshIPv4(ip)
+}
+
+func allowedUpstreamIP(ip netip.Addr, allowManualPrivate bool) bool {
+	if allowManualPrivate {
+		return allowedManualProxyIP(ip)
+	}
+	return allowedPublicUpstreamIP(ip)
+}
+
+// resolveValidatedMeshHost validates a mesh upstream host (IP literal or domain),
+// checks ALL returned A/AAAA DNS answers against strict public IP rules, rejects
+// mixed public+private multi-address responses, and returns a pinned public IPv4.
+func resolveValidatedMeshHost(ctx context.Context, host string) (netip.Addr, error) {
+	if err := mesh.ValidateHostForMesh(host, false); err != nil {
+		return netip.Addr{}, err
+	}
+	if ip, err := netip.ParseAddr(strings.TrimSpace(host)); err == nil {
+		ip = ip.Unmap()
+		if !mesh.IsPublicMeshIPv4(ip) {
+			return netip.Addr{}, fmt.Errorf("拒绝非公网集群上游地址 %s", ip.String())
+		}
+		return ip, nil
+	}
+	ips, err := lookupUpstreamNetIP(ctx, "ip", host)
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	if len(ips) == 0 {
+		return netip.Addr{}, errors.New("集群上游域名未解析到有效地址")
+	}
+	var firstV4 netip.Addr
+	for _, rawIP := range ips {
+		ip := rawIP.Unmap()
+		if !mesh.IsPublicMeshIP(ip) {
+			return netip.Addr{}, fmt.Errorf("集群上游域名 %s 解析包含受限/非公网地址 %s", host, ip.String())
+		}
+		if ip.Is4() && !firstV4.IsValid() {
+			firstV4 = ip
+		}
+	}
+	if !firstV4.IsValid() {
+		return netip.Addr{}, fmt.Errorf("集群上游域名 %s 未解析到公网 IPv4 地址", host)
+	}
+	return firstV4, nil
+}
+
+// dialValidatedUpstream separates manual proxy policy from strict public mesh/relay
+// policy, rejects any DNS answer containing restricted/non-public addresses, and
+// connects directly to the validated IP to prevent DNS-rebinding SSRF.
+func dialValidatedUpstream(ctx context.Context, host string, port int, manualProxy bool) (net.Conn, error) {
+	if !manualProxy {
+		ip, err := resolveValidatedMeshHost(ctx, host)
+		if err != nil {
+			return nil, fmt.Errorf("拒绝连接受限上游地址：%w", err)
 		}
 		return (&net.Dialer{}).DialContext(ctx, "tcp4", net.JoinHostPort(ip.String(), strconv.Itoa(port)))
 	}
-	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", host)
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if !allowedManualProxyIP(ip) {
+			return nil, fmt.Errorf("拒绝连接受限代理上游地址 %s", ip.String())
+		}
+		return (&net.Dialer{}).DialContext(ctx, "tcp4", net.JoinHostPort(ip.Unmap().String(), strconv.Itoa(port)))
+	}
+	ips, err := lookupUpstreamNetIP(ctx, "ip4", host)
 	if err != nil {
 		return nil, err
 	}
@@ -475,11 +575,11 @@ func dialValidatedUpstream(ctx context.Context, host string, port int, allowLoop
 		return nil, errors.New("上游域名未解析到 IPv4 地址")
 	}
 	for _, ip := range ips {
-		if !allowedUpstreamIP(ip, allowLoopback) {
-			return nil, fmt.Errorf("上游域名解析到受限地址 %s", ip.String())
+		if !allowedManualProxyIP(ip) {
+			return nil, fmt.Errorf("代理上游域名解析到受限地址 %s", ip.String())
 		}
 	}
-	return (&net.Dialer{}).DialContext(ctx, "tcp4", net.JoinHostPort(ips[0].String(), strconv.Itoa(port)))
+	return (&net.Dialer{}).DialContext(ctx, "tcp4", net.JoinHostPort(ips[0].Unmap().String(), strconv.Itoa(port)))
 }
 
 func probeUpstream(ctx context.Context, up upstream) error {

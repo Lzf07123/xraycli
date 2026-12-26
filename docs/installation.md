@@ -23,7 +23,7 @@ sudo firewall-cmd --get-active-zones
 
 按[首页的架构表和安装步骤](../README.md#1-选择安装文件)校验程序并安装到 `/usr/local/bin/xrayctl`。程序可以直接运行，无需 Bash 启动脚本。
 
-首次执行 `up` 时，程序会校验内置 ZIP 和其中的核心文件，将核心写入 `/usr/local/bin/xrayctl-core-26.11.9`。systemd 单独运行该核心。安装 CLI 本身不会启动服务或修改防火墙。
+首次执行 `up` 时，程序会校验内置 ZIP 和其中的核心文件，将核心写入 `/usr/local/bin/xrayctl-core-26.12.22`。systemd 单独运行该核心。安装 CLI 本身不会启动服务或修改防火墙。内置核心的依赖版本、安全公告复核与 SBOM 说明见[核心依赖与安全公告说明](security-advisories.md)。
 
 ## RPM 安装包
 
@@ -36,7 +36,7 @@ sha256sum -c "$package.sha256" &&
 /usr/local/bin/xrayctl version
 ```
 
-RPM 未做 GPG 签名。它将内嵌核心的 CLI 安装到 `/usr/local/bin/xrayctl`（会替换此前手动安装在同一路径的程序），并自动将 Bash、Zsh 和 Fish 补齐脚本安装到 `/usr/share/bash-completion/completions/xrayctl`、`/usr/share/zsh/site-functions/_xrayctl` 和 `/usr/share/fish/vendor_completions.d/xrayctl.fish`（弱依赖 `bash-completion`）。仅通过 RPM 安装时会自动配置系统级命令补齐；单文件程序和完整包不会自动修改系统或用户的 Shell 补齐文件，如需使用可自行通过 `xrayctl completion bash | zsh | fish` 导出。普通用户使用 `sudo xrayctl` 时，补齐进程仍以当前非 root 身份运行，可使用静态命令/参数/路径补齐；读取 `/var/lib/xrayctl` 的动态补齐（上游名称、标签、修订号与防火墙区域）需在 root Shell（如 `sudo -i`）下生效。安装包不含启动或卸载脚本。安装后用 `plan` 预览、`up` 部署。移除 RPM 会清理程序和补齐文件，保留已有服务、独立核心和节点状态；如需完整清理节点与端口，请在执行 `sudo dnf remove xrayctl` 前先运行 `sudo /usr/local/bin/xrayctl uninstall --purge` 预览并加 `--apply` 执行，详见[清理与卸载](operations.md#清理与卸载)。
+当仓库发布环境配置了 GPG 签名密钥时，发布页同时提供经 GPG 签名的 RPM 以及整合校验清单签名（`xrayctl-<版本>-SHA256SUMS.asc`），可通过 `rpmkeys --checksig` 与 `gpg --verify` 核验；所有 GitHub Releases 产物还同时附带 SPDX-2.3 物料清单（`xrayctl-sbom-<版本>.spdx.json`）与 GitHub SLSA Build Provenance 证明，可使用 `gh attestation verify` 独立校验构建来源（若未配置 RPM GPG 密钥，RPM 仍可通过 `.sha256`、`SHA256SUMS` 与 SLSA 构建证明验证）。RPM 将内嵌核心的 CLI 安装到 `/usr/local/bin/xrayctl`（会替换此前手动安装在同一路径的程序），并自动将 Bash、Zsh 和 Fish 补齐脚本安装到 `/usr/share/bash-completion/completions/xrayctl`、`/usr/share/zsh/site-functions/_xrayctl` 和 `/usr/share/fish/vendor_completions.d/xrayctl.fish`（弱依赖 `bash-completion`）。仅通过 RPM 安装时会自动配置系统级命令补齐；单文件程序和完整包不会自动修改系统或用户的 Shell 补齐文件，如需使用可自行通过 `xrayctl completion bash | zsh | fish` 导出。普通用户使用 `sudo xrayctl` 时，补齐进程仍以当前非 root 身份运行，可使用静态命令/参数/路径补齐；读取 `/var/lib/xrayctl` 的动态补齐（上游名称、标签、修订号与防火墙区域）需在 root Shell（如 `sudo -i`）下生效。安装包不含启动或卸载脚本。安装后用 `plan` 预览、`up` 部署。移除 RPM 会清理程序和补齐文件，保留已有服务、独立核心和节点状态；如需完整清理节点与端口，请在执行 `sudo dnf remove xrayctl` 前先运行 `sudo /usr/local/bin/xrayctl uninstall --purge` 预览并加 `--apply` 执行，详见[清理与卸载](operations.md#清理与卸载)。
 
 ## 完整包
 
@@ -56,7 +56,16 @@ sha256sum -c xrayctl-rhel-v1.6.tar.gz.sha256 &&
 
 ## 选择回落站点
 
-`--host` 是客户端连接的服务器 IPv4 或域名，不带协议和端口。`--target` 是独立的 TLS 站点，供 REALITY 使用。两者不能填写同一个名称。工具不会调用外部服务猜测服务器公网地址。
+`--host` 是客户端连接的服务器 IPv4 或域名，不带协议和端口。`--target` 是独立的 TLS 站点，供 REALITY 使用。两者不能填写同一个名称。
+
+**公网 IPv4 自动探测披露**：首次部署或 `mesh init` / `mesh join` 省略 `--host`（或 `--control-host`）时，程序会先检查本机网卡是否存在唯一公网 IPv4 地址；若本机网卡仅有内网地址或存在多个公网地址（常见于 NAT 云主机），程序会通过 HTTPS 并发请求以下外部回显服务（带超时、响应体大小限制、禁用重定向及至少 2 个独立服务一致性仲裁，见 `internal/probe/publicip.go`）：
+
+- `https://api4.ipify.org`
+- `https://ipv4.icanhazip.com`
+- `https://ifconfig.me/ip`
+- `https://checkip.amazonaws.com`
+
+上述外联请求会向对应外部服务暴露当前服务器的出口公网 IP。在受限网络、严格隐私要求或禁止外联第三方服务的环境中，请显式传入 `--host <IPv4或域名>`（以及集群初始化时的 `--control-host`）以完全跳过外部探测。
 
 **请只填写有权使用的站点。** 根据 [REALITY 配置说明](https://xtls.github.io/config/transports/reality.html)，未通过认证的连接可能被转发到目标站点。请确认授权及流量影响。
 
@@ -98,7 +107,7 @@ sudo /usr/local/bin/xrayctl status
 
 ## 升级已有节点
 
-**从 v0.5、v0.6、v0.6.1、v0.7、v0.8、v0.9、v1.0、v1.1、v1.2、v1.3、v1.4 或 v1.5 更新到 v1.6** 时，将新版 CLI 安装到原管理程序路径，或在新目录解压完整包。先执行 `sudo /usr/local/bin/xrayctl status --json=false`。这些版本都使用 Xray-core 26.11.9，已有节点无需迁移核心、重启服务或重新导入链接。升级时 Hysteria2 默认关闭，启用前请查看[应急入口配置](operations.md#hysteria2-应急入口)。自动化脚本请留意 [status 的 zone_active 和 bundled_version 字段](operations.md#检查连接)。
+**从使用 Xray-core 26.11.9 的旧版本（v0.5–v1.6 早期构建）更新到内置 Xray-core 26.12.22 的新版**时，先将新版 CLI 安装到原管理程序路径（或在新目录解压完整包），执行 `sudo /usr/local/bin/xrayctl status --json=false` 核对当前 `version`（`26.11.9`）与 `bundled_version`（`26.12.22`）。已有节点在未迁移核心前不会自动重启服务，如需将运行中的 Xray-core 升级至 `26.12.22`，请按下方[迁移核心](#迁移核心)执行 `plan` 与 `up --upgrade-core`。升级时 Hysteria2 默认关闭，启用前请查看[应急入口配置](operations.md#hysteria2-应急入口)。自动化脚本请留意 [status 的 zone_active 和 bundled_version 字段](operations.md#检查连接)。
 
 从 v0.6 起，写操作会留下普通文件 `selection.json.lock`。进程退出时内核自动释放锁，日常操作中文件保留是正常现象；仅在执行 `uninstall --purge --apply` 且状态目录内无其他异常或未知残留时才会一并移除该锁文件与 `/var/lib/xrayctl`。请统一使用新版管理节点，旧版会把该文件视为锁冲突。若同名路径是 v0.5 遗留的**目录**，请先检查是否仍有进程运行，并核对服务配置、选参状态及防火墙规则。新版不会接管旧目录，也无法恢复旧版没有记录的变更。
 

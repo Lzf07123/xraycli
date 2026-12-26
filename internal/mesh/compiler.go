@@ -599,8 +599,26 @@ func matchesSelector(rec ClusterNodeRecord, sel SelectorSpec) bool {
 // Compile compiles a validated ClusterSpec against the cluster's current nodes,
 // reverse-deriving per-node protocols, direct flags, upstreams, and per-subscription slices.
 func Compile(spec ClusterSpec, clusterID string, records []ClusterNodeRecord, controlPlanes []ControlPlaneEndpoint, gen uint64) (CompiledCluster, error) {
+	return CompileWithRevoked(spec, clusterID, records, controlPlanes, gen, nil)
+}
+
+// CompileWithRevoked compiles a ClusterSpec and embeds sorted revoked peer IDs
+// into each NodeSpec so member reconcilers never resurrect revoked peers via fallback.
+func CompileWithRevoked(spec ClusterSpec, clusterID string, records []ClusterNodeRecord, controlPlanes []ControlPlaneEndpoint, gen uint64, revokedPeerIDs []string) (CompiledCluster, error) {
 	if err := ValidateAndDefaultClusterSpec(&spec); err != nil {
 		return CompiledCluster{}, err
+	}
+	var sortedRevoked []string
+	if len(revokedPeerIDs) > 0 {
+		seenRev := make(map[string]bool, len(revokedPeerIDs))
+		for _, rid := range revokedPeerIDs {
+			rid = strings.TrimSpace(rid)
+			if rid != "" && !seenRev[rid] {
+				seenRev[rid] = true
+				sortedRevoked = append(sortedRevoked, rid)
+			}
+		}
+		slices.Sort(sortedRevoked)
 	}
 	// Sort records deterministically by NodeName then NodeID.
 	sorted := slices.Clone(records)
@@ -674,8 +692,11 @@ func Compile(spec ClusterSpec, clusterID string, records []ClusterNodeRecord, co
 		SubOrder:      make([]string, 0, len(spec.Subscriptions)),
 	}
 
-	// Track relay edges for DFS cycle check (for non-direct-forced awareness).
+	// Track relay edges for DFS cycle check (for non-direct-forced awareness)
+	// and nodes explicitly bound to relay rules so direct egress is never
+	// silently re-enabled when all exits fail or are revoked.
 	relayEdges := make(map[string]map[string]bool)
+	matchedRelayEntry := make(map[string]bool, len(active))
 
 	for _, sub := range spec.Subscriptions {
 		compiled.SubOrder = append(compiled.SubOrder, sub.Name)
@@ -737,6 +758,7 @@ func Compile(spec ClusterSpec, clusterID string, records []ClusterNodeRecord, co
 					if !CanConsumeUpstreams(entryRec.Role) || !matchesSelector(entryRec, rule.Entry) {
 						continue
 					}
+					matchedRelayEntry[entryRec.NodeID] = true
 					// Collect candidate exits in deterministic order.
 					var matchedExits []ClusterNodeRecord
 					for _, exitRec := range active {
@@ -873,10 +895,26 @@ func Compile(spec ClusterSpec, clusterID string, records []ClusterNodeRecord, co
 		}
 		slices.Sort(subs)
 		ns.SubMemberships = subs
+		if len(sortedRevoked) > 0 {
+			ns.RevokedPeerIDs = slices.Clone(sortedRevoked)
+		}
+		// Enforce authoritative role boundaries on exit capabilities.
+		if ns.NoProxy || !CanProvideExit(ns.Role) {
+			ns.ExposeExit = false
+			ns.ExposeHy2Exit = false
+		}
 
-		// Single-node guarantee: if a non-none node has 0 upstreams, keep direct enabled so it remains immediately usable.
-		if !ns.NoProxy && len(ns.Upstreams) == 0 {
+		// Single-node guarantee: only grant fallback direct egress when a non-none
+		// node has 0 upstreams AND is not bound as a relay-only entry in ClusterSpec.
+		if !ns.NoProxy && len(ns.Upstreams) == 0 && !matchedRelayEntry[nodeID] {
 			ns.AllowDirect = true
+		}
+		if !ns.NoProxy {
+			if ns.AllowDirect {
+				ns.DirectPolicy = "allow"
+			} else {
+				ns.DirectPolicy = "deny"
+			}
 		}
 
 		ns.DesiredHash = ns.ComputeHash()

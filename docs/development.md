@@ -4,7 +4,7 @@
 
 ## 从源码运行
 
-Go 模块使用 Go 1.22 及以上版本，除用于严格解析集群声明式 YAML 的单一零传递依赖库 `gopkg.in/yaml.v3` 外其余均仅依赖标准库。以下命令从仓库根目录执行。查看帮助和运行模拟测试不需要 root。真实管理命令只在[支持的系统](installation.md#检查服务器)上执行。
+Go 模块最低构建版本为 **Go 1.25**（推荐与当前 CI 保持一致使用 **Go 1.27.5**），除用于严格解析集群声明式 YAML 的单一零传递依赖库 `gopkg.in/yaml.v3` 外其余均仅依赖标准库。以下命令从仓库根目录执行。查看帮助和运行模拟测试不需要 root。真实管理命令只在[支持的系统](installation.md#检查服务器)上执行。
 
 ```bash
 go run . help
@@ -43,7 +43,7 @@ go vet ./...
 
 测试与实现放在同一个包内。新增子命令时同时维护帮助和[命令速查](operations.md#命令速查)。更改服务单元、配置渲染或修订数据结构时，先检查已有节点的文件比对与恢复兼容性。
 
-升级内置核心时，在 [archive.go](../internal/core/archive.go) 的 `releases` 中新增两种架构的摘要并切换 `Version`，保留 `LegacyVersion` 和需要兼容的历史摘要。同步替换两份 ZIP，核对旧单元模板和配置兼容性。测试中的历史版本使用模拟校验器，不会放宽生产版本的摘要检查。
+升级内置核心时，在 [archive.go](../internal/core/archive.go) 的 `releases` 中新增两种架构的摘要并切换 `Version`，保留 `LegacyVersion` 和需要兼容的历史摘要。同步替换两份 ZIP，更新 [核心依赖与安全公告说明](security-advisories.md) 与 `.github/core-vuln-allowlist.txt`，核对旧单元模板和配置兼容性。测试中的历史版本使用模拟校验器，不会放宽生产版本的摘要检查。
 
 ## 测试
 
@@ -91,25 +91,28 @@ bash scripts/release.sh
 (cd dist && sha256sum -c xrayctl-linux-amd64.sha256 xrayctl-linux-arm64.sha256 xrayctl-rhel-v1.6.tar.gz.sha256)
 ```
 
-在 Linux 上运行 `bash scripts/release.sh --rpm` 可同时生成两种架构的 RPM。额外需要 `rpmbuild`、`rpm`、`rpmkeys`、`rpm2cpio`、`cpio` 和 `unzip`。RPM 复用已验证的单文件程序，打包后检查摘要、版本和架构，并解包比对程序内容。RPM 的 Release 取自 `GITHUB_RUN_NUMBER`，本地默认值为 `1`。
+在 Linux 上运行 `bash scripts/release.sh --rpm` 可同时生成两种架构的 RPM。额外需要 `rpmbuild`、`rpm`、`rpmkeys`、`rpm2cpio`、`cpio` 和 `unzip`。RPM 复用已验证的单文件程序，打包后检查摘要、版本和架构，并解包比对程序内容。RPM 的 Release 取自 `GITHUB_RUN_NUMBER`，本地默认值为 `1`。设置 `GPG_KEY_ID` 环境变量时，脚本还会自动调用 `rpmsign` 对 RPM 签名并生成整合清单签名 `xrayctl-<版本>-SHA256SUMS.asc`。
 
 | 输出 | 内容 |
 | --- | --- |
 | `dist/xrayctl-linux-amd64`、`dist/xrayctl-linux-arm64` | 各自内嵌一种架构的核心 ZIP |
 | `dist/xrayctl-rhel-v1.6.tar.gz` | 启动脚本、两种架构的外置核心版 CLI、官方 ZIP、示例、源码、测试和文档 |
 | `dist/xrayctl-1.6-1.x86_64.rpm`、`dist/xrayctl-1.6-1.aarch64.rpm` | 本地使用 `--rpm` 构建的安装包，包含对应架构的程序、Xray-core 许可证以及 Bash/Zsh/Fish 自动补齐脚本 |
+| `dist/xrayctl-sbom-v1.6.spdx.json` | 覆盖 CLI、直接依赖与双架构内置 Xray-core 的 SPDX-2.3 软件物料清单（SBOM） |
+| `dist/xrayctl-v1.6-SHA256SUMS`（及可选 `.asc`） | 整合全部发布物的 SHA-256 校验清单（配置 `GPG_KEY_ID` 时附带 detached GPG 签名） |
 | 同名 `.sha256` | 对应下载文件的校验值。完整包内还有覆盖解压文件的 `SHA256SUMS` |
 
 完整包用 `-tags externalcore` 构建 CLI，避免重复存放 ZIP。脚本只复制清单中的文件，保留 `internal/` 和 `docs/` 的相对路径。解压后可在包内重新执行构建。
 
 ## GitHub Actions
 
-[工作流](https://github.com/Lzf07123/xrayctl/blob/main/.github/workflows/ci.yml)检查格式、静态分析、核心摘要、Linux 竞态和本机传输，随后构建两种架构并测试解压后的启动脚本与源码。发布任务只使用同一次验证任务上传的产物，逐一复核两个单文件程序、完整包、两个 RPM 及其 SHA-256 校验文件。例如 `v1.6-build.42` 对应 `xrayctl-1.6-42.x86_64.rpm` 和 `xrayctl-1.6-42.aarch64.rpm`。
+[工作流](https://github.com/Lzf07123/xrayctl/blob/main/.github/workflows/ci.yml)检查格式、`go mod verify`、静态分析、ShellCheck、仓库密钥卫生、核心摘要、源码及双架构内置核心 `govulncheck`（对照 `.github/core-vuln-allowlist.txt`，并配置每周定时扫描）、Linux 竞态与本机传输、可复现构建比对，随后构建两种架构、SBOM 与 RPM 并测试解压后的启动脚本与源码。发布任务只使用同一次验证任务上传的产物，在配置 `RPM_GPG_PRIVATE_KEY` / `RPM_GPG_KEY_ID` 时自动执行 RPM 与清单 GPG 签名，调用 `actions/attest-build-provenance` 为全部发布物签发 SLSA 构建来源证明，再逐一复核并发布。例如 `v1.6-build.42` 对应 `xrayctl-1.6-42.x86_64.rpm` 和 `xrayctl-1.6-42.aarch64.rpm`。
 
 | 触发方式 | 结果 |
 | --- | --- |
 | 推送到 `main` 或在 `main` 手动运行 | 验证通过后按 CLI 版本和运行编号发布，例如 `v1.6-build.42` |
 | 推送与 CLI 版本一致的标签，如 `v1.6` | 验证通过后按该标签发布。标签与版本不符时打包停止 |
+| 每周定时触发（`schedule`） | 持续扫描源码与双架构内置 Xray-core 二进制新增安全公告 |
 | 拉取请求、其他分支 | 只验证和上传 Actions 产物 |
 
-只有发布任务申请 `contents: write`。重跑同一次工作流时，已发布文件会逐个比对，有差异则失败。只有提交相同且由 Actions 机器人创建的草稿才会续传。查看[运行记录](https://github.com/Lzf07123/xrayctl/actions)或[已发布版本](https://github.com/Lzf07123/xrayctl/releases)。
+只有发布任务申请 `contents: write`、`id-token: write` 与 `attestations: write`。重跑同一次工作流时，已发布文件会逐个比对，有差异则失败。只有提交相同且由 Actions 机器人创建的草稿才会续传。查看[运行记录](https://github.com/Lzf07123/xrayctl/actions)、[已发布版本](https://github.com/Lzf07123/xrayctl/releases)或[安全公告跟踪](security-advisories.md)。

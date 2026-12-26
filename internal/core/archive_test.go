@@ -133,12 +133,15 @@ func TestPinnedAssets(t *testing.T) {
 
 func TestVersionPins(t *testing.T) {
 	versions := PinnedVersions()
-	if len(versions) == 0 || versions[0] != LegacyVersion {
+	if len(versions) < 2 || versions[0] != LegacyVersion || versions[len(versions)-1] != Version {
 		t.Fatal("missing pinned versions", versions)
 	}
 	for _, arch := range []string{"amd64", "arm64"} {
-		if a, ok := ForVersion("26.11.9", arch); !ok || len(a.ExeHash) != 64 {
+		if a, ok := ForVersion(LegacyVersion, arch); !ok || len(a.ExeHash) != 64 {
 			t.Fatal("missing legacy core pin", arch)
+		}
+		if a, ok := ForVersion(Version, arch); !ok || len(a.ExeHash) != 64 {
+			t.Fatal("missing current core pin", arch)
 		}
 		if _, ok := ForVersion("unknown", arch); ok {
 			t.Fatal("unrecognized version resolved to a bundled asset")

@@ -62,6 +62,9 @@ func TestSecurityIssuerRenewCannotForgeWithoutValidCert(t *testing.T) {
 	if err := WriteFileAtomic(filepath.Join(dir, "ca.key.json"), MarshalPrettyJSON(ca), 0600); err != nil {
 		t.Fatal(err)
 	}
+	if err := InitRevokedStore(filepath.Join(dir, "revoked.json")); err != nil {
+		t.Fatal(err)
+	}
 	nowVal := time.Now().UTC()
 	issuer := &RootIssuer{MeshDir: dir, Now: func() time.Time { return nowVal }}
 
@@ -604,7 +607,7 @@ d: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c, *c]
 		MatchTags:   []string{"native"},
 		ExcludeTags: []string{"beta"},
 	}
-	got := filterDesiredUpstreams(LocalNodeSnapshot{NodeID: "node-hk01"}, spec, policy)
+	got := filterDesiredUpstreams(LocalNodeSnapshot{NodeID: "node-hk01"}, spec, policy, nil)
 	if len(got) != 1 || got[0].PeerName != "TW01" {
 		t.Fatalf("expected only TW01 after role/tag filtering, got %+v", got)
 	}
