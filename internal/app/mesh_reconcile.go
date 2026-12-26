@@ -1038,11 +1038,13 @@ func publishControlPlaneSubscriptions(
 		pushErrors["_spec"] = mesh.SanitizeMessage(fmt.Sprintf("读取或解析集群配置 %s 失败：%v", specPath, err))
 		return nil, pushErrors
 	}
-	records := make([]mesh.ClusterNodeRecord, 0, len(st.Nodes))
-	for _, rec := range st.Nodes {
-		records = append(records, rec)
+	revoked, err := mesh.RevokedIDs(meshDir)
+	if err != nil {
+		pushErrors["_compile"] = mesh.SanitizeMessage(err.Error())
+		return nil, pushErrors
 	}
-	compiled, err := mesh.Compile(spec, st.ClusterID, records, st.ControlPlanes, st.SpecGen)
+	records := mesh.ManagedRecords(st, revoked)
+	compiled, err := mesh.CompileState(spec, st, revoked, st.SpecGen)
 	if err != nil {
 		pushErrors["_compile"] = mesh.SanitizeMessage(err.Error())
 		return nil, pushErrors

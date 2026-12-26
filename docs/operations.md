@@ -14,7 +14,7 @@
 | `list [--cluster]` | [列出当前入口或集群订阅的全部可导出线路](#节点管理)，不输出凭据 |
 | `upstream list` / `add` / `update` / `remove` / `detach` / `clear` / `policy` / `sync` | [查询、按名称增删改静态上游，或管理集群自动托管上游策略与协调对账](#节点管理) |
 | `upstream prune [--apply]` | [一键清理不可用上游](#一键清理不可用上游)，默认预览，连续两次转发失败才移除 |
-| `mesh init \| token \| join \| leave \| apply \| rollout \| nodes \| node \| sub \| events \| status` | [集群自动发现、声明式协议编排、可观测闭环与外部 Sub-Store 无损推送](#集群自动发现与声明式编排) |
+| `mesh init \| token \| join \| leave \| validate \| diff \| apply \| history \| rollback \| rollout \| nodes \| node \| sub \| events \| status` | [集群自动发现、声明式协议编排、可观测闭环与外部 Sub-Store 无损推送](#集群自动发现与声明式编排) |
 | `tag list` / `add` / `remove` / `set` | [查询、追加、删除或替换入口标签](#节点管理) |
 | `history` | [查看本节点保留的修订](#节点管理)，标出当前和上一修订 |
 | `diff [--from 编号] [--to 编号]` | [比较已保存的配置](#比较修订)，默认从上一修订到当前修订，支持 `--json` |
@@ -359,8 +359,11 @@ sudo /usr/local/bin/xrayctl uninstall --purge --apply
 /usr/local/bin/xrayctl up --auto-sni --tag HK
 /usr/local/bin/xrayctl mesh init --role entry
 
-# 2. 导入 0600 私有 Sub-Store 凭据，预览并应用声明式 cluster.yaml
+# 2. 初始化模板，按需导入 0600 私有 Sub-Store 凭据，预览并应用
+/usr/local/bin/xrayctl mesh spec init-template --output /etc/xrayctl/cluster.yaml
 /usr/local/bin/xrayctl mesh sub set --file /root/substore.secret.yaml
+/usr/local/bin/xrayctl mesh validate --file /etc/xrayctl/cluster.yaml
+/usr/local/bin/xrayctl mesh diff --file /etc/xrayctl/cluster.yaml
 /usr/local/bin/xrayctl mesh apply --file /etc/xrayctl/cluster.yaml --dry-run
 /usr/local/bin/xrayctl mesh apply --file /etc/xrayctl/cluster.yaml --wait
 /usr/local/bin/xrayctl mesh sub test
@@ -376,6 +379,25 @@ sudo /usr/local/bin/xrayctl uninstall --purge --apply
 /usr/local/bin/xrayctl mesh node describe HK01
 /usr/local/bin/xrayctl doctor --cluster
 ```
+
+新模板仅启用 `direct-nodes`，默认匹配 HK、SG、US。使用 Sub-Store 时请先建好同名本地订阅。仅本地使用可跳过 `mesh sub set` 和 `mesh sub test`。其他三份订阅在匹配节点就绪后按需启用，已有 YAML 不会自动更新。
+
+### 集群配置修订
+
+以下命令均支持 `--json`。离线校验只读取指定文件，无需 root。模拟节点文件是只含 `nodes` 列表的 YAML，每项需有唯一的 `name` 和合法的 `role`，可选 `tags`、`staticUpstreams` 字符串列表。模拟仅计算期望线路，不推断实际可用性。
+
+| 命令 | 用途 |
+| --- | --- |
+| `xrayctl mesh validate --file FILE [--nodes FILE]` | 校验声明和模拟选择器 |
+| `xrayctl mesh diff --file FILE` | 预览目标、上游和订阅差异，检查零匹配与空内容保护 |
+| `xrayctl mesh history` | 倒序查看控制机修订，星号标出当前声明 |
+| `xrayctl mesh diff --from A --to B` | 对比提交时记录的配置及拓扑摘要 |
+| `xrayctl mesh rollback --revision N --dry-run` | 使用当前成员、角色与吊销表预览恢复影响 |
+| `xrayctl mesh rollback --revision N --apply [--wait] [--timeout 2m]` | 显式恢复历史声明，重新签发目标并协调 |
+
+修订号与集群代数独立。升级后首次正式应用会先归档现有声明。重复应用相同配置仍检查本地偏离和失败订阅，已收敛时不增加代数。恢复不同的声明会追加新修订，不会复活退役节点、恢复旧凭据或改写外部源文件。下一次应用前请用 `mesh diff` 检查源文件。
+
+历史存于控制机 `mesh/spec-history/`，仅 root 可读。若提交中断，保留 `spec.pending`，等待定时协调或重试原命令。若报告摘要冲突，请先检查现行声明、历史完整性和集群归属。发布失败后已提交的修订仍保留，可修复原因后重新应用并加 `--wait` 确认收敛。
 
 **托管上游、安全约束与本机覆盖**：
 - 集群托管上游在 `upstream list [--json]` 中标记 `source: "mesh"`、`peer_id` 与 `peer_status`，禁止直接 `upstream update` / `remove`；可通过 `upstream policy set --exclude-peer TW01` 排除、`upstream detach --name TW01` 转为静态接管，或 `mesh policy local --freeze-protocols` 冻结单机协议变更。

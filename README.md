@@ -161,6 +161,8 @@ sudo /usr/local/bin/xrayctl export --format universal --output ./nodes.jsonl
 # 2. 控制机：生成配置模板、导入 0600 私有 Sub-Store 凭据、预览并应用 cluster.yaml
 /usr/local/bin/xrayctl mesh spec init-template --output /etc/xrayctl/cluster.yaml
 /usr/local/bin/xrayctl mesh sub set --file /root/substore.secret.yaml
+/usr/local/bin/xrayctl mesh validate --file /etc/xrayctl/cluster.yaml
+/usr/local/bin/xrayctl mesh diff --file /etc/xrayctl/cluster.yaml
 /usr/local/bin/xrayctl mesh apply --file /etc/xrayctl/cluster.yaml --dry-run
 /usr/local/bin/xrayctl mesh apply --file /etc/xrayctl/cluster.yaml --wait
 /usr/local/bin/xrayctl mesh sub test
@@ -180,6 +182,10 @@ sudo /usr/local/bin/xrayctl export --format universal --output ./nodes.jsonl
 /usr/local/bin/xrayctl doctor --cluster
 ```
 
+新模板仅启用 `direct-nodes`，默认匹配 HK、SG、US。使用 Sub-Store 时请先建好同名本地订阅。仅本地使用可跳过 `mesh sub set` 和 `mesh sub test`。其他三份订阅在匹配节点就绪后按需启用，已有 YAML 不会自动更新。
+
+控制机可通过 `mesh history` 查询配置修订，使用 `mesh rollback --revision N --dry-run` 预览恢复影响。详见[集群配置修订](docs/operations.md#集群配置修订)。
+
 完整配置注释模板请参考 [cluster.example.yaml](cluster.example.yaml) 与 [substore.secret.example.yaml](substore.secret.example.yaml)。
 
 ---
@@ -193,7 +199,7 @@ sudo /usr/local/bin/xrayctl export --format universal --output ./nodes.jsonl
 | **部署与选参** | `plan [--json]`、`up [--auto-sni \| --sni-file \| --target] [--hy2 \| --no-hy2] [--allow-direct \| --no-direct] [--upgrade-core] [--force]`、`sni list \| best \| check`、`select` |
 | **查询与导出** | `list [--cluster]`、`export [--cluster --subscription <名称>] [--protocol vless\|hy2] [--format uri\|stash\|shadowrocket\|universal\|universal-script\|substore\|substore-jsonl\|json]`、`tag list \| add \| remove \| set` |
 | **上游中转** | `upstream list \| add \| update \| remove \| clear \| detach \| policy \| sync`、`upstream prune [--apply]` |
-| **集群与订阅** | `mesh init \| token \| join \| leave \| apply \| rollout \| nodes \| node \| events \| status \| policy`、`mesh sub set \| test \| status \| sync \| clear`、`mesh rotate-exit`、`mesh revoke` |
+| **集群与订阅** | `mesh init \| token \| join \| leave \| validate \| diff \| apply \| history \| rollback \| rollout \| nodes \| node \| events \| status \| policy`、`mesh sub set \| test \| status \| sync \| clear`、`mesh rotate-exit`、`mesh revoke` |
 | **诊断与排障** | `status [--json=false]`、`verify [--json]`、`doctor [--cluster] [--json]` |
 | **修订与清理** | `history`、`diff [--from <编号>] [--to <编号>]`、`rollback [--revision <编号>] [--dry-run]`、`recover [--apply]`、`prune [--all] [--apply]`、`uninstall [--purge \| --remove-core \| --resolve-pending] [--apply]` |
 | **版本与补齐** | `version [--json]`、`completion bash \| zsh \| fish` |

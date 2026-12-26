@@ -127,6 +127,43 @@ backends:
 		t.Fatalf("mesh sub set failed: %v\n%s", err, out)
 	}
 
+	// The shipped template must work with only one remote object on day one.
+	templateFile := filepath.Join(t.TempDir(), "first.yaml")
+	if err := os.WriteFile(templateFile, []byte(mesh.ClusterExampleYAML), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		out, err := runMeshCapture(t, cpRT, "", "apply", "--file", templateFile, "--wait", "--timeout", "3s", "--json")
+		var got specApplyResult
+		if err != nil || json.Unmarshal([]byte(out), &got) != nil || got.Gen != 1 || got.Revision != 1 || !got.SubscriptionSynced || len(got.Rollout.Subscriptions) != 4 {
+			t.Fatalf("first deployment/reapply %d: %v, gen=%d, rev=%d", i, err, got.Gen, got.Revision)
+		}
+		for _, row := range got.Rollout.Subscriptions[1:] {
+			if row.PublishState != mesh.SubStateDisabled {
+				t.Fatalf("unexpected active subscription %s", row.Name)
+			}
+		}
+		if i == 1 && got.Action != "unchanged" {
+			t.Fatalf("unexpected repeat action %s", got.Action)
+		}
+	}
+	subMu.Lock()
+	count, targets := patchCounts["direct-nodes"], len(patchCounts)
+	subMu.Unlock()
+	if count != 1 || targets != 1 {
+		t.Fatalf("template published %d times to %d targets", count, targets)
+	}
+	allEnabled := strings.ReplaceAll(mesh.ClusterExampleYAML, "enabled: false", "enabled: true")
+	if err := os.WriteFile(templateFile, []byte(allEnabled), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := runMeshCapture(t, cpRT, "", "diff", "--file", templateFile, "--json"); err != nil || strings.Count(out, `"code": "empty_guard"`) != 3 {
+		t.Fatalf("missing empty guard warnings: %v", err)
+	}
+	if out, err := runMeshCapture(t, cpRT, "", "apply", "--file", templateFile, "--wait", "--timeout", "3s", "--json"); err == nil || !strings.Contains(out, `"partial_failure": true`) {
+		t.Fatal("three empty subscriptions should prevent convergence")
+	}
+
 	clusterYAMLFile := filepath.Join(t.TempDir(), "cluster.yaml")
 	clusterYAML := `apiVersion: xrayctl/v1
 kind: ClusterSpec
@@ -281,7 +318,7 @@ subscriptions:
 	syncWorker(twRT)
 	syncWorker(jpRT)
 
-	// Re-apply with --wait while a background goroutine converges workers once CP increments SpecGen.
+	// Re-apply with --wait while workers converge on their existing targets.
 	var bgDone atomic.Bool
 	go func() {
 		defer bgDone.Store(true)
@@ -462,6 +499,18 @@ subscriptions:
 		t.Fatalf("mesh spec init-template failed: %v", err)
 	}
 
+	// A historical declaration cannot re-admit a revoked peer.
+	if _, err := runMeshCapture(t, cpRT, "", "rollback", "--revision", "1", "--apply"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runMeshCapture(t, cpRT, "", "rollback", "--revision", "3", "--apply"); err != nil {
+		t.Fatal(err)
+	}
+	current, err := mesh.LoadAgentSpecStrict(cpRT.meshDir())
+	if err != nil || len(current.RevokedPeerIDs) == 0 || slices.ContainsFunc(current.Upstreams, func(u mesh.DesiredUpstream) bool { return u.PeerName == "JP01" }) {
+		t.Fatalf("rollback did not preserve revocation: %v", err)
+	}
+
 	// 7. Verify uninstall --purge --apply leaves ZERO residue on a joined mesh node!
 	// Write mock mesh unit files into testManager's unit directory first.
 	unitDir := filepath.Dir(twRT.dep.service.unit)
@@ -492,6 +541,127 @@ subscriptions:
 	}
 }
 
+func TestMeshSpecHistoryAndRecovery(t *testing.T) {
+	rt, _, _ := newMockMeshRuntime(t, "203.0.113.10", "HK")
+	run := func(args ...string) string {
+		t.Helper()
+		out, err := runMeshCapture(t, rt, "", args...)
+		if err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+		return out
+	}
+	dir := rt.meshDir()
+	file := filepath.Join(t.TempDir(), "cluster.yaml")
+	save := func(path, data string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save(file, mesh.ClusterExampleYAML)
+	nodes := filepath.Join(t.TempDir(), "nodes.yaml")
+	save(nodes, "nodes: [{name: HK01, role: entry}]")
+	offline := rt
+	offline.skipPlatform = false
+	if out, err := runMeshCapture(t, offline, "", "validate", "--file", file, "--nodes", nodes, "--json"); err != nil || !strings.Contains(out, `"desired": 1`) {
+		t.Fatalf("offline simulation: %v", err)
+	}
+	save(nodes, "nodes: [{name: HK01, role: entry}, {name: HK01, role: exit}]")
+	for _, args := range [][]string{
+		{"validate", "--file", file, "--nodes", nodes}, {"diff", "--from", "1"},
+		{"diff", "--from", "1", "--to", "2", "--file", file}, {"rollback", "--revision", "0"},
+		{"rollback", "--revision", "1", "--dry-run", "--apply"}, {"rollback", "--revision", "1", "--wait"},
+		{"apply", "--file", file, "--timeout", "2m"}, {"apply", "--file", file, "--dry-run", "--wait"},
+	} {
+		if _, err := runMeshCapture(t, rt, "", args...); err == nil {
+			t.Fatalf("accepted %v", args)
+		}
+	}
+	run("init", "--role", "entry")
+	if out := run("diff", "--file", file, "--json"); !strings.Contains(out, `"to_revision": 1`) || strings.Contains(out, "credentialsFile") || strings.Contains(out, "control_uuid") {
+		t.Fatal("unsafe or incorrect preview")
+	}
+	run("apply", "--file", file, "--dry-run")
+	for _, name := range []string{"cluster.yaml", specHistoryDir, "spec.pending", "spec.lock"} {
+		if _, err := os.Lstat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Fatalf("preview created %s", name)
+		}
+	}
+	// Import a v1.6 declaration without minting a second revision.
+	save(filepath.Join(dir, "cluster.yaml"), mesh.ClusterExampleYAML)
+	if !strings.Contains(run("history", "--json"), `"untracked": true`) {
+		t.Fatal("expected untracked declaration")
+	}
+	run("apply", "--file", file, "--wait", "--timeout", "3s")
+	save(file, "# comment\n"+strings.Replace(mesh.ClusterExampleYAML, "protocol: vless", "protocol: VLESS", 1))
+	if out := run("diff", "--file", file, "--json"); !strings.Contains(out, `"spec_changed": false`) {
+		t.Fatal("semantic no-op reported as a change")
+	}
+	run("apply", "--file", file)
+	next := strings.Replace(mesh.ClusterExampleYAML, "HK: entry", "HK: relay", 1)
+	save(file, next)
+	if out := run("diff", "--file", file, "--json"); !strings.Contains(out, "nodes.roleByRegion") || !strings.Contains(out, `"estimated_reloads": 0`) {
+		t.Fatal("missing declaration-only change")
+	}
+	run("apply", "--file", file)
+	if out := run("diff", "--from", "1", "--to", "2", "--json"); !strings.Contains(out, "nodes.roleByRegion") {
+		t.Fatal("incorrect historical diff")
+	}
+	run("rollback", "--revision", "1")
+	run("rollback", "--revision", "1", "--dry-run", "--json")
+	if out := run("history", "--json"); !strings.Contains(out, `"current_revision": 2`) {
+		t.Fatal("preview changed history")
+	}
+	run("rollback", "--revision", "1", "--apply", "--wait", "--timeout", "3s")
+	trust, err := controlTrust(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := listSpecHistory(dir, trust.ClusterID)
+	if err != nil || len(rows) != 3 || rows[0].RollbackFrom != 1 || rows[2].Action != "import" {
+		t.Fatalf("history: %+v %v", rows, err)
+	}
+	// Crash before replacing the YAML, then after replacing it.
+	target, err := mesh.ParseClusterSpec([]byte(next))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := previewSpec(dir, trust, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = plan.next.seal("apply", 0, plan.base.Digest); err != nil {
+		t.Fatal(err)
+	}
+	pending := filepath.Join(dir, "spec.pending")
+	for _, committed := range []bool{false, true} {
+		save(pending, string(asJSON(plan.next)))
+		if committed {
+			save(filepath.Join(dir, "cluster.yaml"), next)
+		}
+		if _, err := mesh.NewControlPlaneServer(dir, nil); err == nil {
+			t.Fatal("accepted partial commit")
+		}
+		unlock, err := rt.lockControlMutation()
+		if err != nil {
+			t.Fatal(err)
+		}
+		unlock()
+		head, err := latestRevision(dir, trust.ClusterID)
+		if err != nil || (head.Revision == 4) != committed {
+			t.Fatalf("incomplete recovery: %v", err)
+		}
+	}
+	if _, err = rt.waitForRevision(1, time.Second, 3, plan.base.Digest); err == nil || !strings.Contains(err.Error(), "superseded") {
+		t.Fatal("superseded revision reported success")
+	}
+	save(filepath.Join(dir, specHistoryDir, "1.json"), "{}")
+	if _, err := runMeshCapture(t, rt, "", "rollback", "--revision", "1", "--apply"); err == nil {
+		t.Fatal("corrupt history accepted")
+	}
+}
+
 func TestMeshCompletion3LevelAndDynamic(t *testing.T) {
 	cpRT, _, _ := newMockMeshRuntime(t, "203.0.113.10", "HK")
 	if _, err := runMeshCapture(t, cpRT, "", "init", "--role", "entry"); err != nil {
@@ -509,7 +679,7 @@ func TestMeshCompletion3LevelAndDynamic(t *testing.T) {
 	// 2-level mesh subcommands.
 	items, _ := completeWithEnv([]string{"--", "mesh", ""}, env)
 	vals := itemValues(items)
-	for _, want := range []string{"init", "token", "join", "leave", "apply", "spec", "rollout", "nodes", "node", "events", "status", "policy", "sub", "rotate-exit", "revoke"} {
+	for _, want := range []string{"init", "token", "join", "leave", "apply", "validate", "history", "diff", "rollback", "spec", "rollout", "nodes", "node", "events", "status", "policy", "sub", "rotate-exit", "revoke"} {
 		if !slices.Contains(vals, want) {
 			t.Fatalf("mesh completion missing %s: got %v", want, vals)
 		}

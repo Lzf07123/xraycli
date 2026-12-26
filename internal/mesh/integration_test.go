@@ -103,6 +103,10 @@ func TestControlPlaneEndToEndWithUnixIssuerAndLease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Exercise all relay rules explicitly, including those disabled on first deployment.
+	for i := range spec.Subscriptions {
+		spec.Subscriptions[i].Enabled = boolPtr(true)
+	}
 	if _, err := cpSrv.ApplySpec(spec); err != nil {
 		t.Fatal(err)
 	}

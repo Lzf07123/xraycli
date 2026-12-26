@@ -28,7 +28,11 @@ const meshHelp = `xrayctl mesh · 集群自动发现、协议编排与声明式�
   mesh token revoke --id 令牌编号 [--json]
   mesh join [--token-stdin | --file 文件] [--role 角色] [--name 编号] [--dry-run] [--json]
   mesh leave [--apply] [--force] [--json]
+  mesh validate --file cluster.yaml [--nodes nodes.yaml] [--json]
+  mesh diff (--file cluster.yaml | --from N --to N) [--json]
   mesh apply --file cluster.yaml [--dry-run] [--wait] [--timeout 2m] [--json]
+  mesh history [--json]
+  mesh rollback --revision N [--dry-run | --apply [--wait] [--timeout 2m]] [--json]
   mesh spec show [--effective] [--json]
   mesh spec init-template [--secret] [--output 文件]
   mesh rollout status [--json]
@@ -78,37 +82,49 @@ func defaultMeshRuntime(d deployment, statePath string) meshRuntime {
 }
 
 type meshCLIOptions struct {
-	role             string
-	name             string
-	controlHost      string
-	ttl              string
-	uses             int
-	printJoinCommand bool
-	showSecret       bool
-	out              string
-	file             string
-	tokenStdin       bool
-	id               string
-	node             string
-	sub              string
-	level            string
-	since            string
-	timeout          string
-	dryRun           bool
-	apply            bool
-	force            bool
-	wait             bool
-	effective        bool
-	secret           bool
-	jsonOutput       bool
-	freezeProto      bool
-	unfreezeProto    bool
-	socket           string
-	idleTimeout      string
+	role               string
+	name               string
+	controlHost        string
+	ttl                string
+	uses               int
+	printJoinCommand   bool
+	showSecret         bool
+	out                string
+	file               string
+	nodesFile          string
+	from, to, revision uint64
+	tokenStdin         bool
+	id                 string
+	node               string
+	sub                string
+	level              string
+	since              string
+	timeout            string
+	dryRun             bool
+	apply              bool
+	force              bool
+	wait               bool
+	effective          bool
+	secret             bool
+	jsonOutput         bool
+	freezeProto        bool
+	unfreezeProto      bool
+	socket             string
+	idleTimeout        string
 }
 
 func buildMeshFlagSet(subAction string, opts *meshCLIOptions) (*flag.FlagSet, bool) {
 	fs := newLongFlagSet("mesh " + subAction)
+	revisionFlag := func(name string, dst *uint64) {
+		fs.Func(name, "集群配置修订号（正十进制整数）", func(value string) error {
+			n, err := strconv.ParseUint(value, 10, 64)
+			if err != nil || n == 0 {
+				return errors.New("修订号须为正十进制整数")
+			}
+			*dst = n
+			return nil
+		})
+	}
 	switch subAction {
 	case "init":
 		fs.StringVar(&opts.role, "role", mesh.RoleEntry, "控制机兼任的数据面角色: entry|exit|relay|none")
@@ -141,8 +157,24 @@ func buildMeshFlagSet(subAction string, opts *meshCLIOptions) (*flag.FlagSet, bo
 		fs.BoolVar(&opts.apply, "apply", false, "执行退群与清理，默认仅预览")
 		fs.BoolVar(&opts.force, "force", false, "忽略控制机失联并强制清理本机集群状态")
 		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出结果")
-	case "apply":
+	case "history":
+		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出修订历史")
+	case "validate", "diff":
 		fs.StringVar(&opts.file, "file", "", "ClusterSpec YAML 配置文件路径")
+		if subAction == "validate" {
+			fs.StringVar(&opts.nodesFile, "nodes", "", "离线模拟节点 YAML 文件路径")
+		} else {
+			revisionFlag("from", &opts.from)
+			revisionFlag("to", &opts.to)
+		}
+		fs.BoolVar(&opts.jsonOutput, "json", false, "以 JSON 输出结果")
+	case "apply", "rollback":
+		if subAction == "apply" {
+			fs.StringVar(&opts.file, "file", "", "ClusterSpec YAML 配置文件路径")
+		} else {
+			revisionFlag("revision", &opts.revision)
+			fs.BoolVar(&opts.apply, "apply", false, "按当前成员和吊销状态执行回滚，默认仅预览")
+		}
 		fs.BoolVar(&opts.dryRun, "dry-run", false, "预览全网协议派生、上游与订阅切片，不应用")
 		fs.BoolVar(&opts.wait, "wait", false, "阻塞等待全网节点收敛与外部 Sub-Store 推送完成")
 		fs.StringVar(&opts.timeout, "timeout", "2m", "配合 --wait 使用的收敛超时时间")
@@ -271,6 +303,39 @@ func runMeshCommand(args []string, rt meshRuntime) error {
 		return errors.New("参数无效，请使用子命令 --help 查看说明")
 	}
 
+	switch subAction {
+	case "validate":
+		return rt.cmdValidate(opts)
+	case "diff":
+		if (opts.file == "" && (opts.from == 0 || opts.to == 0)) || (opts.file != "" && (opts.from != 0 || opts.to != 0)) {
+			return errors.New("请指定 --file 或同时指定 --from 和 --to，不能混用")
+		}
+	case "apply", "rollback":
+		if subAction == "rollback" {
+			if opts.revision == 0 {
+				return errors.New("回滚须指定 --revision")
+			}
+			if opts.dryRun && opts.apply {
+				return errors.New("--dry-run 与 --apply 互斥")
+			}
+			opts.dryRun = !opts.apply
+		} else if opts.file == "" {
+			return errors.New("请用 --file 指定 ClusterSpec YAML 文件路径")
+		}
+		if opts.wait && opts.dryRun {
+			return errors.New("预览不能使用 --wait")
+		}
+		var explicitTimeout bool
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "timeout" {
+				explicitTimeout = true
+			}
+		})
+		if d, err := time.ParseDuration(opts.timeout); err != nil || d <= 0 || (explicitTimeout && !opts.wait) {
+			return errors.New("--timeout 仅可与 --wait 一起使用，须为正时长")
+		}
+	}
+
 	// `mesh spec init-template` works anywhere without root/RHEL.
 	if subAction == "spec init-template" {
 		content := mesh.ClusterExampleYAML
@@ -298,6 +363,13 @@ func runMeshCommand(args []string, rt meshRuntime) error {
 		}
 	}
 
+	if subAction == "node set-role" || (opts.apply && slices.Contains([]string{"node kick", "kick", "node prune", "revoke", "sub sync", "leave", "rotate-exit", "sub clear"}, subAction)) || subAction == "sub set" {
+		unlock, err := rt.lockControlMutation()
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
 	switch subAction {
 	case "init":
 		return rt.cmdInit(opts)
@@ -311,8 +383,10 @@ func runMeshCommand(args []string, rt meshRuntime) error {
 		return rt.cmdJoin(opts)
 	case "leave":
 		return rt.cmdLeave(opts)
-	case "apply":
-		return rt.cmdApply(opts)
+	case "apply", "rollback", "diff":
+		return rt.cmdSpecChange(subAction, opts)
+	case "history":
+		return rt.cmdHistory(opts)
 	case "spec show":
 		return rt.cmdSpecShow(opts)
 	case "rollout status":
@@ -1267,6 +1341,13 @@ func backupMeshStateForLeave(statePath, meshDir string, now time.Time) (string, 
 		filepath.Join("agent", "status.json"),
 		filepath.Join("subscriptions", "meta.json"),
 	}
+	revisions, err := revisionNumbers(meshDir)
+	if err != nil {
+		return "", err
+	}
+	for _, n := range revisions {
+		relFiles = append(relFiles, filepath.Join(specHistoryDir, fmt.Sprintf("%d.json", n)))
+	}
 	for _, rel := range relFiles {
 		src := filepath.Join(meshDir, rel)
 		data, err := mesh.ReadFileSafe(src, mesh.MaxMeshStateFileSize)
@@ -1588,153 +1669,6 @@ func (rt meshRuntime) cmdLeave(opts meshCLIOptions) error {
 
 // --- mesh apply ---
 
-func (rt meshRuntime) cmdApply(opts meshCLIOptions) error {
-	id, _, err := rt.requireControlPlane()
-	if err != nil {
-		return err
-	}
-	if opts.file == "" {
-		return errors.New("请用 --file 指定 ClusterSpec YAML 文件路径")
-	}
-	specData, err := mesh.ReadFileSafe(opts.file, mesh.MaxClusterYAMLSize)
-	if err != nil {
-		return err
-	}
-	spec, err := mesh.ParseClusterSpec(specData)
-	if err != nil {
-		return err
-	}
-	meshDir := rt.meshDir()
-	cpSrv, err := mesh.NewControlPlaneServer(meshDir, nil)
-	if err != nil {
-		return err
-	}
-	st := cpSrv.StateSnapshot()
-	records := make([]mesh.ClusterNodeRecord, 0, len(st.Nodes))
-	for _, rec := range st.Nodes {
-		records = append(records, rec)
-	}
-
-	if opts.dryRun {
-		compiled, err := mesh.Compile(spec, st.ClusterID, records, st.ControlPlanes, st.SpecGen+1)
-		if err != nil {
-			return err
-		}
-		if opts.jsonOutput {
-			_, err = rt.stdout.Write(asJSON(compiled.Redacted()))
-			return err
-		}
-		return writeCompiledPreview(rt.stdout, compiled, nodeHostMap(records))
-	}
-
-	ctrlPort := 0
-	if len(id.ControlPlanes) > 0 {
-		ctrlPort = id.ControlPlanes[0].ControlPort
-	}
-	var compiled mesh.CompiledCluster
-	var syncRes meshSyncResult
-	localCommitted := false
-	svcOK, permsOK, fnErr, postErr := rt.runWithControlPlaneDaemonPaused(ctrlPort, func() error {
-		// Re-read cluster state after stopping daemon so no last-millisecond heartbeat is lost.
-		freshSrv, rErr := mesh.NewControlPlaneServer(meshDir, nil)
-		if rErr != nil {
-			return rErr
-		}
-		c, err := freshSrv.ApplySpec(spec)
-		if err != nil {
-			return err
-		}
-		if err := mesh.WriteFileAtomic(filepath.Join(meshDir, "cluster.yaml"), specData, 0640); err != nil {
-			return err
-		}
-		compiled = c
-		localCommitted = true
-		// Push updated NodeSpec to control plane's own local agent directory and reconcile immediately!
-		// Avoid touching sync.trigger right before running reconcileMeshNode in-process so background
-		// xrayctl-sync.service does not race on selection.json.lock.
-		if selfSpec, ok := compiled.NodeSpecs[id.NodeID]; ok {
-			if err := mesh.SaveAgentSpec(meshDir, selfSpec); err != nil {
-				return fmt.Errorf("写入控制机本地 NodeSpec 失败：%w", err)
-			}
-		}
-		if err := fixMeshOwnership(meshDir); err != nil {
-			return fmt.Errorf("校验集群目录权限失败：%w", err)
-		}
-		res, syncErr := rt.dep.reconcileMeshNode(rt.statePath, true, true, rt.subClient)
-		syncRes = res
-		if syncErr != nil {
-			return fmt.Errorf("ClusterSpec gen=%d 已写入，但控制机本机协调失败：%w", compiled.DesiredGen, syncErr)
-		}
-		return nil
-	})
-	if err := errors.Join(fnErr, postErr); err != nil {
-		return err
-	}
-
-	if _, hasPermErr := syncRes.SubStoreErrors["_permissions"]; hasPermErr {
-		permsOK = false
-	}
-
-	// If --wait is requested, poll cluster_state.json until all nodes converge & Sub-Store synced (or timeout).
-	var rollout mesh.RolloutSummary
-	if opts.wait {
-		waitDur, err := time.ParseDuration(opts.timeout)
-		if err != nil || waitDur <= 0 {
-			waitDur = 2 * time.Minute
-		}
-		rollout, err = rt.waitForRollout(compiled.DesiredGen, waitDur)
-		subSynced := rolloutSubscriptionsSynced(rollout) && len(syncRes.SubStoreErrors) == 0
-		if opts.jsonOutput {
-			_, _ = rt.stdout.Write(asJSON(object{
-				"applied":              true,
-				"desired_gen":          compiled.DesiredGen,
-				"local_committed":      localCommitted,
-				"service_healthy":      svcOK,
-				"permissions_verified": permsOK,
-				"cluster_converged":    rollout.Converged,
-				"subscription_synced":  subSynced,
-				"partial_failure":      err != nil || !svcOK || !permsOK || !rollout.Converged || !subSynced,
-				"local_sync":           syncRes,
-				"rollout":              rollout,
-			}))
-		} else {
-			_ = writeRolloutText(rt.stdout, rollout)
-		}
-		return err
-	}
-
-	stAfter := cpSrv.StateSnapshot()
-	if reloaded, rErr := mesh.NewControlPlaneServer(meshDir, nil); rErr == nil {
-		stAfter = reloaded.StateSnapshot()
-	}
-	recsAfter := make([]mesh.ClusterNodeRecord, 0, len(stAfter.Nodes))
-	for _, r := range stAfter.Nodes {
-		recsAfter = append(recsAfter, r)
-	}
-	var metaErr error
-	rollout, metaErr = buildClusterRolloutSummary(meshDir, compiled, recsAfter)
-	subSynced := metaErr == nil && rolloutSubscriptionsSynced(rollout) && len(syncRes.SubStoreErrors) == 0
-	partialFail := !svcOK || !permsOK || metaErr != nil || len(syncRes.SubStoreErrors) > 0
-
-	if opts.jsonOutput {
-		_, err = rt.stdout.Write(asJSON(object{
-			"applied":              true,
-			"desired_gen":          compiled.DesiredGen,
-			"local_committed":      localCommitted,
-			"service_healthy":      svcOK,
-			"permissions_verified": permsOK,
-			"cluster_converged":    rollout.Converged,
-			"subscription_synced":  subSynced,
-			"partial_failure":      partialFail,
-			"local_sync":           syncRes,
-			"rollout":              rollout,
-		}))
-		return err
-	}
-	_, _ = fmt.Fprintf(rt.stdout, "已应用 ClusterSpec (gen=%d) · 本机 %s (%s) 状态 %s\n", compiled.DesiredGen, syncRes.NodeName, formatHostOrDash(syncRes.Host), syncRes.Phase)
-	return writeRolloutText(rt.stdout, rollout)
-}
-
 func buildClusterRolloutSummary(meshDir string, compiled mesh.CompiledCluster, recs []mesh.ClusterNodeRecord) (mesh.RolloutSummary, error) {
 	metaMap, metaErr := mesh.LoadSubPushMetaMap(meshDir)
 	opts := mesh.RolloutSummaryOptions{
@@ -1745,6 +1679,10 @@ func buildClusterRolloutSummary(meshDir string, compiled mesh.CompiledCluster, r
 }
 
 func (rt meshRuntime) waitForRollout(targetGen uint64, timeout time.Duration) (mesh.RolloutSummary, error) {
+	return rt.waitForRevision(targetGen, timeout, 0, "")
+}
+
+func (rt meshRuntime) waitForRevision(targetGen uint64, timeout time.Duration, revision uint64, digest string) (mesh.RolloutSummary, error) {
 	meshDir := rt.meshDir()
 	deadline := time.Now().Add(timeout)
 	for {
@@ -1753,15 +1691,31 @@ func (rt meshRuntime) waitForRollout(targetGen uint64, timeout time.Duration) (m
 			return mesh.RolloutSummary{}, err
 		}
 		st := cpSrv.StateSnapshot()
-		recs := make([]mesh.ClusterNodeRecord, 0, len(st.Nodes))
-		for _, r := range st.Nodes {
-			recs = append(recs, r)
+		revoked, err := mesh.RevokedIDs(meshDir)
+		if err != nil {
+			return mesh.RolloutSummary{}, err
 		}
-		summary, metaErr := buildClusterRolloutSummary(meshDir, cpSrv.CompiledSnapshot(), recs)
+		summary, metaErr := buildClusterRolloutSummary(meshDir, cpSrv.CompiledSnapshot(), mesh.ManagedRecords(st, revoked))
+		if revision != 0 {
+			head, err := latestRevision(meshDir, st.ClusterID)
+			if err != nil {
+				return summary, err
+			}
+			current, err := currentDeclaration(meshDir)
+			if err != nil {
+				return summary, err
+			}
+			if head.Revision != revision || head.Digest != digest || mesh.SpecDigest(current) != digest {
+				return summary, fmt.Errorf("superseded：目标修订 %d 已被其他提交取代", revision)
+			}
+		}
 		if metaErr == nil && summary.Converged && summary.DesiredGen >= targetGen {
 			return summary, nil
 		}
-		if metaErr != nil || summary.FailedCnt > 0 || time.Now().After(deadline) {
+		blocked := slices.ContainsFunc(summary.Subscriptions, func(s mesh.RolloutSubRow) bool {
+			return s.Enabled && s.PublishState == mesh.SubStateFailed && s.Desired == 0
+		})
+		if metaErr != nil || blocked || summary.FailedCnt > 0 || time.Now().After(deadline) {
 			var reasons []string
 			if metaErr != nil {
 				reasons = append(reasons, fmt.Sprintf("订阅同步元数据异常: %s", mesh.SanitizeMessage(metaErr.Error())))
@@ -1809,11 +1763,11 @@ func (rt meshRuntime) loadRolloutSummary() (mesh.RolloutSummary, error) {
 		return mesh.RolloutSummary{}, err
 	}
 	st := cpSrv.StateSnapshot()
-	recs := make([]mesh.ClusterNodeRecord, 0, len(st.Nodes))
-	for _, r := range st.Nodes {
-		recs = append(recs, r)
+	revoked, err := mesh.RevokedIDs(meshDir)
+	if err != nil {
+		return mesh.RolloutSummary{}, err
 	}
-	return buildClusterRolloutSummary(meshDir, cpSrv.CompiledSnapshot(), recs)
+	return buildClusterRolloutSummary(meshDir, cpSrv.CompiledSnapshot(), mesh.ManagedRecords(st, revoked))
 }
 
 func writeCompiledPreview(out io.Writer, c mesh.CompiledCluster, hosts map[string]string) error {
@@ -1910,11 +1864,11 @@ func (rt meshRuntime) cmdRolloutStatus(opts meshCLIOptions) error {
 		return err
 	}
 	st := cpSrv.StateSnapshot()
-	recs := make([]mesh.ClusterNodeRecord, 0, len(st.Nodes))
-	for _, r := range st.Nodes {
-		recs = append(recs, r)
+	revoked, err := mesh.RevokedIDs(meshDir)
+	if err != nil {
+		return err
 	}
-	summary, _ := buildClusterRolloutSummary(meshDir, cpSrv.CompiledSnapshot(), recs)
+	summary, _ := buildClusterRolloutSummary(meshDir, cpSrv.CompiledSnapshot(), mesh.ManagedRecords(st, revoked))
 	if opts.jsonOutput {
 		_, err = rt.stdout.Write(asJSON(summary))
 		return err

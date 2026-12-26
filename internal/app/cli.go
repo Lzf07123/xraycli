@@ -20,7 +20,7 @@ import (
 	"xrayctl/internal/probe"
 )
 
-const cliVersion = "v1.6"
+const cliVersion = "v1.7"
 
 func writeVersion(out io.Writer, jsonOutput bool) error {
 	if jsonOutput {
@@ -41,7 +41,7 @@ const help = "xrayctl " + cliVersion + " · RHEL 系 VLESS + REALITY + Vision �
 	"  list [--cluster] [--json]                     列出本机或集群订阅的全部可导出线路，不显示凭据\n" +
 	"  upstream list | add | update | remove | clear | detach | policy | sync  管理静态与集群托管上游\n" +
 	"  upstream prune [--apply]                      预览或一键清理连续两次转发失败的上游\n" +
-	"  mesh init | token | join | leave | apply | rollout | nodes | node | sub | events | status  集群组网与声明式编排\n" +
+	"  mesh init | token | join | leave | validate | diff | apply | history | rollback | rollout | nodes | node | sub | events | status  集群组网与声明式编排\n" +
 	"  tag list | add | remove | set                 管理入口标签，用 tag --help 查看参数\n" +
 	"  history [--json]                              列出本节点保留的完整修订，标出当前和上一修订\n" +
 	"  diff [--from 编号] [--to 编号] [--json]       比较本节点修订，默认从上一修订到当前修订\n" +
@@ -524,6 +524,13 @@ func Run(args []string, source core.Source) error {
 	case "status":
 		return d.status(path, jsonOutput, os.Stdout)
 	case "upstream sync":
+		if apply {
+			unlock, err := defaultMeshRuntime(d, path).lockControlMutation()
+			if err != nil {
+				return err
+			}
+			defer unlock()
+		}
 		res, err := d.reconcileMeshNode(path, apply, !opts.internal, nil)
 		if jsonOutput {
 			_, werr := os.Stdout.Write(asJSON(res))

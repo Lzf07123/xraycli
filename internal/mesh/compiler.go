@@ -634,6 +634,9 @@ func CompileWithRevoked(spec ClusterSpec, clusterID string, records []ClusterNod
 	var active []ClusterNodeRecord
 	byID := make(map[string]ClusterNodeRecord, len(sorted))
 	for _, rec := range sorted {
+		if _, revoked := slices.BinarySearch(sortedRevoked, rec.NodeID); revoked {
+			continue
+		}
 		byID[rec.NodeID] = rec
 		if rec.LeaseState == LeaseReady || rec.LeaseState == LeaseSuspect {
 			active = append(active, rec)
@@ -935,6 +938,7 @@ func CompileWithRevoked(spec ClusterSpec, clusterID string, records []ClusterNod
 		}
 	}
 
+	slices.Sort(compiled.Warnings)
 	compiled.NodeSpecs = nodeSpecs
 	return compiled, nil
 }

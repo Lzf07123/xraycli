@@ -104,6 +104,13 @@ func TestCompilerReverseDerivationAndSingleNode(t *testing.T) {
 		t.Fatalf("expected 1 direct route for single control-plane node, got %+v", singleCompiled.Subscriptions["direct-nodes"].DesiredRoutes)
 	}
 
+	for i := 1; i < len(spec.Subscriptions); i++ {
+		if spec.Subscriptions[i].IsEnabled() {
+			t.Fatalf("unexpected enabled template subscription %q", spec.Subscriptions[i].Name)
+		}
+		spec.Subscriptions[i].Enabled = boolPtr(true)
+	}
+
 	// 2. Multi-node fleet: HK01 (entry), SG01 (entry), TW01 (exit), JP01 (exit), US01 (exit, residential).
 	sg := ClusterNodeRecord{
 		NodeID: "bbbb1111cccc2222", NodeName: "SG01", Region: "SG", Role: RoleEntry, LeaseState: LeaseReady, StateGen: 1,

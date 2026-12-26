@@ -679,6 +679,9 @@ func diskFileChanged(prev, cur os.FileInfo) bool {
 }
 
 func NewControlPlaneServer(meshDir string, issuer Issuer) (*ControlPlaneServer, error) {
+	if err := CheckSpecPending(meshDir); err != nil {
+		return nil, err
+	}
 	s := &ControlPlaneServer{
 		MeshDir:       meshDir,
 		StatePath:     filepath.Join(meshDir, "agent", "cluster_state.json"),
@@ -938,7 +941,7 @@ func (s *ControlPlaneServer) CompiledSnapshot() CompiledCluster {
 	return s.compiled
 }
 
-// ApplySpec validates, saves, increments DesiredGen, and compiles a new ClusterSpec.
+// ApplySpec compiles the desired configuration without advancing an unchanged generation.
 func (s *ControlPlaneServer) ApplySpec(spec ClusterSpec) (CompiledCluster, error) {
 	if err := ValidateAndDefaultClusterSpec(&spec); err != nil {
 		return CompiledCluster{}, err
@@ -952,8 +955,10 @@ func (s *ControlPlaneServer) ApplySpec(spec ClusterSpec) (CompiledCluster, error
 	s.syncDiskChangesLocked()
 	prevSpec := s.spec
 	prevSpecGen := s.state.SpecGen
+	if prevSpec == nil || SpecDigest(*prevSpec) != SpecDigest(spec) {
+		s.state.SpecGen++
+	}
 	s.spec = &spec
-	s.state.SpecGen++
 	compiled, err := s.compileLocked()
 	if err != nil {
 		s.spec = prevSpec
@@ -2014,7 +2019,15 @@ func (s *ControlPlaneServer) revokedPeerIDsLocked() ([]string, error) {
 	if s.RevokedPath == "" {
 		return nil, nil
 	}
-	store, err := LoadRevokedStore(s.RevokedPath)
+	return revokedIDsFromFile(s.RevokedPath)
+}
+
+func RevokedIDs(dir string) ([]string, error) {
+	return revokedIDsFromFile(filepath.Join(dir, "revoked.json"))
+}
+
+func revokedIDsFromFile(path string) ([]string, error) {
+	store, err := LoadRevokedStore(path)
 	if err != nil {
 		return nil, fmt.Errorf("吊销列表读取失败，已停止生成并签署新配置：%w", err)
 	}
@@ -2050,11 +2063,7 @@ func (s *ControlPlaneServer) compileLocked() (CompiledCluster, error) {
 		s.emitRevocationCompileAlert(err)
 		return CompiledCluster{}, err
 	}
-	records := make([]ClusterNodeRecord, 0, len(s.state.Nodes))
-	for _, rec := range s.state.Nodes {
-		records = append(records, rec)
-	}
-	compiled, err := CompileWithRevoked(*s.spec, s.state.ClusterID, records, s.state.ControlPlanes, s.state.SpecGen, revokedIDs)
+	compiled, err := CompileState(*s.spec, s.state, revokedIDs, s.state.SpecGen)
 	if err != nil {
 		return CompiledCluster{}, err
 	}
@@ -2062,10 +2071,7 @@ func (s *ControlPlaneServer) compileLocked() (CompiledCluster, error) {
 	// preserves every node's last valid DesiredSpec atomically.
 	staged := make(map[string]NodeSpec, len(compiled.NodeSpecs))
 	for id, ns := range compiled.NodeSpecs {
-		if rec, ok := s.state.Nodes[id]; ok {
-			if rec.DesiredSpec.DesiredGen > 0 && rec.DesiredSpec.DesiredHash == ns.DesiredHash {
-				ns.DesiredGen = rec.DesiredSpec.DesiredGen
-			}
+		if _, ok := s.state.Nodes[id]; ok {
 			if s.signingCertPEM != "" && s.signingKeyPEM != "" {
 				if err := SignNodeSpec(&ns, s.signingCertPEM, s.signingKeyPEM); err != nil {
 					return CompiledCluster{}, fmt.Errorf("签名节点 %s 的 NodeSpec 失败，%w", ns.NodeName, err)

@@ -406,6 +406,19 @@ func completeDynamicValue(
 		return filterItems(env.zoneItems(), eqPrefix, valPrefix), compDirNoFileComp | compDirKeepOrder
 	case "sni":
 		return filterItems(env.sniItems(values), eqPrefix, valPrefix), compDirNoFileComp | compDirKeepOrder
+	case "mesh-revision":
+		var items []compItem
+		if env.canReadMeshState() {
+			dir := meshDirForState(env.statePath)
+			if trust, err := controlTrust(dir); err == nil {
+				if rows, err := listSpecHistory(dir, trust.ClusterID); err == nil {
+					for _, row := range rows {
+						items = append(items, compItem{Value: fmt.Sprint(row.Revision), Desc: fmt.Sprintf("%s · gen=%d", row.Action, row.Gen)})
+					}
+				}
+			}
+		}
+		return filterItems(items, eqPrefix, valPrefix), compDirNoFileComp | compDirKeepOrder
 	case "mesh-node":
 		return filterItems(env.meshNodeItems(), eqPrefix, valPrefix), compDirNoFileComp | compDirKeepOrder
 	case "mesh-sub":

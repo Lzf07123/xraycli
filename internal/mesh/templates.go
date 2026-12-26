@@ -60,6 +60,7 @@ substore:
 
 # ------------------------------------------------------------------------------
 # 3. 声明式订阅列表 [必填，至少 1 项] —— 以 Sub-Store 订阅为单位，不同订阅包含不同链路
+#    首次仅启用 direct-nodes（HK、SG、US）。其他示例待匹配节点就绪后按需启用。
 #    同一订阅下多条 routes[] 重叠时天然去重，无需人工避重
 # ------------------------------------------------------------------------------
 subscriptions:
@@ -88,7 +89,7 @@ subscriptions:
   - name: daily-main
     targetKind: sub
     format: universal
-    enabled: true
+    enabled: false
     routes:
       - kind: relay
         entry:
@@ -108,7 +109,7 @@ subscriptions:
   - name: emergency-hy2
     targetKind: sub
     format: uri                 # 含自签 Hy2 入口时必须使用 uri（强制保留 pinSHA256，写 universal 将在编译期拦截）
-    enabled: true
+    enabled: false
     routes:
       - kind: relay
         entry:
@@ -127,7 +128,7 @@ subscriptions:
   - name: us-special
     targetKind: sub
     format: universal
-    enabled: true
+    enabled: false
     routes:
       - kind: direct
         entry:

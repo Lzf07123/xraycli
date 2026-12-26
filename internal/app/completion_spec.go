@@ -174,6 +174,26 @@ func meshSubcommands() []cmdSpec {
 			{Name: "force", Desc: "控制机失联时强制清理本机集群状态", Kind: compBool},
 			{Name: "json", Desc: "以 JSON 输出结果", Kind: compBool},
 		}},
+		{Name: "validate", Desc: "离线校验声明或模拟节点匹配", Flags: []flagSpec{
+			{Name: "file", Desc: "集群 YAML", Kind: compFile},
+			{Name: "nodes", Desc: "模拟节点 YAML", Kind: compFile},
+			{Name: "json", Desc: "以 JSON 输出结果", Kind: compBool},
+		}},
+		{Name: "diff", Desc: "预览集群变更或比较历史修订", Flags: []flagSpec{
+			{Name: "file", Desc: "候选集群 YAML", Kind: compFile},
+			{Name: "from", Desc: "起始集群修订", Kind: compDynamic, Dynamic: "mesh-revision"},
+			{Name: "to", Desc: "目标集群修订", Kind: compDynamic, Dynamic: "mesh-revision"},
+			{Name: "json", Desc: "以 JSON 输出结果", Kind: compBool},
+		}},
+		{Name: "history", Desc: "查看集群配置修订", Flags: []flagSpec{{Name: "json", Desc: "以 JSON 输出结果", Kind: compBool}}},
+		{Name: "rollback", Desc: "恢复历史声明并按当前成员编译", Flags: []flagSpec{
+			{Name: "revision", Desc: "目标集群修订", Kind: compDynamic, Dynamic: "mesh-revision"},
+			{Name: "dry-run", Desc: "仅预览回滚影响", Kind: compBool},
+			{Name: "apply", Desc: "执行回滚", Kind: compBool},
+			{Name: "wait", Desc: "等待集群收敛", Kind: compBool},
+			{Name: "timeout", Desc: "等待超时时间", Kind: compString},
+			{Name: "json", Desc: "以 JSON 输出结果", Kind: compBool},
+		}},
 		{Name: "apply", Desc: "编译校验并应用声明式 cluster.yaml", Flags: []flagSpec{
 			{Name: "file", Desc: "ClusterSpec YAML 配置文件路径", Kind: compFile},
 			{Name: "dry-run", Desc: "预览全网变更与订阅切片", Kind: compBool},
